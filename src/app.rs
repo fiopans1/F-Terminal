@@ -65,7 +65,7 @@ use crate::workspace::{
 };
 
 const GIT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(3);
-const APP_DEVELOPER: &str = "Diego Suárez Ramos";
+const APP_DEVELOPER: &str = "fiopans1";
 const APP_REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TITLE_BAR_HEIGHT: f32 = 36.0;
