@@ -10,12 +10,12 @@
 | Choose shell profile | `Cmd+Shift+N` |
 | Close pane (session if it is the last one) | `Cmd+W` |
 | Close the whole session (all panes) | `Cmd+Shift+X` (or `Cmd+Shift+W`) |
-| Split (left/right/up/down) | `Cmd+Shift+←/→/↑/↓` (or `Ctrl+Shift+D` right / `Ctrl+Shift+S` down) |
+| Split (left/right/up/down) | `Cmd+Shift+←/→/↑/↓` (or `Cmd+Shift+D` right / `Cmd+Shift+S` down) |
 | Switch terminal | `Cmd+Shift+[` / `]`, `Cmd+1..9`, `Ctrl+Tab` |
 | Rename active session | `F2` |
 | Move focus between panes | `Cmd+Alt+arrows`, <kbd>Cmd+&#96;</kbd> |
 | Show/hide sidebar | `Cmd+B` |
-| Switch Sessions / Files | `Cmd+Shift+E` (or `Ctrl+Shift+H`) |
+| Switch Sessions / Files | `Cmd+Shift+E` (or `Cmd+Shift+H`) |
 | Search scrollback | `Cmd+Shift+F` |
 | Open link under cursor | `Cmd+Click` |
 | Open Code Review | `Cmd+Shift+R` |
@@ -57,14 +57,15 @@
 | Increase / decrease / reset font size | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
 
 On Windows, AMD Software: Adrenalin captures `Ctrl+Shift+E` to start or stop
-recording. That is why `Ctrl+Shift+H` is the recommended shortcut for switching
-between Sessions and Files on every platform; `Ctrl+Shift+E` and `Cmd+Shift+E`
-still work as aliases when the driver does not intercept them or when that
-hotkey is disabled in Adrenalin.
+recording. That is why `Ctrl+Shift+H` is the recommended shortcut on
+Linux/Windows; on macOS the equivalent is `Cmd+Shift+H`. `Ctrl+Shift+E` and
+`Cmd+Shift+E` still work as aliases when the driver does not intercept them or
+when that hotkey is disabled in Adrenalin.
 
 The `Ctrl+Shift+D` (split right) and `Ctrl+Shift+S` (split down) aliases are
-kept on every platform for muscle memory. On Windows, AMD Adrenalin may
-intercept them; the arrows remain the safe option.
+kept on Linux/Windows; on macOS they are `Cmd+Shift+D` and `Cmd+Shift+S`. On
+Windows, AMD Adrenalin may intercept the Ctrl variants; the arrows remain the
+safe option.
 
 The terminal font size can be changed live with those shortcuts. The value is
 saved automatically to `font_size` in `config.toml`; `0` restores the default

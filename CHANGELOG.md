@@ -6,6 +6,12 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+### Fixed
+
+- En macOS, los alias de sidebar y splits usan `Cmd+Shift+H`, `Cmd+Shift+D` y
+  `Cmd+Shift+S` en lugar de `Ctrl+Shift`, siguiendo el modificador nativo de la
+  aplicación en macOS. En Linux/Windows se mantienen con `Ctrl+Shift`.
+
 ## 0.0.4 - 2026-11-30
 
 ### Added

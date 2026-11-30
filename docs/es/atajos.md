@@ -10,12 +10,12 @@
 | Elegir perfil de shell | `Cmd+Shift+N` |
 | Cerrar pane (la sesión si es el último) | `Cmd+W` |
 | Cerrar la sesión entera (todos los panes) | `Cmd+Shift+X` (o `Cmd+Shift+W`) |
-| Split (izquierda/derecha/arriba/abajo) | `Cmd+Shift+←/→/↑/↓` (o `Ctrl+Shift+D` derecha / `Ctrl+Shift+S` abajo) |
+| Split (izquierda/derecha/arriba/abajo) | `Cmd+Shift+←/→/↑/↓` (o `Cmd+Shift+D` derecha / `Cmd+Shift+S` abajo) |
 | Cambiar de terminal | `Cmd+Shift+[` / `]`, `Cmd+1..9`, `Ctrl+Tab` |
 | Renombrar sesión activa | `F2` |
 | Mover foco entre panes | `Cmd+Alt+flechas`, <kbd>Cmd+&#96;</kbd> |
 | Mostrar/ocultar sidebar | `Cmd+B` |
-| Cambiar Sesiones / Archivos | `Cmd+Shift+E` (o `Ctrl+Shift+H`) |
+| Cambiar Sesiones / Archivos | `Cmd+Shift+E` (o `Cmd+Shift+H`) |
 | Buscar en el scrollback | `Cmd+Shift+F` |
 | Abrir enlace bajo el cursor | `Cmd+Click` |
 | Abrir Code Review | `Cmd+Shift+R` |
@@ -57,14 +57,15 @@
 | Aumentar / reducir / restablecer letra | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
 
 En Windows, AMD Software: Adrenalin captura `Ctrl+Shift+E` para iniciar o
-detener la grabación. Por eso `Ctrl+Shift+H` es el atajo recomendado para
-cambiar entre Sesiones y Archivos en todas las plataformas; `Ctrl+Shift+E` y
+detener la grabación. Por eso `Ctrl+Shift+H` es el atajo recomendado en
+Linux/Windows; en macOS el equivalente es `Cmd+Shift+H`. `Ctrl+Shift+E` y
 `Cmd+Shift+E` siguen funcionando como alias si el driver no los intercepta o
 si se desactiva ese atajo en Adrenalin.
 
 Los alias `Ctrl+Shift+D` (split a la derecha) y `Ctrl+Shift+S` (split abajo)
-se mantienen por costumbre en todas las plataformas. En Windows, AMD Adrenalin
-puede interceptarlos; las flechas siguen siendo la opción segura.
+se mantienen en Linux/Windows; en macOS son `Cmd+Shift+D` y `Cmd+Shift+S`. En
+Windows, AMD Adrenalin puede interceptar los de Ctrl; las flechas siguen siendo
+la opción segura.
 
 El tamaño de letra del terminal se puede cambiar en caliente con esos atajos.
 El valor se guarda automáticamente en `font_size` de `config.toml`; `0`

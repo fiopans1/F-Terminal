@@ -44,8 +44,8 @@ Acciones:
 - `+` crea una nueva sesión con el shell por defecto.
 - `▾` abre el selector de perfiles; solo aparece en Sesiones.
 - El botón **E/T** de la cabecera alterna Archivos/Sesiones; globalmente usa
-  `Ctrl+Shift+H` (o `Ctrl+Shift+E`) en Linux/Windows y `Cmd+Shift+E` (o
-  `Ctrl+Shift+H`) en macOS. En Windows, AMD Adrenalin captura `Ctrl+Shift+E`,
+  `Ctrl+Shift+H` (o `Ctrl+Shift+E`) en Linux/Windows y `Cmd+Shift+H` (o
+  `Cmd+Shift+E`) en macOS. En Windows, AMD Adrenalin captura `Ctrl+Shift+E`,
   así que `Ctrl+Shift+H` es la alternativa fiable.
 - `«` colapsa la sidebar; el rail `»` la recupera.
 - Rueda del ratón para hacer scroll si hay muchas sesiones o panes.
@@ -53,8 +53,8 @@ Acciones:
 Dentro de cada sesión:
 
 - `Cmd+Shift+flechas` / `Ctrl+Shift+flechas`: split a la izquierda, derecha,
-  arriba o abajo. También se mantienen `Ctrl+Shift+D` (derecha) y `Ctrl+Shift+S`
-  (abajo) como alias, incluso en macOS.
+  arriba o abajo. También se mantienen `Cmd+Shift+D` / `Cmd+Shift+S` en macOS y
+  `Ctrl+Shift+D` / `Ctrl+Shift+S` en Linux/Windows como alias.
 - `Ctrl+Shift+W` cierra el pane enfocado (la sesión si es el último);
   `Ctrl+Shift+X` cierra la sesión entera, también con el editor abierto y sin
   confirmación. En macOS: `Cmd+W`, y `Cmd+Shift+X` o `Cmd+Shift+W` para la
