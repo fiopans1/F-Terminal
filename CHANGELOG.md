@@ -6,6 +6,8 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+## 0.0.4 - 2026-11-30
+
 ### Added
 
 - `Ctrl+Shift+H` cambia entre Sesiones y Archivos en todas las plataformas como
