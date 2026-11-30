@@ -8,6 +8,11 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Added
 
+- `Ctrl+Shift+H` cambia entre Sesiones y Archivos en todas las plataformas como
+  alternativa a `Ctrl+Shift+E`, que AMD Adrenalin captura en Windows para
+  iniciar o detener la grabación. En macOS convive con `Cmd+Shift+E`, y en
+  Linux/Windows `Ctrl+Shift+E` se mantiene como alias cuando el driver no lo
+  intercepta.
 - Diff del working tree embebido rediseñado: cada archivo es un bloque con
   cabecera destacada, regla separadora y acción `⟲ revert` por archivo. El
   segundo clic (o `Enter`) confirma, `Esc` cancela, los untracked se eliminan y
@@ -114,11 +119,11 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 - Los tests unitarios viven ahora en `src/tests/`, un archivo por módulo, en
   lugar de estar mezclados con el código de producción. Cada módulo los declara
   con `#[path]`, así que conservan el acceso a los items privados.
-- Los splits se crean ahora con las flechas en las cuatro direcciones:
+- Los splits usan las flechas en las cuatro direcciones:
   `Cmd+Shift+←/→/↑/↓` en macOS y `Ctrl+Shift+←/→/↑/↓` en Linux/Windows. Se
-  eliminan `Cmd+D`, `Cmd+Shift+D/S` y `Ctrl+Shift+D/S`, que chocaban con
-  atajos globales como el guardado de repetición instantánea de AMD Adrenalin
-  en Windows.
+  mantienen `Ctrl+Shift+D` (derecha) y `Ctrl+Shift+S` (abajo) como alias por
+  costumbre, también en macOS; se eliminan `Cmd+D` y `Cmd+Shift+D/S`. En
+  Windows, AMD Adrenalin puede interceptar los alias de letras.
 - El arranque ya no espera a los shells: los panes se construyen en segundo
   plano (con un máximo de cuatro a la vez), la ventana pinta placeholders
   inmediatamente y el PTY empieza a leerse al insertar el pane, sin perder

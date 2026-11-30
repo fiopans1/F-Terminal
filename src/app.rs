@@ -5668,6 +5668,11 @@ impl WindowState {
 
         if command {
             match code {
+                // Ctrl+Shift+S is a split alias and must reach the global
+                // handler; Cmd+Shift+S still saves on macOS.
+                KeyCode::KeyS if self.modifiers.shift_key() && !self.modifiers.super_key() => {
+                    return false;
+                }
                 KeyCode::KeyS => {
                     self.save_editor();
                     return true;
@@ -5688,6 +5693,7 @@ impl WindowState {
                 | KeyCode::ArrowRight
                 | KeyCode::ArrowUp
                 | KeyCode::ArrowDown
+                | KeyCode::KeyD
                     if self.modifiers.shift_key() =>
                 {
                     return false;
@@ -5705,6 +5711,7 @@ impl WindowState {
                 KeyCode::KeyT
                 | KeyCode::KeyB
                 | KeyCode::KeyE
+                | KeyCode::KeyH
                 | KeyCode::KeyF
                 | KeyCode::KeyO
                 | KeyCode::KeyQ
@@ -7258,6 +7265,27 @@ impl WindowState {
             return true;
         }
 
+        // macOS also accepts the Ctrl+Shift shortcuts used on Linux/Windows.
+        // They are handled before the app modifier check because macOS
+        // shortcuts use Cmd instead of Ctrl.
+        if macos && ctrl && shift && !alt && !super_key {
+            match code {
+                KeyCode::KeyH => {
+                    self.toggle_sidebar_mode(config);
+                    return true;
+                }
+                KeyCode::KeyS => {
+                    self.split_focused(SplitDirection::Down, config);
+                    return true;
+                }
+                KeyCode::KeyD => {
+                    self.split_focused(SplitDirection::Right, config);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         let app_mod = if macos {
             super_key && !ctrl
         } else {
@@ -7303,6 +7331,17 @@ impl WindowState {
                 self.split_focused(SplitDirection::Down, config);
                 true
             }
+            // Legacy split aliases kept by habit: `Ctrl+Shift+D` splits right
+            // and `Ctrl+Shift+S` splits down. AMD Adrenalin may capture them
+            // on Windows.
+            KeyCode::KeyD if shift && !macos => {
+                self.split_focused(SplitDirection::Right, config);
+                true
+            }
+            KeyCode::KeyS if shift && !macos => {
+                self.split_focused(SplitDirection::Down, config);
+                true
+            }
             KeyCode::KeyC => {
                 self.copy();
                 true
@@ -7343,6 +7382,13 @@ impl WindowState {
                 true
             }
             KeyCode::KeyE if shift => {
+                self.toggle_sidebar_mode(config);
+                true
+            }
+            // AMD Adrenalin captures `Ctrl+Shift+E` on Windows to start/stop
+            // recording, so `Ctrl+Shift+H` is the reliable alternative there.
+            // Linux accepts both; macOS handles Ctrl+Shift+H above.
+            KeyCode::KeyH if shift && !macos => {
                 self.toggle_sidebar_mode(config);
                 true
             }
