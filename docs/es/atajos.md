@@ -11,6 +11,7 @@
 | Cerrar pane (la sesión si es el último) | `Cmd+W` |
 | Cerrar la sesión entera (todos los panes) | `Cmd+Shift+X` (o `Cmd+Shift+W`) |
 | Split (izquierda/derecha/arriba/abajo) | `Cmd+Shift+←/→/↑/↓` (o `Cmd+Shift+D` derecha / `Cmd+Shift+S` abajo) |
+| Maximizar / restaurar el pane enfocado | `Cmd+Shift+Enter` |
 | Cambiar de terminal | `Cmd+Shift+[` / `]`, `Cmd+1..9`, `Ctrl+Tab` |
 | Renombrar sesión activa | `F2` |
 | Mover foco entre panes | `Cmd+Alt+flechas`, <kbd>Cmd+&#96;</kbd> |
@@ -38,6 +39,7 @@
 | Cerrar pane (la sesión si es el último) | `Ctrl+Shift+W` |
 | Cerrar la sesión entera (todos los panes) | `Ctrl+Shift+X` |
 | Split (izquierda/derecha/arriba/abajo) | `Ctrl+Shift+←/→/↑/↓` (o `Ctrl+Shift+D` derecha / `Ctrl+Shift+S` abajo) |
+| Maximizar / restaurar el pane enfocado | `Ctrl+Shift+Enter` |
 | Cambiar de terminal | `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+Shift+[ / ]` |
 | Renombrar sesión activa | `F2` |
 | Mover foco entre panes | `Ctrl+Alt+flechas`, <kbd>Ctrl+Shift+&#96;</kbd> |
@@ -71,9 +73,11 @@ El tamaño de letra del terminal se puede cambiar en caliente con esos atajos.
 El valor se guarda automáticamente en `font_size` de `config.toml`; `0`
 restablece el valor por defecto (14 pt).
 
-`Shift+Enter` envía un linefeed (`LF`) en el terminal, que es lo que usan
-OpenCode, Claude Code y Codex para insertar un salto de línea en el prompt.
-`Ctrl+J` y `Alt+Enter` también funcionan como alternativas.
+`Shift+Enter` por sí solo envía un linefeed (`LF`) en el terminal, que es lo que
+usan OpenCode, Claude Code y Codex para insertar un salto de línea en el prompt.
+`Ctrl+J` y `Alt+Enter` también funcionan como alternativas. El atajo para
+maximizar el pane necesita el modificador de la aplicación:
+`Cmd+Shift+Enter` en macOS y `Ctrl+Shift+Enter` en Linux/Windows.
 
 ## Selector de shell
 

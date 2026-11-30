@@ -38,7 +38,10 @@ use crate::git_status::{self, GitStatus};
 use crate::git_window::GitWindow;
 use crate::highlight::{self, HighlightRequest, StyledSpan};
 use crate::input;
-use crate::layout::{DividerLayout, PaneLayout, Rect, compute_layout};
+use crate::layout::{
+    DividerLayout, PANE_TOPBAR_HEIGHT, PaneLayout, Rect, TopbarButton, TopbarLayout,
+    compute_layout_with_chrome, topbar_layout,
+};
 use crate::menu;
 use crate::render::quads::Quad;
 use crate::render::scene::{GhostText, Label, PaneLayer, Scene};
@@ -61,7 +64,7 @@ use crate::term::frame::{Background, Cursor, CursorShapeKind, Frame, Row, Run};
 use crate::term::program_status::{BlockKind, ProgramRecord, ProgramState};
 use crate::ui;
 use crate::workspace::{
-    CloseOutcome, Pane, PaneId, PaneRestore, SplitDirection, Tab, TabId, Workspace,
+    CloseOutcome, LayoutNode, Pane, PaneId, PaneRestore, SplitDirection, Tab, TabId, Workspace,
 };
 
 const GIT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -1138,6 +1141,29 @@ enum FocusDirection {
 enum DragState {
     Split(u64),
     Editor,
+    Pane(PaneDrag),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PaneDrag {
+    pane: PaneId,
+    source_tab: TabId,
+    start_cursor: PhysicalPosition<f64>,
+    active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneDragTarget {
+    /// Dropping on the centre of another pane swaps both terminals.
+    Swap { tab: TabId, pane: PaneId },
+    /// Dropping on a pane edge moves the pane there.
+    MoveSide {
+        tab: TabId,
+        pane: PaneId,
+        direction: SplitDirection,
+    },
+    /// Dropping on a sidebar session moves the pane to that tab.
+    Tab(TabId),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1218,6 +1244,10 @@ struct WindowState {
     cursor_icon: CursorIcon,
     scroll_accumulators: HashMap<PaneId, f32>,
     drag: Option<DragState>,
+    pane_drag_target: Option<PaneDragTarget>,
+    topbar_hover: Option<(PaneId, Option<TopbarButton>)>,
+    topbar_pressed: bool,
+    last_topbar_click: Option<(Instant, PaneId)>,
     selecting: Option<PaneId>,
     last_click: Option<(Instant, Point, PaneId)>,
     processes: Option<System>,
@@ -2005,6 +2035,10 @@ impl WindowState {
             cursor_icon: CursorIcon::Default,
             scroll_accumulators: HashMap::new(),
             drag: None,
+            pane_drag_target: None,
+            topbar_hover: None,
+            topbar_pressed: false,
+            last_topbar_click: None,
             selecting: None,
             last_click: None,
             processes: System::new().ok(),
@@ -2245,6 +2279,12 @@ impl WindowState {
                 self.clear_link_hover();
                 self.title_hover = None;
                 self.about_hover = None;
+                self.topbar_hover = None;
+                self.topbar_pressed = false;
+                if matches!(self.drag, Some(DragState::Pane(_))) {
+                    self.drag = None;
+                    self.pane_drag_target = None;
+                }
                 self.set_cursor(CursorIcon::Default);
                 self.window.request_redraw();
             }
@@ -2291,6 +2331,12 @@ impl WindowState {
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                if !focused && matches!(self.drag, Some(DragState::Pane(_))) {
+                    self.drag = None;
+                    self.pane_drag_target = None;
+                    self.topbar_pressed = false;
+                    self.set_cursor(CursorIcon::Default);
+                }
                 if focused {
                     let now = Instant::now();
                     self.last_cwd_poll = now.checked_sub(Duration::from_millis(750)).unwrap_or(now);
@@ -2409,6 +2455,12 @@ impl WindowState {
             (height - title_height).max(1.0),
         );
 
+        if let Some(tab) = self.workspace.active_tab_mut()
+            && tab.zoomed.is_some_and(|pane| !tab.layout.contains(pane))
+        {
+            tab.zoomed = None;
+        }
+
         let Some(tab) = self.workspace.active_tab() else {
             self.view = ViewLayout {
                 sidebar: sidebar_layout,
@@ -2493,14 +2545,22 @@ impl WindowState {
             });
         }
 
-        let layout = compute_layout(
-            &tab.layout,
+        let zoomed_layout;
+        let layout_root = if let Some(pane) = tab.zoomed {
+            zoomed_layout = LayoutNode::Leaf(pane);
+            &zoomed_layout
+        } else {
+            &tab.layout
+        };
+        let layout = compute_layout_with_chrome(
+            layout_root,
             terminal_area,
             gap,
             padding,
             padding_left,
             // A compact but readable line for the Git bubbles.
             (26.0 * scale).round().max(18.0),
+            self.renderer.physical(PANE_TOPBAR_HEIGHT),
         );
         let pane_specs: Vec<(PaneId, Rect)> = layout
             .panes
@@ -2952,6 +3012,8 @@ impl WindowState {
     fn relayout(&mut self, config: &Config) {
         // Pane frames do not depend on the viewport position; terminal content
         // changes are invalidated through `dirty_panes`/`Term::damage`.
+        self.topbar_hover = None;
+        self.pane_drag_target = None;
         self.editor_frame_cache = None;
         self.diff_frame_cache = None;
         if self
@@ -3395,6 +3457,11 @@ impl WindowState {
         self.scrollback_queue.retain(|queued| *queued != pane);
         if self.selecting == Some(pane) {
             self.selecting = None;
+        }
+        if matches!(self.drag, Some(DragState::Pane(drag)) if drag.pane == pane) {
+            self.drag = None;
+            self.pane_drag_target = None;
+            self.topbar_pressed = false;
         }
         if self
             .last_click
@@ -3937,14 +4004,20 @@ impl WindowState {
             .retain(|pane_id| self.workspace.pane(*pane_id).is_some());
 
         // Several splits commonly share a directory. Inspect each distinct cwd
-        // once and fan the result out to every pane in that group.
+        // once and fan the result out to every pane in that group. Hidden panes
+        // in a zoomed tab are included so their footers are ready on restore.
+        let active_panes = self
+            .workspace
+            .active_tab()
+            .map(Tab::leaves)
+            .unwrap_or_default();
         let mut groups: HashMap<PathBuf, Vec<PaneId>> = HashMap::new();
-        for pane_layout in &self.view.panes {
-            let Some(pane) = self.workspace.pane(pane_layout.id) else {
+        for pane_id in active_panes {
+            let Some(pane) = self.workspace.pane(pane_id) else {
                 continue;
             };
             let cwd = pane.cwd.clone().unwrap_or_else(default_directory);
-            groups.entry(cwd).or_default().push(pane_layout.id);
+            groups.entry(cwd).or_default().push(pane_id);
         }
         for (cwd, panes) in groups {
             self.request_git_status_group(panes, cwd);
@@ -5688,12 +5761,13 @@ impl WindowState {
                 // Closing the whole session is intentional even while editing.
                 // The editor keeps its buffer if other sessions remain.
                 KeyCode::KeyX if self.modifiers.shift_key() => return false,
-                // Split shortcuts stay global even while editing.
+                // Split and pane-zoom shortcuts stay global even while editing.
                 KeyCode::ArrowLeft
                 | KeyCode::ArrowRight
                 | KeyCode::ArrowUp
                 | KeyCode::ArrowDown
                 | KeyCode::KeyD
+                | KeyCode::Enter
                     if self.modifiers.shift_key() =>
                 {
                     return false;
@@ -6021,6 +6095,107 @@ impl WindowState {
             self.update_window_title();
             self.window.request_redraw();
         }
+    }
+
+    fn toggle_focused_pane_zoom(&mut self, config: &Config) {
+        if let Some(pane) = self.workspace.focused_pane() {
+            self.toggle_pane_zoom(pane, config);
+        }
+    }
+
+    fn toggle_pane_zoom(&mut self, pane: PaneId, config: &Config) {
+        self.close_search();
+        self.clear_link_hover();
+        self.clear_completion();
+        self.branch_menu = None;
+        self.selecting = None;
+        self.drag = None;
+        self.pane_drag_target = None;
+        if self.workspace.toggle_zoom(pane).is_some() {
+            self.focus = Focus::Terminal;
+            self.relayout(config);
+        } else {
+            self.window.request_redraw();
+        }
+    }
+
+    fn finish_pane_drag(&mut self, config: &Config) {
+        let Some(DragState::Pane(drag)) = self.drag else {
+            return;
+        };
+        let target = self.pane_drag_target.take();
+        self.drag = None;
+        self.topbar_hover = None;
+        self.topbar_pressed = false;
+        self.set_cursor(CursorIcon::Default);
+
+        if drag.active {
+            self.last_topbar_click = None;
+            let changed = match target {
+                Some(PaneDragTarget::Swap { pane, .. }) => {
+                    self.workspace.swap_panes(drag.pane, pane)
+                }
+                Some(PaneDragTarget::MoveSide {
+                    pane, direction, ..
+                }) => self
+                    .workspace
+                    .move_pane_within_tab(drag.pane, pane, direction),
+                Some(PaneDragTarget::Tab(tab)) => {
+                    let moved =
+                        self.workspace
+                            .move_pane_to_tab(drag.pane, tab, SplitDirection::Right);
+                    if moved {
+                        self.sidebar.collapsed_tabs.remove(&tab);
+                    }
+                    moved
+                }
+                None => false,
+            };
+            if changed {
+                self.focus = Focus::Terminal;
+                self.relayout(config);
+                self.save_session(config, false);
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn pane_drag_target_at(
+        &self,
+        drag: PaneDrag,
+        position: PhysicalPosition<f64>,
+    ) -> Option<PaneDragTarget> {
+        let x = position.x as f32;
+        let y = position.y as f32;
+
+        if self.view.sidebar.rect.width > 0.0 && self.view.sidebar.rect.contains(x, y) {
+            let tab = match sidebar::hit_test(&self.view.sidebar, x, y) {
+                Some(SidebarHit::Select(tab)) | Some(SidebarHit::ToggleWorkspace(tab)) => Some(tab),
+                Some(SidebarHit::SelectPane(tab, _)) => Some(tab),
+                _ => None,
+            };
+            return tab
+                .filter(|tab| *tab != drag.source_tab)
+                .map(PaneDragTarget::Tab);
+        }
+
+        let tab = self.workspace.active_tab_id()?;
+        if tab != drag.source_tab {
+            return None;
+        }
+        self.view.panes.iter().find_map(|pane| {
+            if pane.id == drag.pane || !pane.outer.contains(x, y) {
+                return None;
+            }
+            match pane_drop_direction(pane.outer, x, y) {
+                Some(direction) => Some(PaneDragTarget::MoveSide {
+                    tab,
+                    pane: pane.id,
+                    direction,
+                }),
+                None => Some(PaneDragTarget::Swap { tab, pane: pane.id }),
+            }
+        })
     }
 
     fn focused_pane(&self) -> Option<&Pane> {
@@ -6780,6 +6955,20 @@ impl WindowState {
             return;
         }
 
+        if let Some(DragState::Pane(drag)) = self.drag {
+            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                self.drag = None;
+                self.pane_drag_target = None;
+                self.topbar_hover = None;
+                self.set_cursor(CursorIcon::Default);
+                self.window.request_redraw();
+                return;
+            }
+            if drag.active {
+                return;
+            }
+        }
+
         if self.about_open && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
             self.close_about();
             return;
@@ -7337,6 +7526,10 @@ impl WindowState {
                 self.new_terminal(config);
                 true
             }
+            KeyCode::Enter if shift => {
+                self.toggle_focused_pane_zoom(config);
+                true
+            }
             KeyCode::KeyN if shift => {
                 self.toggle_profile_menu(config);
                 true
@@ -7380,9 +7573,9 @@ impl WindowState {
                 true
             }
             KeyCode::Backquote => {
-                self.workspace.cycle_pane(true);
-                self.update_window_title();
-                self.window.request_redraw();
+                if self.workspace.cycle_pane(true) {
+                    self.relayout(config);
+                }
                 true
             }
             KeyCode::BracketLeft => {
@@ -7523,6 +7716,28 @@ impl WindowState {
                         self.relayout(config);
                     }
                 }
+                DragState::Pane(mut pane_drag) => {
+                    let threshold = 4.0 * self.renderer.scale_factor();
+                    let dx = position.x - pane_drag.start_cursor.x;
+                    let dy = position.y - pane_drag.start_cursor.y;
+                    if !pane_drag.active && (dx * dx + dy * dy).sqrt() > threshold {
+                        pane_drag.active = true;
+                        self.topbar_hover = None;
+                        self.last_topbar_click = None;
+                        self.selecting = None;
+                        self.clear_link_hover();
+                        self.window.request_redraw();
+                    }
+                    if pane_drag.active {
+                        let target = self.pane_drag_target_at(pane_drag, position);
+                        if target != self.pane_drag_target {
+                            self.pane_drag_target = target;
+                            self.window.request_redraw();
+                        }
+                        self.set_cursor(CursorIcon::Grabbing);
+                    }
+                    self.drag = Some(DragState::Pane(pane_drag));
+                }
             }
             return;
         }
@@ -7609,7 +7824,21 @@ impl WindowState {
             self.window.request_redraw();
         }
 
-        let cursor = if let Some(direction) = self.resize_direction_at(x, y) {
+        let topbar_hover = self
+            .topbar_at(x, y)
+            .map(|(pane, topbar)| (pane, topbar.button_at(x, y)));
+        if topbar_hover != self.topbar_hover {
+            self.topbar_hover = topbar_hover;
+            self.window.request_redraw();
+        }
+
+        let cursor = if let Some((_, button)) = self.topbar_hover {
+            if button.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Grab
+            }
+        } else if let Some(direction) = self.resize_direction_at(x, y) {
             cursor_for_resize(direction)
         } else if self.title_hover.is_some()
             || self.about_hover.is_some()
@@ -7632,10 +7861,24 @@ impl WindowState {
         let x = self.cursor_position.x as f32;
         let y = self.cursor_position.y as f32;
 
+        if state == ElementState::Pressed {
+            self.topbar_pressed = false;
+        }
+
         if state == ElementState::Released
             && button == MouseButton::Left
             && self.manual_resize.take().is_some()
         {
+            return;
+        }
+
+        if state == ElementState::Released && matches!(self.drag, Some(DragState::Pane(_))) {
+            self.finish_pane_drag(config);
+            return;
+        }
+
+        if state == ElementState::Released && self.topbar_pressed {
+            self.topbar_pressed = false;
             return;
         }
 
@@ -7719,6 +7962,77 @@ impl WindowState {
                 self.close_tab_menu();
                 return;
             }
+        }
+
+        if state == ElementState::Pressed
+            && button == MouseButton::Left
+            && self.sidebar.profile_menu
+            && !self.view.sidebar.rect.contains(x, y)
+        {
+            self.sidebar.profile_menu = false;
+            self.sidebar.hovered_profile = None;
+            self.relayout(config);
+            return;
+        }
+
+        if state == ElementState::Pressed
+            && button != MouseButton::Left
+            && self.topbar_at(x, y).is_some()
+        {
+            self.topbar_pressed = true;
+            return;
+        }
+
+        if state == ElementState::Pressed
+            && button == MouseButton::Left
+            && let Some((pane_id, topbar)) = self.topbar_at(x, y)
+        {
+            self.topbar_pressed = true;
+            if let Some(button) = topbar.button_at(x, y) {
+                self.last_topbar_click = None;
+                self.topbar_hover = None;
+                match button {
+                    TopbarButton::Close => self.close_pane(pane_id, event_loop, config),
+                    TopbarButton::Maximize => {
+                        let _ = self.workspace.focus_pane(pane_id);
+                        self.toggle_pane_zoom(pane_id, config);
+                    }
+                }
+                return;
+            }
+
+            self.close_search();
+            self.clear_link_hover();
+            self.clear_completion();
+            self.branch_menu = None;
+            self.selecting = None;
+            self.last_click = None;
+            self.focus = Focus::Terminal;
+            if self.workspace.focus_pane(pane_id) {
+                self.sync_explorer_to_focused();
+                self.update_window_title();
+            }
+
+            let now = Instant::now();
+            let double_click = self.last_topbar_click.is_some_and(|(time, last)| {
+                last == pane_id && now.duration_since(time) < Duration::from_millis(400)
+            });
+            self.last_topbar_click = Some((now, pane_id));
+            if double_click {
+                self.last_topbar_click = None;
+                self.toggle_pane_zoom(pane_id, config);
+            } else if let Some(source_tab) = self.workspace.active_tab_id() {
+                self.drag = Some(DragState::Pane(PaneDrag {
+                    pane: pane_id,
+                    source_tab,
+                    start_cursor: self.cursor_position,
+                    active: false,
+                }));
+                self.pane_drag_target = None;
+                self.set_cursor(CursorIcon::Grab);
+                self.window.request_redraw();
+            }
+            return;
         }
 
         if state == ElementState::Pressed && button == MouseButton::Left {
@@ -7880,6 +8194,7 @@ impl WindowState {
 
         if state == ElementState::Pressed {
             self.focus = Focus::Terminal;
+            self.last_topbar_click = None;
             self.workspace.focus_pane(pane_id);
             self.sync_explorer_to_focused();
             self.update_window_title();
@@ -7982,6 +8297,10 @@ impl WindowState {
     fn on_mouse_wheel(&mut self, delta: MouseScrollDelta, config: &Config) {
         let x = self.cursor_position.x as f32;
         let y = self.cursor_position.y as f32;
+
+        if matches!(self.drag, Some(DragState::Pane(_))) || self.topbar_at(x, y).is_some() {
+            return;
+        }
 
         if self.branch_menu.is_some() && self.handle_branch_menu_wheel(delta, config) {
             return;
@@ -8167,6 +8486,27 @@ impl WindowState {
             .iter()
             .find(|pane| pane.outer.contains(x, y))
             .map(|pane| pane.id)
+    }
+
+    fn show_maximize_button(&self) -> bool {
+        self.workspace
+            .active_tab()
+            .is_some_and(|tab| tab.zoomed.is_some() || tab.layout.leaf_count() > 1)
+    }
+
+    fn pane_topbar_layout(&self, pane: &PaneLayout) -> TopbarLayout {
+        topbar_layout(
+            pane.topbar,
+            self.renderer.scale_factor() as f32,
+            self.show_maximize_button(),
+        )
+    }
+
+    fn topbar_at(&self, x: f32, y: f32) -> Option<(PaneId, TopbarLayout)> {
+        self.view.panes.iter().find_map(|pane| {
+            let topbar = self.pane_topbar_layout(pane);
+            topbar.bar.contains(x, y).then_some((pane.id, topbar))
+        })
     }
 
     fn sidebar_insertion_index(&self, y: f32) -> usize {
@@ -8765,6 +9105,8 @@ impl WindowState {
             });
         }
 
+        self.build_pane_topbars(theme, &mut quads, &mut labels, scale, ui_font_size, focused);
+
         for (_, content, frame, _, _) in &frames {
             for (row_index, row) in frame.rows.iter().enumerate() {
                 let y = content.y + row_index as f32 * metrics.height;
@@ -8781,6 +9123,8 @@ impl WindowState {
                 }
             }
         }
+
+        self.build_pane_drag_highlight(&mut quads, theme, scale);
 
         if let Some(search) = &self.search
             && let Some(pane) = self.workspace.pane(search.pane)
@@ -9408,6 +9752,221 @@ impl WindowState {
             );
             let size = PhysicalSize::new(metrics.width as u32, metrics.height as u32);
             self.window.set_ime_cursor_area(position, size);
+        }
+    }
+
+    fn build_pane_topbars(
+        &self,
+        theme: &Theme,
+        quads: &mut Vec<Quad>,
+        labels: &mut Vec<Label>,
+        scale: f32,
+        ui_font_size: f32,
+        focused: PaneId,
+    ) {
+        let show_maximize = self.show_maximize_button();
+        let zoomed = self.workspace.active_tab().and_then(|tab| tab.zoomed);
+        let title_font = (ui_font_size * 0.82).max(10.0);
+        let line_height = title_font * 1.3;
+
+        for pane_layout in &self.view.panes {
+            let bar = pane_layout.topbar;
+            if bar.width <= 1.0 || bar.height <= 1.0 {
+                continue;
+            }
+            let topbar = topbar_layout(bar, scale, show_maximize);
+            let is_focused = pane_layout.id == focused;
+            let border_color = if is_focused {
+                theme.accent
+            } else {
+                theme.border
+            };
+            let border = if is_focused {
+                (2.0 * scale).max(1.0)
+            } else {
+                scale.max(1.0)
+            };
+
+            quads.push(Quad::new(
+                bar.x,
+                bar.y,
+                bar.width,
+                bar.height,
+                to_linear(theme.sidebar_background, 1.0),
+            ));
+            quads.push(Quad::new(
+                bar.x,
+                bar.bottom() - border,
+                bar.width,
+                border,
+                to_linear(border_color, 1.0),
+            ));
+
+            let title = self
+                .workspace
+                .pane(pane_layout.id)
+                .and_then(|pane| pane_label(pane, &self.shells))
+                .or_else(|| {
+                    self.pending_spawns
+                        .get(&pane_layout.id)
+                        .and_then(|spawn| self.shells.get(&spawn.profile_id))
+                        .map(|profile| profile.short.clone())
+                })
+                .unwrap_or_else(|| "Terminal".to_owned());
+            labels.push(Label {
+                text: title,
+                x: topbar.title.x,
+                y: topbar.title.y + (topbar.title.height - line_height) / 2.0,
+                width: topbar.title.width,
+                font_size: title_font,
+                color: if is_focused {
+                    theme.sidebar_text
+                } else {
+                    theme.sidebar_text_dim
+                },
+                bold: is_focused,
+            });
+
+            let hovered = self
+                .topbar_hover
+                .and_then(|(pane, button)| (pane == pane_layout.id).then_some(button))
+                .flatten();
+            let icon_color = if is_focused {
+                theme.sidebar_text
+            } else {
+                theme.sidebar_text_dim
+            };
+
+            if let Some(maximize) = topbar.maximize {
+                if hovered == Some(TopbarButton::Maximize) {
+                    push_topbar_hover(quads, maximize, scale, theme);
+                }
+                let color = if hovered == Some(TopbarButton::Maximize) {
+                    theme.foreground
+                } else {
+                    icon_color
+                };
+                push_maximize_icon(
+                    quads,
+                    maximize,
+                    scale,
+                    zoomed == Some(pane_layout.id),
+                    color,
+                );
+            }
+
+            if hovered == Some(TopbarButton::Close) {
+                push_topbar_hover(quads, topbar.close, scale, theme);
+            }
+            let close_color = if hovered == Some(TopbarButton::Close) {
+                theme.diff_remove_text
+            } else {
+                icon_color
+            };
+            push_close_icon(quads, topbar.close, scale, close_color);
+        }
+    }
+
+    fn build_pane_drag_highlight(&self, quads: &mut Vec<Quad>, theme: &Theme, scale: f32) {
+        let Some(target) = self.pane_drag_target else {
+            return;
+        };
+        let outline = (2.0 * scale).max(1.0);
+        let accent = to_linear(theme.accent, 1.0);
+        let fill = to_linear(theme.accent, 0.18);
+
+        match target {
+            PaneDragTarget::Swap { tab, pane } => {
+                if self.workspace.active_tab_id() != Some(tab) {
+                    return;
+                }
+                let Some(layout) = self.view.panes.iter().find(|layout| layout.id == pane) else {
+                    return;
+                };
+                quads.push(Quad::new(
+                    layout.outer.x,
+                    layout.outer.y,
+                    layout.outer.width,
+                    layout.outer.height,
+                    to_linear(theme.accent, 0.08),
+                ));
+                push_rect_outline(quads, layout.outer, outline, accent);
+            }
+            PaneDragTarget::MoveSide {
+                tab,
+                pane,
+                direction,
+            } => {
+                if self.workspace.active_tab_id() != Some(tab) {
+                    return;
+                }
+                let Some(layout) = self.view.panes.iter().find(|layout| layout.id == pane) else {
+                    return;
+                };
+                let outer = layout.outer;
+                let half = match direction {
+                    SplitDirection::Left => {
+                        Rect::new(outer.x, outer.y, outer.width * 0.5, outer.height)
+                    }
+                    SplitDirection::Right => Rect::new(
+                        outer.x + outer.width * 0.5,
+                        outer.y,
+                        outer.width * 0.5,
+                        outer.height,
+                    ),
+                    SplitDirection::Up => {
+                        Rect::new(outer.x, outer.y, outer.width, outer.height * 0.5)
+                    }
+                    SplitDirection::Down => Rect::new(
+                        outer.x,
+                        outer.y + outer.height * 0.5,
+                        outer.width,
+                        outer.height * 0.5,
+                    ),
+                };
+                quads.push(Quad::new(half.x, half.y, half.width, half.height, fill));
+                match direction {
+                    SplitDirection::Left => {
+                        quads.push(Quad::new(outer.x, outer.y, outline, outer.height, accent))
+                    }
+                    SplitDirection::Right => quads.push(Quad::new(
+                        outer.right() - outline,
+                        outer.y,
+                        outline,
+                        outer.height,
+                        accent,
+                    )),
+                    SplitDirection::Up => {
+                        quads.push(Quad::new(outer.x, outer.y, outer.width, outline, accent))
+                    }
+                    SplitDirection::Down => quads.push(Quad::new(
+                        outer.x,
+                        outer.bottom() - outline,
+                        outer.width,
+                        outline,
+                        accent,
+                    )),
+                }
+            }
+            PaneDragTarget::Tab(tab) => {
+                for row in &self.view.sidebar.rows {
+                    let SidebarRow::Workspace(item) = row else {
+                        continue;
+                    };
+                    if item.tab != tab {
+                        continue;
+                    }
+                    quads.push(Quad::new(
+                        item.rect.x,
+                        item.rect.y,
+                        item.rect.width,
+                        item.rect.height,
+                        to_linear(theme.accent, 0.22),
+                    ));
+                    push_rect_outline(quads, item.rect, outline, accent);
+                    break;
+                }
+            }
         }
     }
 
@@ -11542,6 +12101,57 @@ fn push_close_icon(quads: &mut Vec<Quad>, rect: Rect, scale: f32, color: Rgb) {
             thickness / 2.0,
             to_linear(color, 1.0),
         ));
+    }
+}
+
+fn push_topbar_hover(quads: &mut Vec<Quad>, rect: Rect, scale: f32, theme: &Theme) {
+    let padding = (2.0 * scale).max(1.0);
+    quads.push(Quad::rounded(
+        rect.x - padding,
+        rect.y - padding,
+        rect.width + padding * 2.0,
+        rect.height + padding * 2.0,
+        3.0 * scale,
+        to_linear(theme.sidebar_hover, 1.0),
+    ));
+}
+
+fn push_rect_outline(quads: &mut Vec<Quad>, rect: Rect, thickness: f32, color: [f32; 4]) {
+    quads.push(Quad::new(rect.x, rect.y, rect.width, thickness, color));
+    quads.push(Quad::new(
+        rect.x,
+        rect.bottom() - thickness,
+        rect.width,
+        thickness,
+        color,
+    ));
+    quads.push(Quad::new(rect.x, rect.y, thickness, rect.height, color));
+    quads.push(Quad::new(
+        rect.right() - thickness,
+        rect.y,
+        thickness,
+        rect.height,
+        color,
+    ));
+}
+
+fn pane_drop_direction(rect: Rect, x: f32, y: f32) -> Option<SplitDirection> {
+    if !rect.contains(x, y) || rect.width <= 1.0 || rect.height <= 1.0 {
+        return None;
+    }
+    let edge = 0.3;
+    let horizontal = (x - rect.x) / rect.width;
+    let vertical = (y - rect.y) / rect.height;
+    if horizontal < edge {
+        Some(SplitDirection::Left)
+    } else if horizontal > 1.0 - edge {
+        Some(SplitDirection::Right)
+    } else if vertical < edge {
+        Some(SplitDirection::Up)
+    } else if vertical > 1.0 - edge {
+        Some(SplitDirection::Down)
+    } else {
+        None
     }
 }
 

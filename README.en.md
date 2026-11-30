@@ -25,6 +25,8 @@ search, autocomplete, a per-terminal Git footer and separate windows for
 - Real PTY on Unix and ConPTY on Windows, with full VT support.
 - GPU rendering with `wgpu`, `glyphon` and `cosmic-text`.
 - Sidebar with collapsible sessions, panes, splits and a file explorer.
+- Per-pane topbar with maximize/restore, close, and drag to swap or move panes
+  across tabs.
 - Literal scrollback search and links with `Ctrl/Cmd+Click`.
 - Built-in editor with TextMate highlighting.
 - Autocomplete for history, commands, paths and Git branches/tags.

@@ -220,6 +220,124 @@ fn drag_targets_cannot_cross_the_pinned_boundary() {
 }
 
 #[test]
+fn swapping_leaves_preserves_the_tree_shape() {
+    let mut tree = LayoutNode::Split(Box::new(SplitNode {
+        id: 10,
+        direction: SplitDirection::Right,
+        ratio: 0.4,
+        first: Box::new(LayoutNode::Leaf(PaneId(1))),
+        second: Box::new(LayoutNode::Split(Box::new(SplitNode {
+            id: 11,
+            direction: SplitDirection::Down,
+            ratio: 0.6,
+            first: Box::new(LayoutNode::Leaf(PaneId(2))),
+            second: Box::new(LayoutNode::Leaf(PaneId(3))),
+        }))),
+    }));
+
+    assert!(tree.swap_leaves(PaneId(1), PaneId(3)));
+    let mut leaves = Vec::new();
+    tree.leaves(&mut leaves);
+    assert_eq!(leaves, vec![PaneId(3), PaneId(2), PaneId(1)]);
+
+    let before = leaves.clone();
+    assert!(!tree.swap_leaves(PaneId(1), PaneId(99)));
+    leaves.clear();
+    tree.leaves(&mut leaves);
+    assert_eq!(leaves, before);
+    assert!(!tree.swap_leaves(PaneId(1), PaneId(1)));
+}
+
+#[test]
+fn swapping_panes_relocates_terminals_in_the_same_tab() {
+    let mut workspace = Workspace::new();
+    let (_tab, first) = workspace.create_terminal();
+    let second = workspace.split_focused(SplitDirection::Right).unwrap();
+    let third = workspace.split_focused(SplitDirection::Down).unwrap();
+
+    let leaves = workspace.active_tab().unwrap().leaves();
+    assert_eq!(leaves, vec![first, second, third]);
+    assert!(workspace.swap_panes(first, third));
+    assert_eq!(
+        workspace.active_tab().unwrap().leaves(),
+        vec![third, second, first]
+    );
+    assert_eq!(workspace.focused_pane(), Some(third));
+}
+
+#[test]
+fn moving_a_pane_to_another_tab_keeps_both_layouts_valid() {
+    let mut workspace = Workspace::new();
+    let (first_tab, first) = workspace.create_terminal();
+    let second = workspace.split_focused(SplitDirection::Right).unwrap();
+    let (second_tab, third) = workspace.create_terminal();
+
+    workspace.select_tab(first_tab);
+    assert!(workspace.move_pane_to_tab(second, second_tab, SplitDirection::Right));
+    assert_eq!(workspace.active_tab_id(), Some(second_tab));
+    assert_eq!(workspace.focused_pane(), Some(second));
+    assert_eq!(workspace.active_tab().unwrap().layout.leaf_count(), 2);
+    assert_eq!(
+        workspace.active_tab().unwrap().leaves(),
+        vec![third, second]
+    );
+    assert_eq!(workspace.tabs.len(), 2);
+    assert_eq!(workspace.tabs[0].leaves(), vec![first]);
+
+    assert!(workspace.move_pane_to_tab(first, second_tab, SplitDirection::Down));
+    assert_eq!(workspace.tabs.len(), 1);
+    assert_eq!(workspace.active_tab_id(), Some(second_tab));
+    assert_eq!(workspace.active_tab().unwrap().layout.leaf_count(), 3);
+    assert!(workspace.active_tab().unwrap().layout.contains(first));
+}
+
+#[test]
+fn moving_a_pane_to_one_side_keeps_focus_and_leaf_count() {
+    let mut workspace = Workspace::new();
+    let (_tab, first) = workspace.create_terminal();
+    let _second = workspace.split_focused(SplitDirection::Right).unwrap();
+    let third = workspace.split_focused(SplitDirection::Down).unwrap();
+
+    assert!(workspace.move_pane_within_tab(third, first, SplitDirection::Left));
+    let tab = workspace.active_tab().unwrap();
+    assert_eq!(tab.layout.leaf_count(), 3);
+    assert_eq!(tab.focused, third);
+    assert!(!workspace.move_pane_within_tab(third, third, SplitDirection::Left));
+}
+
+#[test]
+fn zooming_a_pane_survives_relayout_until_focus_or_split_changes() {
+    let mut workspace = Workspace::new();
+    let (_tab, first) = workspace.create_terminal();
+    let second = workspace.split_focused(SplitDirection::Right).unwrap();
+
+    assert_eq!(workspace.toggle_zoom(first), Some(true));
+    assert_eq!(workspace.active_tab().unwrap().zoomed, Some(first));
+    assert_eq!(workspace.focused_pane(), Some(first));
+    assert_eq!(workspace.toggle_zoom(first), Some(false));
+
+    assert_eq!(workspace.toggle_zoom(first), Some(true));
+    assert!(workspace.focus_pane(second));
+    assert_eq!(workspace.active_tab().unwrap().zoomed, None);
+
+    assert_eq!(workspace.toggle_zoom(first), Some(true));
+    assert!(workspace.split_focused(SplitDirection::Down).is_some());
+    assert_eq!(workspace.active_tab().unwrap().zoomed, None);
+
+    assert_eq!(workspace.toggle_zoom(first), Some(true));
+    assert_eq!(workspace.close_pane(first), CloseOutcome::PaneClosed);
+    assert_eq!(workspace.active_tab().unwrap().zoomed, None);
+}
+
+#[test]
+fn a_single_pane_cannot_be_zoomed() {
+    let mut workspace = Workspace::new();
+    let (_tab, pane) = workspace.create_terminal();
+    assert_eq!(workspace.toggle_zoom(pane), None);
+    assert_eq!(workspace.active_tab().unwrap().zoomed, None);
+}
+
+#[test]
 fn custom_titles_override_the_automatic_title() {
     let mut workspace = Workspace::new();
     let (tab, _) = workspace.create_terminal();

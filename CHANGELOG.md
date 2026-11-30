@@ -8,6 +8,13 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Added
 
+- Topbar por pane con título, botón de maximizar/restaurar y `×` de cerrar.
+  Maximizar ocupa el área de terminal sin ocultar la sidebar ni el editor
+  (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter` o doble clic en la topbar). Arrastrar
+  la topbar reorganiza el layout: soltar en el centro de otro pane los
+  intercambia, soltar en un borde lo mueve a ese lado y soltar sobre una sesión
+  de la sidebar lo mueve a esa pestaña; `Esc` cancela el arrastre. El foco y el
+  estado Git de cada pane se conservan.
 - Firma y notarización de macOS automatizadas en el workflow de instaladores:
   importa los certificados Developer ID desde secrets, firma la app, el DMG y
   el PKG, y notariza y grapa ambos instaladores. Requiere Apple Developer

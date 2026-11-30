@@ -11,6 +11,7 @@
 | Close pane (session if it is the last one) | `Cmd+W` |
 | Close the whole session (all panes) | `Cmd+Shift+X` (or `Cmd+Shift+W`) |
 | Split (left/right/up/down) | `Cmd+Shift+←/→/↑/↓` (or `Cmd+Shift+D` right / `Cmd+Shift+S` down) |
+| Maximize / restore focused pane | `Cmd+Shift+Enter` |
 | Switch terminal | `Cmd+Shift+[` / `]`, `Cmd+1..9`, `Ctrl+Tab` |
 | Rename active session | `F2` |
 | Move focus between panes | `Cmd+Alt+arrows`, <kbd>Cmd+&#96;</kbd> |
@@ -38,6 +39,7 @@
 | Close focused pane (session if it is the last one) | `Ctrl+Shift+W` |
 | Close the whole session (all panes) | `Ctrl+Shift+X` |
 | Split (left/right/up/down) | `Ctrl+Shift+←/→/↑/↓` (or `Ctrl+Shift+D` right / `Ctrl+Shift+S` down) |
+| Maximize / restore focused pane | `Ctrl+Shift+Enter` |
 | Switch terminal | `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+Shift+[ / ]` |
 | Rename active session | `F2` |
 | Move focus between panes | `Ctrl+Alt+arrows`, <kbd>Ctrl+Shift+&#96;</kbd> |
@@ -71,9 +73,11 @@ The terminal font size can be changed live with those shortcuts. The value is
 saved automatically to `font_size` in `config.toml`; `0` restores the default
 (14 pt).
 
-`Shift+Enter` sends a linefeed (`LF`) to the terminal, which is what OpenCode,
-Claude Code and Codex use to insert a line break in the prompt. `Ctrl+J` and
-`Alt+Enter` also work as alternatives.
+`Shift+Enter` on its own sends a linefeed (`LF`) to the terminal, which is what
+OpenCode, Claude Code and Codex use to insert a line break in the prompt.
+`Ctrl+J` and `Alt+Enter` also work as alternatives. The maximize-pane shortcut
+needs the app modifier: `Cmd+Shift+Enter` on macOS and `Ctrl+Shift+Enter` on
+Linux/Windows.
 
 ## Shell selector
 

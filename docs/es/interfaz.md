@@ -61,7 +61,15 @@ Dentro de cada sesión:
   sesión completa.
 - Los nuevos panes aparecen como hijos del árbol y expanden la sesión.
 - Los divisores se arrastran con el ratón.
-- El pane enfocado muestra un borde de acento.
+- Cada pane tiene una topbar compacta con su título, el botón
+  **maximizar/restaurar** y la **X** de cerrar. Clic en la topbar enfoca el
+  pane; doble clic o `Cmd+Shift+Enter` / `Ctrl+Shift+Enter` maximiza o
+  restaura. El pane maximizado ocupa el área de terminal: la sidebar y el
+  editor siguen visibles y el resto de panes siguen ejecutándose ocultos.
+- Arrastra la topbar para reorganizar: soltar en el centro de otro pane
+  intercambia ambos; soltar en un borde lo mueve a ese lado; soltar sobre una
+  sesión de la sidebar lo mueve a esa pestaña. `Esc` cancela el arrastre.
+- El pane enfocado se marca con el acento en su topbar.
 - `Cmd+Alt+flechas` / `Ctrl+Alt+flechas`: mover el foco.
 - <kbd>Cmd+&#96;</kbd> / <kbd>Ctrl+Shift+&#96;</kbd>: ciclar panes.
 
@@ -75,6 +83,9 @@ y se recupera en el siguiente arranque:
 - Perfil de shell y directorio de trabajo de cada pane.
 - Tamaño, posición y estado maximizado de la ventana.
 - Scrollback de cada terminal (texto y colores, sin secuencias OSC).
+
+El pane maximizado es estado de vista: al reiniciar se recupera el layout de
+splits sin maximizar.
 
 Los procesos que estaban corriendo no se recuperan: se lanzan shells nuevos en
 el directorio guardado. El historial de comandos sigue viviendo en el shell.

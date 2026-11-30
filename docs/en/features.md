@@ -16,6 +16,8 @@ and memory usage low.
 - Collapsible sessions with child panes and right/down splits; draggable
   dividers.
 - Each pane has its own shell, cwd, scrollback and VT state.
+- Per-pane topbar with maximize/restore, close, and drag to swap panes or move
+  them to another session.
 - Literal scrollback search with *smart case*, navigation and match
   highlighting; `OSC 8` links and plain URLs with `Ctrl/Cmd+Click`.
 - Sidebar with drag-to-reorder sessions and persisted order.

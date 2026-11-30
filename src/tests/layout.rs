@@ -56,6 +56,56 @@ fn insets_only_the_left_side_of_the_grid() {
 }
 
 #[test]
+fn reserves_space_for_the_pane_topbar() {
+    let tree = LayoutNode::Leaf(PaneId(1));
+    let layout = compute_layout_with_chrome(
+        &tree,
+        Rect::new(0.0, 0.0, 100.0, 80.0),
+        2.0,
+        4.0,
+        0.0,
+        12.0,
+        20.0,
+    );
+
+    let pane = layout.panes[0];
+    assert_eq!(pane.topbar.x, 4.0);
+    assert_eq!(pane.topbar.y, 4.0);
+    assert_eq!(pane.topbar.width, 92.0);
+    assert_eq!(pane.topbar.height, 20.0);
+    assert_eq!(pane.content.y, 24.0);
+    assert_eq!(pane.content.height, 40.0);
+    assert_eq!(pane.footer.y, 64.0);
+    assert_eq!(pane.footer.height, 12.0);
+}
+
+#[test]
+fn topbar_controls_fit_beside_the_title() {
+    let bar = Rect::new(0.0, 0.0, 300.0, 24.0);
+    let layout = topbar_layout(bar, 1.0, true);
+    let maximize = layout.maximize.expect("maximize button");
+    assert!(layout.title.right() <= maximize.x);
+    assert!(maximize.right() <= layout.close.x);
+    assert!(layout.close.right() <= bar.right());
+    assert_eq!(
+        layout.button_at(maximize.center().0, maximize.center().1),
+        Some(TopbarButton::Maximize)
+    );
+    assert_eq!(
+        layout.button_at(layout.close.center().0, layout.close.center().1),
+        Some(TopbarButton::Close)
+    );
+    assert_eq!(
+        layout.button_at(layout.title.center().0, layout.title.center().1),
+        None
+    );
+
+    let without_maximize = topbar_layout(bar, 1.0, false);
+    assert!(without_maximize.maximize.is_none());
+    assert!(without_maximize.title.right() <= without_maximize.close.x);
+}
+
+#[test]
 fn splits_down_with_a_gap() {
     let tree = LayoutNode::Split(Box::new(crate::workspace::SplitNode {
         id: 1,

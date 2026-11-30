@@ -62,7 +62,7 @@ src/
   git_window.rs    Ventana del gestor Git
   highlight.rs     Resaltado TextMate en background
   input.rs         Encoder xterm de teclado y ratón
-  layout.rs        Geometría de panes, splits, footer y divisores
+  layout.rs        Geometría de panes, splits, topbar, footer y divisores
   menu.rs          Menú nativo macOS
   pty.rs           PTY/ConPTY y hilo lector
   review.rs        Descubrimiento Git y parser de diffs
@@ -72,7 +72,7 @@ src/
     unix.rs        Detección en macOS/Linux
     windows.rs     cmd, PowerShell, Git Bash, MSYS2, Cygwin y WSL
   sidebar.rs       Árbol de sesiones/panes, selector de shells y hit-testing
-  workspace.rs     Sesiones (tabs), panes, splits y PTYs
+  workspace.rs     Sesiones (tabs), panes, splits, zoom y PTYs
   term/
     mod.rs         Term + parser + selección + búsqueda y enlaces
     color.rs       Paleta y conversión sRGB
@@ -156,7 +156,8 @@ instaladores completos y ConPTY se validan en el workflow de release de tags.
 Cobertura actual:
 
 - Parser VT → `Frame`: texto, colores, fondos y cursor.
-- Geometría de splits, footer y divisores.
+- Geometría de splits, topbar, footer y divisores; zonas de drop.
+- Zoom de pane y swap/move de panes entre splits y pestañas.
 - Sidebar: árbol sesión → panes, plegado, Files, selector de perfiles y
   collapse/reveal.
 - Explorador de archivos.

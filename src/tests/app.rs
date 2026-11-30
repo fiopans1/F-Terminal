@@ -40,6 +40,29 @@ fn the_window_icon_decodes() {
     assert!(window_icon().is_some());
 }
 
+#[test]
+fn pane_drop_zones_pick_edges_and_center() {
+    let rect = Rect::new(0.0, 0.0, 100.0, 80.0);
+    assert_eq!(
+        pane_drop_direction(rect, 2.0, 40.0),
+        Some(SplitDirection::Left)
+    );
+    assert_eq!(
+        pane_drop_direction(rect, 98.0, 40.0),
+        Some(SplitDirection::Right)
+    );
+    assert_eq!(
+        pane_drop_direction(rect, 50.0, 2.0),
+        Some(SplitDirection::Up)
+    );
+    assert_eq!(
+        pane_drop_direction(rect, 50.0, 78.0),
+        Some(SplitDirection::Down)
+    );
+    assert_eq!(pane_drop_direction(rect, 50.0, 40.0), None);
+    assert_eq!(pane_drop_direction(rect, 150.0, 40.0), None);
+}
+
 fn candidate(label: &str) -> complete::Candidate {
     complete::Candidate {
         append: label.to_owned(),

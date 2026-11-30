@@ -26,6 +26,8 @@ independientes para **Code Review**, **Git** y **Agentes**.
 - PTY real en Unix y ConPTY en Windows, con soporte VT completo.
 - Render GPU con `wgpu`, `glyphon` y `cosmic-text`.
 - Sidebar con sesiones plegables, panes, splits y explorador de archivos.
+- Topbar por pane con maximizar/restaurar, cerrar y arrastre para intercambiar
+  o mover panes entre pestañas.
 - Búsqueda literal en scrollback y enlaces con `Ctrl/Cmd+Click`.
 - Editor integrado con resaltado TextMate.
 - Autocompletado de historial, comandos, rutas y ramas/tags de Git.

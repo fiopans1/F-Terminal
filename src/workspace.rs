@@ -82,7 +82,6 @@ fn build_layout(spec: &LayoutSpec, panes: &[PaneId], next_id: &mut u64) -> Optio
 }
 
 impl LayoutNode {
-    #[cfg(test)]
     pub fn leaf_count(&self) -> usize {
         match self {
             Self::Leaf(_) => 1,
@@ -111,6 +110,28 @@ impl LayoutNode {
         match self {
             Self::Leaf(id) => *id == pane,
             Self::Split(split) => split.first.contains(pane) || split.second.contains(pane),
+        }
+    }
+
+    /// Swap two leaves without changing the shape of the tree. Panes keep
+    /// their PTYs, so this only changes the rectangle each terminal occupies.
+    pub fn swap_leaves(&mut self, first: PaneId, second: PaneId) -> bool {
+        if first == second || !self.contains(first) || !self.contains(second) {
+            return false;
+        }
+        self.swap_leaves_inner(first, second);
+        true
+    }
+
+    fn swap_leaves_inner(&mut self, first: PaneId, second: PaneId) {
+        match self {
+            Self::Leaf(id) if *id == first => *id = second,
+            Self::Leaf(id) if *id == second => *id = first,
+            Self::Split(split) => {
+                split.first.swap_leaves_inner(first, second);
+                split.second.swap_leaves_inner(first, second);
+            }
+            Self::Leaf(_) => {}
         }
     }
 
@@ -313,6 +334,8 @@ pub struct Tab {
     pub pinned: bool,
     pub layout: LayoutNode,
     pub focused: PaneId,
+    /// Pane temporarily expanded to the whole terminal area.
+    pub zoomed: Option<PaneId>,
     pub panes: HashMap<PaneId, Pane>,
 }
 
@@ -367,6 +390,7 @@ impl Workspace {
             pinned: false,
             layout: LayoutNode::Leaf(pane_id),
             focused: pane_id,
+            zoomed: None,
             panes: HashMap::new(),
         });
         self.active = self.tabs.len() - 1;
@@ -438,6 +462,7 @@ impl Workspace {
             pinned,
             layout,
             focused: panes[focused],
+            zoomed: None,
             panes: HashMap::new(),
         });
         self.active = self.tabs.len() - 1;
@@ -552,7 +577,10 @@ impl Workspace {
     }
 
     pub fn is_pane_visible(&self, id: PaneId) -> bool {
-        self.active_tab().is_some_and(|tab| tab.layout.contains(id))
+        self.active_tab().is_some_and(|tab| match tab.zoomed {
+            Some(zoomed) => zoomed == id,
+            None => tab.layout.contains(id),
+        })
     }
 
     pub fn select_tab(&mut self, id: TabId) -> bool {
@@ -593,6 +621,9 @@ impl Workspace {
         if !tab.layout.contains(id) {
             return false;
         }
+        if tab.zoomed.is_some_and(|zoomed| zoomed != id) {
+            tab.zoomed = None;
+        }
         tab.focused = id;
         Self::refresh_title(tab);
         true
@@ -609,6 +640,7 @@ impl Workspace {
             return None;
         }
         tab.focused = new_pane;
+        tab.zoomed = None;
         Some(new_pane)
     }
 
@@ -632,8 +664,163 @@ impl Workspace {
             (current + leaves.len() - 1) % leaves.len()
         };
         tab.focused = leaves[next];
+        tab.zoomed = None;
         Self::refresh_title(tab);
         true
+    }
+
+    /// Interchange two panes inside the same tab. Their PTYs stay attached to
+    /// each pane, so only the rectangle each terminal occupies changes.
+    pub fn swap_panes(&mut self, first: PaneId, second: PaneId) -> bool {
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.layout.contains(first) && tab.layout.contains(second))
+        else {
+            return false;
+        };
+        if !tab.layout.swap_leaves(first, second) {
+            return false;
+        }
+        tab.zoomed = None;
+        Self::refresh_title(tab);
+        true
+    }
+
+    /// Move a pane to one side of another pane in the same tab.
+    pub fn move_pane_within_tab(
+        &mut self,
+        pane: PaneId,
+        target: PaneId,
+        direction: SplitDirection,
+    ) -> bool {
+        if pane == target {
+            return false;
+        }
+        let split_id = self.alloc_id();
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.layout.contains(pane) && tab.layout.contains(target))
+        else {
+            return false;
+        };
+
+        let old = std::mem::replace(&mut tab.layout, LayoutNode::Leaf(PaneId(u64::MAX)));
+        let (new_layout, removed) = old.remove(pane);
+        let Some(mut layout) = new_layout else {
+            // Both panes were in the same tree, so removing the only leaf is
+            // impossible while a different target exists.
+            tab.layout = LayoutNode::Leaf(pane);
+            return false;
+        };
+        if !removed || !layout.contains(target) {
+            tab.layout = layout;
+            return false;
+        }
+        if !layout.split(target, pane, direction, split_id) {
+            tab.layout = layout;
+            return false;
+        }
+        tab.layout = layout;
+        tab.focused = pane;
+        tab.zoomed = None;
+        Self::refresh_title(tab);
+        true
+    }
+
+    /// Move a pane to another tab, splitting its focused pane.
+    pub fn move_pane_to_tab(
+        &mut self,
+        pane: PaneId,
+        target_tab: TabId,
+        direction: SplitDirection,
+    ) -> bool {
+        let split_id = self.alloc_id();
+        let Some(source_index) = self.tabs.iter().position(|tab| tab.layout.contains(pane)) else {
+            return false;
+        };
+        let Some(target_index) = self.tabs.iter().position(|tab| tab.id == target_tab) else {
+            return false;
+        };
+        if source_index == target_index {
+            return false;
+        }
+
+        let old = std::mem::replace(
+            &mut self.tabs[source_index].layout,
+            LayoutNode::Leaf(PaneId(u64::MAX)),
+        );
+        let (new_layout, removed) = old.remove(pane);
+        if !removed {
+            if let Some(layout) = new_layout {
+                self.tabs[source_index].layout = layout;
+            }
+            return false;
+        }
+
+        let pane_object = self.tabs[source_index].panes.remove(&pane);
+        let source_empty = new_layout.is_none();
+        if let Some(layout) = new_layout {
+            let source = &mut self.tabs[source_index];
+            source.layout = layout;
+            if source.focused == pane {
+                source.focused = source.layout.first_leaf();
+            }
+            if source.zoomed == Some(pane) || source.layout.leaf_count() == 1 {
+                source.zoomed = None;
+            }
+            Self::refresh_title(source);
+        }
+
+        if source_empty {
+            self.tabs.remove(source_index);
+            if self.tabs.is_empty() {
+                self.active = 0;
+                return false;
+            }
+        }
+
+        let Some(target_index) = self.tabs.iter().position(|tab| tab.id == target_tab) else {
+            return false;
+        };
+        let target = &mut self.tabs[target_index];
+        target.zoomed = None;
+        if let Some(pane_object) = pane_object {
+            target.panes.insert(pane, pane_object);
+        }
+        let anchor = if target.layout.contains(target.focused) {
+            target.focused
+        } else {
+            target.layout.first_leaf()
+        };
+        let inserted = target.layout.split(anchor, pane, direction, split_id);
+        debug_assert!(inserted, "target tab must contain a leaf to split");
+        if !inserted {
+            target.panes.remove(&pane);
+            return false;
+        }
+        target.focused = pane;
+        Self::refresh_title(target);
+        self.active = target_index;
+        true
+    }
+
+    /// Expand a pane over the whole terminal area, or restore the split.
+    pub fn toggle_zoom(&mut self, pane: PaneId) -> Option<bool> {
+        let tab = self.tabs.iter_mut().find(|tab| tab.layout.contains(pane))?;
+        if tab.zoomed != Some(pane) && tab.layout.leaf_count() < 2 {
+            return None;
+        }
+        if tab.zoomed == Some(pane) {
+            tab.zoomed = None;
+            Some(false)
+        } else {
+            tab.zoomed = Some(pane);
+            tab.focused = pane;
+            Self::refresh_title(tab);
+            Some(true)
+        }
     }
 
     pub fn set_pane_title(&mut self, id: PaneId, title: Option<String>) -> bool {
@@ -687,6 +874,9 @@ impl Workspace {
         );
         let (new_layout, removed) = old.remove(id);
         if !removed {
+            if let Some(layout) = new_layout {
+                self.tabs[index].layout = layout;
+            }
             return CloseOutcome::NotFound;
         }
 
@@ -696,6 +886,9 @@ impl Workspace {
             Some(layout) => {
                 let tab = &mut self.tabs[index];
                 tab.layout = layout;
+                if tab.zoomed == Some(id) || tab.layout.leaf_count() == 1 {
+                    tab.zoomed = None;
+                }
                 if tab.focused == id {
                     tab.focused = tab.layout.first_leaf();
                 }

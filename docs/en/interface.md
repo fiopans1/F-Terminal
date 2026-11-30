@@ -61,7 +61,15 @@ Inside each session:
   the whole session.
 - New panes appear as children in the tree and expand the session.
 - Dividers are dragged with the mouse.
-- The focused pane shows an accent border.
+- Each pane has a compact topbar with its title, a **maximize/restore** button
+  and a **close** `×`. Clicking the topbar focuses the pane; double-clicking it
+  or pressing `Cmd+Shift+Enter` / `Ctrl+Shift+Enter` maximizes or restores it.
+  A maximized pane fills the terminal area: the sidebar and editor stay visible
+  and the other panes keep running hidden.
+- Drag the topbar to rearrange panes: dropping on another pane's centre swaps
+  both; dropping on an edge moves it to that side; dropping on a sidebar
+  session moves it to that tab. `Esc` cancels the drag.
+- The focused pane is marked with the accent colour on its topbar.
 - `Cmd+Alt+arrows` / `Ctrl+Alt+arrows`: move focus.
 - <kbd>Cmd+&#96;</kbd> / <kbd>Ctrl+Shift+&#96;</kbd>: cycle panes.
 
@@ -75,6 +83,9 @@ restored on the next launch:
 - Each pane's shell profile and working directory.
 - Window size, position and maximized state.
 - Each terminal's scrollback (text and colors, without OSC sequences).
+
+A maximized pane is view state: restarting restores the split layout
+unmaximized.
 
 Processes that were running are not restored: new shells are launched in the
 saved directory. Command history still lives in the shell.

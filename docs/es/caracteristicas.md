@@ -14,6 +14,8 @@ consumo de memoria bajos.
 - Sesiones plegables con panes hijos y splits derecha/abajo; divisores
   arrastrables.
 - Cada pane tiene su propio shell, cwd, scrollback y estado VT.
+- Topbar por pane con maximizar/restaurar, cerrar y arrastre para intercambiar
+  panes o moverlos a otra sesión.
 - Búsqueda literal en scrollback con *smart case*, navegación y resaltado de
   coincidencias; enlaces `OSC 8` y URLs planas con `Ctrl/Cmd+Click`.
 - Sidebar con sesiones reordenables arrastrando y orden persistido.
