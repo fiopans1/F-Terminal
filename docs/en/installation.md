@@ -175,6 +175,55 @@ Windows installers are published unsigned, so SmartScreen may show its usual
 warnings. The `.deb`/`.rpm` packages use the system's base libraries; AppImage
 is not included in this iteration.
 
+### macOS: unsigned releases
+
+When no signing certificates are configured, public macOS releases are built
+in **ad-hoc** mode: they are not signed with a Developer ID or notarized by
+Apple. macOS may therefore show the **“Apple cannot verify…”** warning. This
+does not mean the package contains malware; it means Apple could not check its
+signature. If the release is signed and notarized, this warning does not appear.
+
+Only continue if you downloaded the package from F-Terminal's official releases
+page. To install the PKG:
+
+1. Open the `.pkg`. If the warning appears, click **OK**.
+2. Open **System Settings → Privacy & Security**, scroll down to **Security**
+   and click **Open Anyway** next to F-Terminal.
+3. Authenticate with Touch ID or your password and open the installer again.
+
+You can also remove the quarantine flag and open it from Terminal:
+
+```bash
+# Adjust the version if it is not 0.0.4
+pkg="$HOME/Downloads/F-Terminal-0.0.4-macos-universal.pkg"
+xattr -d com.apple.quarantine "$pkg"
+open "$pkg"
+```
+
+If the graphical installer is still blocked, install it from the command line:
+
+```bash
+sudo installer -allowUntrusted \
+  -pkg "$HOME/Downloads/F-Terminal-0.0.4-macos-universal.pkg" \
+  -target /
+```
+
+If the app is also blocked after installation, remove the app's quarantine flag
+and open it:
+
+```bash
+sudo xattr -dr com.apple.quarantine /Applications/F-Terminal.app
+open /Applications/F-Terminal.app
+```
+
+With the DMG you can do the same: remove the quarantine flag from the `.dmg`,
+mount it, drag the app to `/Applications` and run the last command.
+
+Do not disable Gatekeeper globally with `spctl --master-disable`; it is not
+necessary and reduces the security of the whole system. If you want to avoid the
+warning entirely, build F-Terminal from source on your Mac: locally generated
+artifacts are not quarantined.
+
 ---
 
 [← Back to the index](README.md)

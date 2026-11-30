@@ -49,6 +49,10 @@ cargo run
 Para compilar en release, generar instaladores o ver los requisitos completos,
 consulta [Instalación](docs/es/instalacion.md).
 
+> **macOS:** las releases públicas no están firmadas ni notarizadas por Apple,
+> así que macOS mostrará un aviso de Gatekeeper. Consulta cómo
+> [instalar el PKG sin firma](docs/es/instalacion.md#macos-releases-sin-firma).
+
 ## Documentación
 
 | Tema | Página |

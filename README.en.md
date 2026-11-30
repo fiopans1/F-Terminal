@@ -49,6 +49,10 @@ cargo run
 For release builds, installer generation or the full requirements, see
 [Installation](docs/en/installation.md).
 
+> **macOS:** public releases are not signed or notarized by Apple, so macOS
+> shows a Gatekeeper warning. See how to
+> [install the unsigned PKG](docs/en/installation.md#macos-unsigned-releases).
+
 ## Documentation
 
 | Topic | Page |

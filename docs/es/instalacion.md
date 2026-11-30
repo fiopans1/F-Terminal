@@ -176,6 +176,56 @@ Los instaladores de Windows se publican sin firma, así que SmartScreen puede
 mostrar sus avisos habituales. Los `.deb`/`.rpm` usan las librerías base del
 sistema; no se incluye AppImage en esta iteración.
 
+### macOS: releases sin firma
+
+Cuando no hay certificados de firma configurados, las releases públicas de
+macOS se generan en modo **ad-hoc**: no están firmadas con Developer ID ni
+notarizadas por Apple. Por eso macOS puede mostrar el aviso **«Apple no puede
+verificar…»**. Esto no significa que el paquete contenga malware; significa que
+Apple no ha podido comprobar su firma. Si la release está firmada y notarizada,
+este aviso no aparece.
+
+Continúa solo si has descargado el paquete desde la página oficial de releases
+de F-Terminal. Para instalar el PKG:
+
+1. Abre el `.pkg`. Si aparece el aviso, pulsa **OK**.
+2. Ve a **Ajustes del Sistema → Privacidad y seguridad**, baja hasta
+   **Seguridad** y pulsa **Abrir de todos modos** junto a F-Terminal.
+3. Autentica con Touch ID o tu contraseña y vuelve a abrir el instalador.
+
+También puedes quitar la cuarentena y abrirlo desde Terminal:
+
+```bash
+# Ajusta la versión si es distinta de 0.0.4
+pkg="$HOME/Downloads/F-Terminal-0.0.4-macos-universal.pkg"
+xattr -d com.apple.quarantine "$pkg"
+open "$pkg"
+```
+
+Si el instalador gráfico sigue bloqueado, instala desde la línea de comandos:
+
+```bash
+sudo installer -allowUntrusted \
+  -pkg "$HOME/Downloads/F-Terminal-0.0.4-macos-universal.pkg" \
+  -target /
+```
+
+Si después de instalar la app también aparece el aviso, quita la cuarentena de
+la app y ábrela:
+
+```bash
+sudo xattr -dr com.apple.quarantine /Applications/F-Terminal.app
+open /Applications/F-Terminal.app
+```
+
+Con el DMG puedes hacer lo mismo: quita la cuarentena del `.dmg`, móntalo,
+arrastra la app a `/Applications` y ejecuta el último comando.
+
+No desactives Gatekeeper globalmente con `spctl --master-disable`; no es
+necesario y reduce la seguridad de todo el sistema. Si prefieres evitar el aviso
+por completo, compila F-Terminal desde el código fuente en tu Mac: los
+artefactos generados localmente no llevan cuarentena.
+
 ---
 
 [← Volver al índice](../README.md)

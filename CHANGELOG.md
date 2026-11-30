@@ -13,6 +13,12 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
   el PKG, y notariza y grapa ambos instaladores. Requiere Apple Developer
   Program y los secrets documentados en `docs/es/instalacion.md`.
 
+### Changed
+
+- La documentación de instalación explica cómo abrir los PKG/DMG de macOS sin
+  firma (cuarentena, **Abrir de todos modos** e `installer -allowUntrusted`), y
+  los README y las notas de release avisan del límite de Gatekeeper.
+
 ### Fixed
 
 - En macOS, los alias de sidebar y splits usan `Cmd+Shift+H`, `Cmd+Shift+D` y

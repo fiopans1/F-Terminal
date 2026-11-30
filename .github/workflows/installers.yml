@@ -274,4 +274,9 @@ jobs:
           tag_name: ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
+          body: |
+            > **macOS:** if macOS reports that it cannot verify F-Terminal, this
+            > build was not signed/notarized by Apple. See the
+            > [installation instructions](https://github.com/fiopans1/F-Terminal/blob/main/docs/en/installation.md#macos-unsigned-releases)
+            > or the [Spanish version](https://github.com/fiopans1/F-Terminal/blob/main/docs/es/instalacion.md#macos-releases-sin-firma).
           files: dist/*
