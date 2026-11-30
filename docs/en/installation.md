@@ -194,8 +194,8 @@ page. To install the PKG:
 You can also remove the quarantine flag and open it from Terminal:
 
 ```bash
-# Adjust the version if it is not 0.0.4
-pkg="$HOME/Downloads/F-Terminal-0.0.4-macos-universal.pkg"
+# Adjust the version if it is not 0.0.5
+pkg="$HOME/Downloads/F-Terminal-0.0.5-macos-universal.pkg"
 xattr -d com.apple.quarantine "$pkg"
 open "$pkg"
 ```
@@ -204,7 +204,7 @@ If the graphical installer is still blocked, install it from the command line:
 
 ```bash
 sudo installer -allowUntrusted \
-  -pkg "$HOME/Downloads/F-Terminal-0.0.4-macos-universal.pkg" \
+  -pkg "$HOME/Downloads/F-Terminal-0.0.5-macos-universal.pkg" \
   -target /
 ```
 

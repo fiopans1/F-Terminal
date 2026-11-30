@@ -6,6 +6,8 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+## 0.0.5 - 2026-11-30
+
 ### Added
 
 - Topbar por pane con título, botón de maximizar/restaurar y `×` de cerrar.
