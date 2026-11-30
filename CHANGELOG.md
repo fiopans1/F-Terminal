@@ -6,6 +6,13 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+### Added
+
+- Firma y notarización de macOS automatizadas en el workflow de instaladores:
+  importa los certificados Developer ID desde secrets, firma la app, el DMG y
+  el PKG, y notariza y grapa ambos instaladores. Requiere Apple Developer
+  Program y los secrets documentados en `docs/es/instalacion.md`.
+
 ### Fixed
 
 - En macOS, los alias de sidebar y splits usan `Cmd+Shift+H`, `Cmd+Shift+D` y

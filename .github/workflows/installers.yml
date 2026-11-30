@@ -56,6 +56,59 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Import signing certificates
+        shell: bash
+        env:
+          CERTIFICATES_P12: ${{ secrets.MACOS_CERTIFICATES_P12 }}
+          CERTIFICATES_PASSWORD: ${{ secrets.MACOS_CERTIFICATES_PASSWORD }}
+          CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          PKG_SIGN_IDENTITY: ${{ secrets.MACOS_PKG_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CERTIFICATES_P12:-}" ]]; then
+            echo "No macOS signing certificates configured; building ad-hoc signed artifacts."
+            exit 0
+          fi
+          : "${CERTIFICATES_PASSWORD:?MACOS_CERTIFICATES_PASSWORD is required}"
+          : "${CODESIGN_IDENTITY:?MACOS_CODESIGN_IDENTITY is required}"
+          : "${PKG_SIGN_IDENTITY:?MACOS_PKG_SIGN_IDENTITY is required}"
+          : "${APPLE_ID:?APPLE_ID is required}"
+          : "${APPLE_TEAM_ID:?APPLE_TEAM_ID is required}"
+          : "${APPLE_APP_PASSWORD:?APPLE_APP_PASSWORD is required}"
+
+          keychain="$RUNNER_TEMP/f-terminal-signing.keychain-db"
+          echo "KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
+          password="$(openssl rand -hex 24)"
+          printf '%s' "$CERTIFICATES_P12" | base64 --decode > "$RUNNER_TEMP/f-terminal-certificates.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/f-terminal-certificates.p12" \
+            -k "$keychain" \
+            -P "$CERTIFICATES_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/productsign \
+            -T /usr/bin/security
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign:,productsign: \
+            -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+
+          if ! security find-identity -v -p codesigning | grep -Fq "$CODESIGN_IDENTITY"; then
+            echo "::error::macOS application signing identity not found in the imported certificate"
+            security find-identity -v -p codesigning
+            exit 1
+          fi
+          if ! security find-identity -v | grep -Fq "$PKG_SIGN_IDENTITY"; then
+            echo "::error::macOS installer signing identity not found in the imported certificate"
+            security find-identity -v
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/f-terminal-certificates.p12"
+
       - name: Build DMG and PKG
         shell: bash
         run: |
@@ -63,6 +116,7 @@ jobs:
           ./scripts/package-macos.sh --pkg
         env:
           CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          PKG_SIGN_IDENTITY: ${{ secrets.MACOS_PKG_SIGN_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
@@ -74,6 +128,15 @@ jobs:
             dist/macos/*.dmg
             dist/macos/*.pkg
           if-no-files-found: error
+
+      - name: Remove signing keychain
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          fi
+          rm -f "$RUNNER_TEMP/f-terminal-certificates.p12"
 
   windows:
     name: Windows installer

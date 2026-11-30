@@ -117,9 +117,38 @@ use a Developer ID identity and notarization:
 
 ```bash
 CODESIGN_IDENTITY="Developer ID Application: ..." \
+PKG_SIGN_IDENTITY="Developer ID Installer: ..." \
 APPLE_ID="..." APPLE_TEAM_ID="..." APPLE_APP_PASSWORD="..." \
-./scripts/package.sh macos
+./scripts/package.sh macos --pkg
 ```
+
+To keep Gatekeeper from warning on releases you need an **Apple Developer
+Program** membership (paid) and two certificates: **Developer ID Application**
+for the app and DMG, and **Developer ID Installer** for the PKG. The installer
+workflow imports both from secrets, signs the app, DMG and PKG, and notarizes
+and staples both installers.
+
+Required GitHub secrets:
+
+| Secret | Contents |
+|---|---|
+| `MACOS_CERTIFICATES_P12` | `.p12` with both certificates and private keys, base64-encoded |
+| `MACOS_CERTIFICATES_PASSWORD` | Password for the `.p12` |
+| `MACOS_CODESIGN_IDENTITY` | `Developer ID Application: Name (TEAMID)` |
+| `MACOS_PKG_SIGN_IDENTITY` | `Developer ID Installer: Name (TEAMID)` |
+| `APPLE_ID` | Apple ID for the account |
+| `APPLE_TEAM_ID` | Apple Developer Program Team ID |
+| `APPLE_APP_PASSWORD` | App-specific password for `notarytool` |
+
+To create the certificate secret on macOS:
+
+```bash
+base64 -i certificates.p12 | pbcopy
+```
+
+Create the app-specific password at
+[appleid.apple.com](https://appleid.apple.com). Enrolling in the program and
+accepting its agreements must be completed by the account holder.
 
 The Windows installer **always runs for all users**, with UAC and a target of
 `C:\Program Files\F-Terminal`. It is published without an Authenticode

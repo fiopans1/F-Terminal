@@ -168,6 +168,15 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
     fi
 fi
 
+if [[ -n "${PKG_SIGN_IDENTITY:-}" ]]; then
+    if [[ "$SIGN_IDENTITY" == "-" ]]; then
+        die "PKG_SIGN_IDENTITY requires a valid CODESIGN_IDENTITY"
+    fi
+    if ! security find-identity -v 2>/dev/null | grep -Fq "$PKG_SIGN_IDENTITY"; then
+        die "PKG signing identity '$PKG_SIGN_IDENTITY' was not found"
+    fi
+fi
+
 log "signing app with identity: $SIGN_IDENTITY"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
     codesign --force --sign - "$APP"
@@ -245,8 +254,22 @@ EOF
         "$PKG"
 
     if [[ -n "${PKG_SIGN_IDENTITY:-}" ]]; then
+        log "signing PKG with identity: $PKG_SIGN_IDENTITY"
         productsign --sign "$PKG_SIGN_IDENTITY" "$PKG" "$BUILD/signed.pkg"
         mv "$BUILD/signed.pkg" "$PKG"
+        if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+            log "submitting PKG for notarization"
+            xcrun notarytool submit "$PKG" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_PASSWORD" \
+                --wait
+            xcrun stapler staple "$PKG"
+        else
+            log "Apple notarization credentials not set; skipping PKG notarization"
+        fi
+    else
+        log "PKG_SIGN_IDENTITY not set; PKG remains unsigned"
     fi
 fi
 
