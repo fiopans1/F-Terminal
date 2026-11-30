@@ -165,6 +165,9 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Fixed
 
+- El test de revert con renombrados ya no falla en Windows cuando Git usa
+  `core.autocrlf=true`: el repositorio temporal fuerza `core.eol=lf` antes de
+  comparar el contenido restaurado.
 - El primer frame revalida la escala de la ventana después de mostrarse, para
   que macOS no estire un frame a 1x en pantallas Retina durante el arranque.
 - Clippy en Windows: la detección de fuentes ya no declara `HOME` como variable

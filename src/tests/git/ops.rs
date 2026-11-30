@@ -14,6 +14,10 @@ fn reverts_modified_staged_untracked_and_renamed_files() {
     command::run(&dir, &["init", "-q"]).unwrap();
     command::run(&dir, &["config", "user.name", "Test"]).unwrap();
     command::run(&dir, &["config", "user.email", "test@example.com"]).unwrap();
+    // Windows runners often set `core.autocrlf=true`, which would restore
+    // these files with CRLF and break the byte-for-byte assertions below.
+    command::run(&dir, &["config", "core.autocrlf", "false"]).unwrap();
+    command::run(&dir, &["config", "core.eol", "lf"]).unwrap();
     fs::write(dir.join("modified.txt"), "base\n").unwrap();
     fs::write(dir.join("rename.txt"), "rename\n").unwrap();
     command::run(&dir, &["add", "."]).unwrap();
