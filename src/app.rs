@@ -911,6 +911,13 @@ impl ApplicationHandler<UserEvent> for App {
             state.poll_agent_watcher(&self.config, agent_open);
             state.drain_spawns(&self.config);
             state.flush_stale_pending_input();
+            if state
+                .paste_notice
+                .is_some_and(|(_, until)| Instant::now() >= until)
+            {
+                state.paste_notice = None;
+                state.window.request_redraw();
+            }
             state.autosave_session(&self.config);
             if state
                 .search
@@ -1335,6 +1342,7 @@ struct WindowState {
     /// are known.
     pending_input: HashMap<PaneId, Vec<PendingInputChunk>>,
     pending_input_since: HashMap<PaneId, Instant>,
+    paste_notice: Option<(&'static str, Instant)>,
     ready_ptys: VecDeque<PaneId>,
     pty_output_scratch: Vec<u8>,
     /// Panes that already received a focus-in report from this window.
@@ -1493,6 +1501,10 @@ impl PendingInputChunk {
             Self::Key { .. } => 64,
             Self::Paste(text) => text.len(),
         }
+    }
+
+    fn fits(&self, queued_bytes: usize) -> bool {
+        self.weight() <= MAX_PENDING_INPUT_BYTES.saturating_sub(queued_bytes)
     }
 }
 
@@ -2126,6 +2138,7 @@ impl WindowState {
             spawner,
             pending_input: HashMap::new(),
             pending_input_since: HashMap::new(),
+            paste_notice: None,
             ready_ptys: VecDeque::new(),
             pty_output_scratch: Vec::new(),
             focus_reported: HashSet::new(),
@@ -2834,48 +2847,17 @@ impl WindowState {
     }
 
     fn queue_pending_input(&mut self, pane_id: PaneId, chunk: PendingInputChunk) {
-        if !self.workspace.contains_pane(pane_id) || !self.pane_accepts_input(pane_id) {
+        if !self.pane_accepts_input(pane_id) {
             return;
         }
-        let room = MAX_PENDING_INPUT_BYTES.saturating_sub(self.pending_len(pane_id));
-        if room == 0 {
-            log::debug!("pending input for pane {} is full", pane_id.0);
+        if !chunk.fits(self.pending_len(pane_id)) {
+            if matches!(chunk, PendingInputChunk::Paste(_)) {
+                self.notify_paste_rejected("Paste too large while the shell is starting");
+            } else {
+                log::debug!("pending input for pane {} is full", pane_id.0);
+            }
             return;
         }
-        let chunk = match chunk {
-            PendingInputChunk::Bytes(bytes) => {
-                if bytes.len() > room {
-                    log::debug!(
-                        "dropping a {} byte input chunk for pane {} (limit {})",
-                        bytes.len(),
-                        pane_id.0,
-                        MAX_PENDING_INPUT_BYTES
-                    );
-                    return;
-                }
-                PendingInputChunk::Bytes(bytes)
-            }
-            PendingInputChunk::Key { .. } => {
-                if room < 64 {
-                    return;
-                }
-                chunk
-            }
-            PendingInputChunk::Paste(mut text) => {
-                if text.len() > room {
-                    log::debug!(
-                        "truncating a paste for pane {} to {} bytes",
-                        pane_id.0,
-                        room
-                    );
-                    truncate_utf8(&mut text, room);
-                }
-                if text.is_empty() {
-                    return;
-                }
-                PendingInputChunk::Paste(text)
-            }
-        };
         self.pending_input.entry(pane_id).or_default().push(chunk);
         self.pending_input_since
             .entry(pane_id)
@@ -2929,6 +2911,7 @@ impl WindowState {
             return;
         };
         let mut wrote = false;
+        let mut paste_rejected = false;
         for chunk in chunks {
             match chunk {
                 PendingInputChunk::Bytes(bytes) => {
@@ -2948,16 +2931,11 @@ impl WindowState {
                     }
                 }
                 PendingInputChunk::Paste(text) => {
-                    if pane.terminal.mode().contains(TermMode::BRACKETED_PASTE) {
-                        let mut bytes = Vec::with_capacity(text.len() + 12);
-                        bytes.extend_from_slice(b"\x1b[200~");
-                        bytes.extend_from_slice(text.as_bytes());
-                        bytes.extend_from_slice(b"\x1b[201~");
-                        pane.session.write(&bytes);
-                    } else {
-                        pane.session.write(text.as_bytes());
-                    }
-                    wrote = true;
+                    let accepted = pane
+                        .session
+                        .try_write(&input::encode_paste(text, pane.terminal.mode()));
+                    wrote |= accepted;
+                    paste_rejected |= !accepted;
                 }
             }
         }
@@ -2982,6 +2960,9 @@ impl WindowState {
             .collect();
         for pane in stale {
             self.flush_pending_input(pane);
+        }
+        if paste_rejected {
+            self.notify_paste_rejected("Paste rejected by the terminal");
         }
     }
 
@@ -6156,6 +6137,7 @@ impl WindowState {
     fn paste(&mut self) {
         let Some(clipboard) = self.clipboard() else {
             log::warn!("clipboard is unavailable");
+            self.notify_paste_rejected("Clipboard is unavailable");
             return;
         };
 
@@ -6163,14 +6145,19 @@ impl WindowState {
             Ok(text) => text,
             Err(error) => {
                 log::warn!("clipboard paste failed: {error}");
+                self.notify_paste_rejected("Could not read text from the clipboard");
                 return;
             }
+        };
+        let text = if text.contains("\x1b[201~") {
+            text.replace("\x1b[201~", "")
+        } else {
+            text
         };
         if text.is_empty() {
             return;
         }
 
-        let text = text.replace("\x1b[201~", "");
         let Some(pane_id) = self.workspace.focused_pane() else {
             return;
         };
@@ -6180,23 +6167,19 @@ impl WindowState {
             }
             return;
         }
-        let bytes = if self
-            .workspace
-            .pane(pane_id)
-            .is_some_and(|pane| pane.terminal.mode().contains(TermMode::BRACKETED_PASTE))
-        {
-            let mut bytes = Vec::with_capacity(text.len() + 12);
-            bytes.extend_from_slice(b"\x1b[200~");
-            bytes.extend_from_slice(text.as_bytes());
-            bytes.extend_from_slice(b"\x1b[201~");
-            bytes
-        } else {
-            text.as_bytes().to_vec()
-        };
-        self.write_pane_input(pane_id, &bytes);
         if let Some(pane) = self.workspace.pane_mut(pane_id) {
-            pane.suggestion_armed = true;
+            let bytes = input::encode_paste(text, pane.terminal.mode());
+            if pane.session.try_write(&bytes) {
+                pane.suggestion_armed = true;
+            } else {
+                self.notify_paste_rejected("Paste rejected: terminal input is full or closed");
+            }
         }
+    }
+
+    fn notify_paste_rejected(&mut self, message: &'static str) {
+        self.paste_notice = Some((message, Instant::now() + Duration::from_secs(5)));
+        self.window.request_redraw();
     }
 
     fn focus_direction(&mut self, direction: FocusDirection) {
@@ -10015,6 +9998,33 @@ impl WindowState {
             });
         }
 
+        if let Some((message, _)) = self.paste_notice {
+            let size = self.window.inner_size();
+            let width = (420.0 * scale)
+                .min(size.width as f32 - 24.0 * scale)
+                .max(1.0);
+            let height = 32.0 * scale;
+            let x = (size.width as f32 - width) / 2.0;
+            let y = size.height as f32 - height - 12.0 * scale;
+            quads.push(Quad::rounded(
+                x,
+                y,
+                width,
+                height,
+                5.0 * scale,
+                to_linear(theme.sidebar_background, 1.0),
+            ));
+            labels.push(Label {
+                text: message.into(),
+                x: x + 10.0 * scale,
+                y: y + (height - ui_font_size * 1.35) * 0.5,
+                width: (width - 20.0 * scale).max(1.0),
+                font_size: ui_font_size,
+                color: theme.foreground,
+                bold: false,
+            });
+        }
+
         let scene = Scene {
             panes: scene_panes,
             labels,
@@ -12957,17 +12967,6 @@ fn plan_scrollback_limits(panes: &[ScrollbackPane], config: &Config) -> HashMap<
     }
 
     limits
-}
-
-fn truncate_utf8(text: &mut String, max_bytes: usize) {
-    if text.len() <= max_bytes {
-        return;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
 }
 
 fn arrow_direction(code: KeyCode) -> Option<FocusDirection> {

@@ -3,6 +3,18 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 #[test]
+fn rejects_an_oversized_bracketed_paste_without_enqueuing_a_prefix() {
+    use alacritty_terminal::term::TermMode;
+
+    let input = PtyInput::default();
+    let text = "x".repeat(INPUT_LIMIT - 11);
+    let encoded = crate::input::encode_paste(text, TermMode::BRACKETED_PASTE);
+    assert!(!input.push(&encoded));
+    assert!(input.push(b"next"));
+    assert_eq!(input.pop().as_deref(), Some(b"next".as_slice()));
+}
+
+#[test]
 fn pty_output_coalesces_wakes_and_delivers_eof_after_data() {
     let output = PtyOutput::default();
     let mut bytes = Vec::new();

@@ -410,9 +410,13 @@ impl Session {
     }
 
     pub fn write(&self, bytes: &[u8]) {
-        if !bytes.is_empty() && !self.input.push(bytes) {
-            log::debug!("PTY writer has stopped for pane {}", self.pane.0);
+        if !self.try_write(bytes) {
+            log::debug!("PTY input was rejected for pane {}", self.pane.0);
         }
+    }
+
+    pub fn try_write(&self, bytes: &[u8]) -> bool {
+        self.input.push(bytes)
     }
 
     pub fn take_output(&self, bytes: &mut Vec<u8>) -> Option<bool> {

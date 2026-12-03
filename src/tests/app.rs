@@ -198,6 +198,14 @@ fn restores_tabs_panes_and_session_keys() {
 }
 
 #[test]
+fn pending_paste_is_accepted_or_rejected_whole() {
+    let exact = PendingInputChunk::Paste("é".repeat(MAX_PENDING_INPUT_BYTES / 2));
+    assert!(exact.fits(0));
+    assert!(!exact.fits(1));
+    assert_eq!(exact.weight(), MAX_PENDING_INPUT_BYTES);
+}
+
+#[test]
 fn path_titles_fall_back_to_the_default_label() {
     for title in [
         r"C:\Users\me",
