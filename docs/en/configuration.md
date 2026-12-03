@@ -169,9 +169,10 @@ of history.
 ## Session persistence
 
 Only one F-Terminal instance can save to a session directory at a time.
-Additional instances start with a fresh workspace and show **Session not
-saved** in the title bar. Use a separate `F_TERMINAL_SESSION_DIR` if you want
-to save another instance independently.
+Additional instances restore the saved workspace read-only and show **Session
+not saved** in the title bar, so they never overwrite the first instance. Use a
+separate `F_TERMINAL_SESSION_DIR` if you want to save another instance
+independently.
 
 ## Shared or isolated rendering
 

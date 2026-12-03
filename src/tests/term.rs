@@ -118,19 +118,20 @@ fn search_matches_regex_ranges_on_unwrapped_ascii_rows() {
 }
 
 #[test]
-fn search_checks_the_current_screen_before_a_long_ascii_history() {
+fn search_ascii_history_before_a_unicode_prompt() {
     let size = GridSize { cols: 40, lines: 4 };
     let mut term = Term::new(Config::default(), &size, VoidListener);
     let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
     for _ in 0..160 {
         parser.advance(&mut term, b"task completed\r\n");
     }
-    let literal = "task";
-    assert!(SearchQuery::ascii_matches(&term, literal, 1).is_some());
-
     parser.advance(&mut term, "user ❯ ".as_bytes());
+    let literal = "task";
 
-    assert!(SearchQuery::ascii_matches(&term, literal, 1).is_none());
+    assert!(
+        SearchQuery::ascii_matches(&term, literal, 1).is_some(),
+        "a Unicode prompt must not disable the history fast path"
+    );
     let mut query = SearchQuery::new(literal).unwrap();
     assert_search_matches_regex(&term, &mut query, literal, 1);
 }

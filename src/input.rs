@@ -291,7 +291,7 @@ fn mouse_button_code(button: MouseButton) -> Option<u16> {
         MouseButton::Right => 2,
         MouseButton::Back => 128,
         MouseButton::Forward => 129,
-        MouseButton::Other(_) => return None,
+        MouseButton::Other(other) => 8 + (other & 0x0f),
     })
 }
 

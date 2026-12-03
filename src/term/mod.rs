@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
-use alacritty_terminal::index::{Column, Direction, Line, Point, Side};
+use alacritty_terminal::index::{Column, Direction, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
@@ -154,16 +154,6 @@ impl SearchQuery {
         let is_complex =
             |cell: &Cell| !cell.c.is_ascii() || cell.flags.intersects(incompatible_flags);
         let grid = term.grid();
-        // Check the current screen first so a Unicode prompt or visible wrap
-        // does not cause a second scan through a large ASCII history.
-        if term.history_size() > term.screen_lines()
-            && (0..=term.bottommost_line().0)
-                .rev()
-                .any(|line| (&grid[Line(line)]).into_iter().any(is_complex))
-        {
-            return None;
-        }
-
         let mut matches = Vec::new();
         let mut row_text = String::with_capacity(term.columns());
         let mut line = term.topmost_line();

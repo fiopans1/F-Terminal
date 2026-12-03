@@ -29,6 +29,22 @@ fn mouse_motion_and_release_use_sgr_button_codes() {
 }
 
 #[test]
+fn extended_mouse_buttons_keep_their_sgr_codes() {
+    let mode = TermMode::SGR_MOUSE | TermMode::MOUSE_REPORT_CLICK;
+    assert_eq!(
+        encode_mouse(
+            MouseReport::Press(MouseButton::Other(1)),
+            0,
+            0,
+            ModifiersState::empty(),
+            mode
+        )
+        .as_deref(),
+        Some(b"\x1b[<9;1;1M".as_slice())
+    );
+}
+
+#[test]
 fn legacy_mouse_reports_respect_coordinate_encoding_limits() {
     let modifiers = ModifiersState::empty();
     let mode = TermMode::MOUSE_REPORT_CLICK;

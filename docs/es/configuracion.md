@@ -169,9 +169,10 @@ Como referencia, un pane de 120 columnas con 6000 líneas se estima en unos
 ## Guardado de sesiones
 
 Solo una instancia de F-Terminal puede guardar en cada directorio de sesión.
-Las instancias adicionales abren un espacio de trabajo nuevo y muestran
-**Session not saved** en la barra de título. Usa un
-`F_TERMINAL_SESSION_DIR` distinto para guardar otra instancia por separado.
+Las instancias adicionales restauran el espacio de trabajo guardado en modo de
+solo lectura y muestran **Session not saved** en la barra de título, así que
+nunca sobrescriben a la primera. Usa un `F_TERMINAL_SESSION_DIR` distinto para
+guardar otra instancia por separado.
 
 ## Render compartido o aislado
 

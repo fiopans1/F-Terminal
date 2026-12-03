@@ -1947,8 +1947,11 @@ impl WindowState {
     ) -> anyhow::Result<Self> {
         let startup = Instant::now();
         let session_started = Instant::now();
+        let saved_session = config.restore_session.then(session::load).flatten();
+        // The lock only decides whether this process may write. A read-only
+        // session directory (or another running instance) must not hide an
+        // otherwise readable workspace.
         let session_writer = config.restore_session.then(SessionWriter::new).flatten();
-        let saved_session = session_writer.as_ref().and_then(|_| session::load());
         log::debug!("session load took {:?}", session_started.elapsed());
         let saved_window = saved_session
             .as_ref()
@@ -2956,6 +2959,7 @@ impl WindowState {
             return;
         };
         let mut wrote = false;
+        let mut paste_accepted = false;
         let mut paste_rejected = false;
         for chunk in chunks {
             match chunk {
@@ -2980,6 +2984,7 @@ impl WindowState {
                         .session
                         .try_write(&input::encode_paste(text, pane.terminal.mode()));
                     wrote |= accepted;
+                    paste_accepted |= accepted;
                     paste_rejected |= !accepted;
                 }
             }
@@ -2990,6 +2995,8 @@ impl WindowState {
         }
         if paste_rejected {
             self.notify_paste_rejected("Paste rejected by the terminal");
+        } else if paste_accepted && self.paste_notice.take().is_some() {
+            self.window.request_redraw();
         }
     }
 
@@ -6218,13 +6225,18 @@ impl WindowState {
             }
             return;
         }
+        let mut accepted = false;
         if let Some(pane) = self.workspace.pane_mut(pane_id) {
             let bytes = input::encode_paste(text, pane.terminal.mode());
-            if pane.session.try_write(&bytes) {
+            accepted = pane.session.try_write(&bytes);
+            if accepted {
                 pane.suggestion_armed = true;
             } else {
                 self.notify_paste_rejected("Paste rejected: terminal input is full or closed");
             }
+        }
+        if accepted && self.paste_notice.take().is_some() {
+            self.window.request_redraw();
         }
     }
 
@@ -8996,13 +9008,18 @@ impl WindowState {
         }
         if let Some(pane) = self.focus_reported.and_then(|id| self.workspace.pane(id))
             && pane.terminal.mode().contains(TermMode::FOCUS_IN_OUT)
+            && !pane.session.try_write(b"\x1b[O")
         {
-            pane.session.write(b"\x1b[O");
+            // Retry the transition on the next tick instead of losing it.
+            return;
+        }
+        self.focus_reported = None;
+        if let Some(pane) = next.and_then(|id| self.workspace.pane(id))
+            && !pane.session.try_write(b"\x1b[I")
+        {
+            return;
         }
         self.focus_reported = next;
-        if let Some(pane) = next.and_then(|id| self.workspace.pane(id)) {
-            pane.session.write(b"\x1b[I");
-        }
     }
 
     fn ime_target(&self) -> Option<ImeTarget> {
@@ -13076,6 +13093,9 @@ fn blank_region(
         }
         if changed {
             row.text = chars.into_iter().collect();
+            row.decorations.retain(|decoration| {
+                decoration.columns.end <= col_start || decoration.columns.start >= col_end
+            });
         }
     }
 }

@@ -9,9 +9,13 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 ### Fixed
 
 - Una segunda instancia no sobrescribe las pestañas ni el scrollback de la
-  primera. La barra de título avisa cuando la sesión es temporal.
+  primera: restaura la sesión en modo de solo lectura y la barra de título
+  avisa cuando la sesión es temporal. Un directorio de sesión de solo lectura
+  tampoco impide restaurar el estado guardado.
 - Los pegados que exceden la capacidad de la cola se rechazan por completo y
-  muestran un aviso.
+  muestran un aviso. Los avisos de rechazo se retiran tras un pegado correcto.
+- Los reportes de foco no se pierden si la cola de entrada está llena, y los
+  botones de ratón extendidos siguen enviándose.
 - Las pestañas restauradas en Windows conservan la distribución de WSL elegida.
 - La terminal muestra negrita, cursiva, subrayado, tachado y la composición del
   IME. Las aplicaciones de terminal reciben los arrastres del ratón y los
@@ -40,7 +44,7 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
   las filas modificadas directamente y agrupa las búsquedas de scrollback
   durante ráfagas de salida y al escribir en el buscador.
 - Las búsquedas literales en el scrollback son más rápidas en filas ASCII
-  sin ajuste de línea.
+  sin ajuste de línea, incluso cuando el prompt visible contiene Unicode.
 - El explorador calcula una sola vez la clave de ordenación de cada entrada.
   Los panes en el mismo *worktree* comparten el cálculo del estado Git en
   cada sondeo.

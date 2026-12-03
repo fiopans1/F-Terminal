@@ -28,7 +28,12 @@ impl Poll {
             start
         };
         let root = repo_root(start)?;
-        let status = Arc::clone(self.worktrees.lock().ok()?.entry(root.clone()).or_default());
+        let status = match self.worktrees.lock() {
+            Ok(mut worktrees) => Arc::clone(worktrees.entry(root.clone()).or_default()),
+            // A poisoned cache must not make an otherwise valid repository
+            // look like a non-repository to the footer.
+            Err(_) => return Some(inspect_root(&root)),
+        };
         Some(status.get_or_init(|| inspect_root(&root)).clone())
     }
 }
