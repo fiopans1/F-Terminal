@@ -22,16 +22,42 @@ pub struct Frame {
 pub struct Row {
     /// Visible text of the row, with a trailing newline excluded.
     pub text: String,
-    /// Foreground color runs, as byte ranges into `text`.
+    /// Foreground and font runs, as byte ranges into `text`.
     pub runs: Vec<Run>,
     /// Background color runs, in columns.
     pub backgrounds: Vec<Background>,
+    pub decorations: Vec<Decoration>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub range: std::ops::Range<usize>,
     pub color: Rgb,
+    pub font: Flags,
+}
+
+impl Run {
+    pub fn plain(range: std::ops::Range<usize>, color: Rgb) -> Self {
+        Self {
+            range,
+            color,
+            font: Flags::empty(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecorationKind {
+    Underline,
+    DoubleUnderline,
+    Strike,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decoration {
+    pub columns: std::ops::Range<usize>,
+    pub color: Rgb,
+    pub kind: DecorationKind,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,6 +151,7 @@ pub fn update_rows<T: EventListener>(
             row.text.clear();
             row.runs.clear();
             row.backgrounds.clear();
+            row.decorations.clear();
             let line = Line(index as i32 - content.display_offset as i32);
             let cells = &term.grid()[line];
             for col in 0..cols {
@@ -177,16 +204,36 @@ fn push_cell(
         .flags
         .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
     if !is_spacer {
-        let character = if cell.flags.contains(Flags::HIDDEN) {
-            ' '
-        } else {
-            cell.c
-        };
-        push_char(row, character, fg);
+        let hidden = cell.flags.contains(Flags::HIDDEN);
+        let font = cell.flags & (Flags::BOLD | Flags::ITALIC);
+        let character = if hidden { ' ' } else { cell.c };
+        push_char(row, character, fg, font);
 
-        if let Some(zerowidth) = cell.zerowidth() {
+        if !hidden && let Some(zerowidth) = cell.zerowidth() {
             for character in zerowidth {
-                push_char(row, *character, fg);
+                push_char(row, *character, fg, font);
+            }
+        }
+        if !hidden
+            && cell
+                .flags
+                .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+        {
+            let start = point.column.0;
+            let end = start + 1 + usize::from(cell.flags.contains(Flags::WIDE_CHAR));
+            if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+                let kind = if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
+                    DecorationKind::DoubleUnderline
+                } else {
+                    DecorationKind::Underline
+                };
+                let color = cell
+                    .underline_color()
+                    .map_or(fg, |color| theme.resolve(color, colors));
+                push_decoration(row, start..end, color, kind);
+            }
+            if cell.flags.contains(Flags::STRIKEOUT) {
+                push_decoration(row, start..end, fg, DecorationKind::Strike);
             }
         }
     }
@@ -217,13 +264,14 @@ fn cursor_for(
     })
 }
 
-fn push_char(row: &mut Row, character: char, color: Rgb) {
+fn push_char(row: &mut Row, character: char, color: Rgb, font: Flags) {
     let start = row.text.len();
     row.text.push(character);
     let end = row.text.len();
 
     if let Some(last) = row.runs.last_mut()
         && last.color == color
+        && last.font == font
         && last.range.end == start
     {
         last.range.end = end;
@@ -233,7 +281,33 @@ fn push_char(row: &mut Row, character: char, color: Rgb) {
     row.runs.push(Run {
         range: start..end,
         color,
+        font,
     });
+}
+
+fn push_decoration(
+    row: &mut Row,
+    columns: std::ops::Range<usize>,
+    color: Rgb,
+    kind: DecorationKind,
+) {
+    if let Some(last) = row
+        .decorations
+        .iter_mut()
+        .rev()
+        .take(2)
+        .find(|last| last.kind == kind)
+        && last.color == color
+        && last.columns.end == columns.start
+    {
+        last.columns.end = columns.end;
+    } else {
+        row.decorations.push(Decoration {
+            columns,
+            color,
+            kind,
+        });
+    }
 }
 
 fn push_background(row: &mut Row, start: usize, end: usize, color: Rgb) {

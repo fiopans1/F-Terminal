@@ -18,8 +18,8 @@ VT support includes:
 - Alternate screen and scrollback.
 - DA/DSR responses and color queries.
 - Window title via OSC.
-- Focus, IME commit and bracketed paste.
-- SGR mouse and wheel.
+- Focus reporting, IME composition and bracketed paste.
+- SGR and legacy mouse reporting, including drag, motion and wheel.
 - Real PTY resizing (`TIOCSWINSZ`/ConPTY).
 
 The renderer does not know about `alacritty_terminal`: it consumes a `Frame`

@@ -615,15 +615,13 @@ fn trimming_prompt_user_keeps_the_rest_of_the_line() {
     let mut frame = Frame {
         rows: vec![Row {
             text: text.into(),
-            runs: vec![Run {
-                range: 0..text.len(),
-                color: Theme::tokyo_night().foreground,
-            }],
+            runs: vec![Run::plain(0..text.len(), Theme::tokyo_night().foreground)],
             backgrounds: vec![Background {
                 start: 0,
                 end: width,
                 color: Theme::tokyo_night().sidebar_active,
             }],
+            decorations: Vec::new(),
         }],
         cols: width,
         cursor: Some(Cursor {
@@ -649,11 +647,9 @@ fn blanking_hides_cells_without_touching_the_runs() {
     let mut frame = Frame {
         rows: vec![Row {
             text: "hello world".into(),
-            runs: vec![Run {
-                range: 0..11,
-                color: Theme::tokyo_night().foreground,
-            }],
+            runs: vec![Run::plain(0..11, Theme::tokyo_night().foreground)],
             backgrounds: Vec::new(),
+            decorations: Vec::new(),
         }],
         cols: 11,
         cursor: None,
@@ -669,11 +665,9 @@ fn blanking_clears_wide_rows_instead_of_breaking_runs() {
     let mut frame = Frame {
         rows: vec![Row {
             text: "héllo".into(),
-            runs: vec![Run {
-                range: 0..6,
-                color: Theme::tokyo_night().foreground,
-            }],
+            runs: vec![Run::plain(0..6, Theme::tokyo_night().foreground)],
             backgrounds: Vec::new(),
+            decorations: Vec::new(),
         }],
         cols: 5,
         cursor: None,

@@ -413,6 +413,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
 
             state.on_window_event(event, event_loop, &self.config);
+            state.sync_terminal_focus();
             return;
         }
 
@@ -910,6 +911,7 @@ impl ApplicationHandler<UserEvent> for App {
             state.poll_background(&self.config, agent_open);
             state.poll_agent_watcher(&self.config, agent_open);
             state.drain_spawns(&self.config);
+            state.sync_terminal_focus();
             state.flush_stale_pending_input();
             if state
                 .paste_notice
@@ -1139,6 +1141,25 @@ enum Focus {
     Diff,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImeTarget {
+    Terminal(PaneId),
+    Search(PaneId),
+    Editor,
+}
+
+struct ImePreedit {
+    target: ImeTarget,
+    text: String,
+    cursor: Option<(usize, usize)>,
+}
+
+struct MouseGrab {
+    pane: PaneId,
+    buttons: Vec<MouseButton>,
+    cell: (usize, usize),
+}
+
 #[derive(Clone, Copy, Debug)]
 enum FocusDirection {
     Left,
@@ -1286,6 +1307,8 @@ struct WindowState {
     topbar_pressed: bool,
     last_topbar_click: Option<(Instant, PaneId)>,
     selecting: Option<PaneId>,
+    mouse_grab: Option<MouseGrab>,
+    mouse_cell: Option<(PaneId, usize, usize)>,
     last_click: Option<(Instant, Point, PaneId)>,
     processes: Option<System>,
     agent_watch_tx: Option<Sender<AgentWatchRequest>>,
@@ -1345,12 +1368,14 @@ struct WindowState {
     paste_notice: Option<(&'static str, Instant)>,
     ready_ptys: VecDeque<PaneId>,
     pty_output_scratch: Vec<u8>,
-    /// Panes that already received a focus-in report from this window.
-    focus_reported: HashSet<PaneId>,
+    /// Pane currently reported as focused to its terminal application.
+    focus_reported: Option<PaneId>,
     /// Spawn failures shown in the pane placeholder until the user retries.
     spawn_errors: HashMap<PaneId, String>,
     shells: ShellCatalog,
     focus: Focus,
+    ime_preedit: Option<ImePreedit>,
+    ime_enabled: bool,
     completion: complete::Engine,
     completion_view: Option<CompletionView>,
     completion_open: bool,
@@ -2051,6 +2076,7 @@ impl WindowState {
         };
         let completion = complete::Engine::new(false);
         let session_transient = config.restore_session && session_writer.is_none();
+        let window_focused = window.has_focus();
 
         let now = Instant::now();
         let mut state = Self {
@@ -2073,7 +2099,7 @@ impl WindowState {
             hovered_link: None,
             view: ViewLayout::empty(),
             modifiers: ModifiersState::empty(),
-            window_focused: true,
+            window_focused,
             cursor_position: PhysicalPosition::new(0.0, 0.0),
             cursor_icon: CursorIcon::Default,
             scroll_accumulators: HashMap::new(),
@@ -2083,6 +2109,8 @@ impl WindowState {
             topbar_pressed: false,
             last_topbar_click: None,
             selecting: None,
+            mouse_grab: None,
+            mouse_cell: None,
             last_click: None,
             processes: System::new().ok(),
             agent_watch_tx,
@@ -2141,10 +2169,12 @@ impl WindowState {
             paste_notice: None,
             ready_ptys: VecDeque::new(),
             pty_output_scratch: Vec::new(),
-            focus_reported: HashSet::new(),
+            focus_reported: None,
             spawn_errors: HashMap::new(),
             shells,
             focus: Focus::Terminal,
+            ime_preedit: None,
+            ime_enabled: false,
             completion,
             completion_view: None,
             completion_open: false,
@@ -2167,7 +2197,7 @@ impl WindowState {
             state.pending_spawns.clear();
             state.pending_input.clear();
             state.pending_input_since.clear();
-            state.focus_reported.clear();
+            state.focus_reported = None;
             state.spawn_errors.clear();
             // Drop the old spawner so results for the discarded panes cannot
             // be inserted into the fresh workspace (pane ids would collide).
@@ -2343,11 +2373,17 @@ impl WindowState {
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(event, event_loop, config);
             }
-            WindowEvent::Ime(Ime::Commit(text)) if self.editor_switch.is_none() => {
-                if self.search.is_some() {
+            WindowEvent::Ime(Ime::Enabled) => {
+                self.ime_enabled = true;
+                self.window.request_redraw();
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                self.clear_ime_preedit();
+                let target = self.ime_target();
+                if matches!(target, Some(ImeTarget::Search(_))) {
                     self.search_push(&text);
                     self.window.request_redraw();
-                } else if self.focus == Focus::Editor && self.editor.is_some() {
+                } else if target == Some(ImeTarget::Editor) && self.editor.is_some() {
                     let before = self.editor_state();
                     if let Some(editor) = &mut self.editor {
                         editor.insert_str(&text);
@@ -2355,17 +2391,29 @@ impl WindowState {
                     self.ensure_editor_visible();
                     self.after_editor_change(before);
                     self.window.request_redraw();
-                } else if self.focus == Focus::Terminal
-                    && let Some(pane_id) = self.workspace.focused_pane()
-                {
+                } else if let Some(ImeTarget::Terminal(pane_id)) = target {
                     self.write_pane_input(pane_id, text.as_bytes());
                     if let Some(pane) = self.workspace.pane_mut(pane_id) {
                         pane.suggestion_armed = true;
                     }
                 }
             }
-            WindowEvent::Ime(Ime::Preedit(_text, _cursor)) => {
-                // TODO: draw the preedit overlay at the cursor position.
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                self.clear_ime_preedit();
+                if !text.is_empty()
+                    && let Some(target) = self.ime_target()
+                {
+                    self.ime_preedit = Some(ImePreedit {
+                        target,
+                        text,
+                        cursor,
+                    });
+                    self.window.request_redraw();
+                }
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                self.ime_enabled = false;
+                self.clear_ime_preedit();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_position = position;
@@ -2379,6 +2427,19 @@ impl WindowState {
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                if !focused {
+                    self.clear_ime_preedit();
+                    if let Some(grab) = self.mouse_grab.take() {
+                        for button in grab.buttons {
+                            self.send_mouse_report(
+                                grab.pane,
+                                grab.cell,
+                                input::MouseReport::Release(button),
+                            );
+                        }
+                    }
+                    self.mouse_cell = None;
+                }
                 if !focused && matches!(self.drag, Some(DragState::Pane(_))) {
                     self.drag = None;
                     self.pane_drag_target = None;
@@ -2389,21 +2450,6 @@ impl WindowState {
                     let now = Instant::now();
                     self.last_cwd_poll = now.checked_sub(Duration::from_millis(750)).unwrap_or(now);
                     self.last_git_poll = now.checked_sub(GIT_STATUS_POLL_INTERVAL).unwrap_or(now);
-                }
-
-                let send_focus = self
-                    .focused_pane()
-                    .is_some_and(|pane| pane.terminal.mode().contains(TermMode::FOCUS_IN_OUT));
-                if send_focus && let Some(pane_id) = self.workspace.focused_pane() {
-                    if let Some(pane) = self.workspace.pane_mut(pane_id) {
-                        pane.session
-                            .write(if focused { b"\x1b[I" } else { b"\x1b[O" });
-                    }
-                    if focused {
-                        self.focus_reported.insert(pane_id);
-                    } else {
-                        self.focus_reported.remove(&pane_id);
-                    }
                 }
             }
             _ => {}
@@ -2717,7 +2763,6 @@ impl WindowState {
             .retain(|pane_id, _| live.contains(pane_id));
         self.pending_input_since
             .retain(|pane_id, _| live.contains(pane_id));
-        self.focus_reported.retain(|pane_id| live.contains(pane_id));
 
         self.view = ViewLayout {
             sidebar: sidebar_layout,
@@ -2943,6 +2988,9 @@ impl WindowState {
             pane.suggestion_armed = true;
             self.window.request_redraw();
         }
+        if paste_rejected {
+            self.notify_paste_rejected("Paste rejected by the terminal");
+        }
     }
 
     /// Fallback for shells that produce no output (or lose it): deliver input
@@ -2960,9 +3008,6 @@ impl WindowState {
             .collect();
         for pane in stale {
             self.flush_pending_input(pane);
-        }
-        if paste_rejected {
-            self.notify_paste_rejected("Paste rejected by the terminal");
         }
     }
 
@@ -3463,7 +3508,6 @@ impl WindowState {
         self.pending_spawns.remove(&pane);
         self.pending_input.remove(&pane);
         self.pending_input_since.remove(&pane);
-        self.focus_reported.remove(&pane);
         self.spawn_errors.remove(&pane);
         self.spawner.cancel(pane);
         self.saved_scrollback.remove(&pane);
@@ -3477,6 +3521,13 @@ impl WindowState {
         self.scrollback_queue.retain(|queued| *queued != pane);
         if self.selecting == Some(pane) {
             self.selecting = None;
+        }
+        if self
+            .mouse_grab
+            .as_ref()
+            .is_some_and(|grab| grab.pane == pane)
+        {
+            self.mouse_grab = None;
         }
         if matches!(self.drag, Some(DragState::Pane(drag)) if drag.pane == pane) {
             self.drag = None;
@@ -7930,6 +7981,8 @@ impl WindowState {
             return;
         }
 
+        self.report_mouse_motion(position);
+
         if self.tab_menu.is_some()
             && let Some(layout) = self.tab_menu_layout(config)
         {
@@ -8037,6 +8090,23 @@ impl WindowState {
         let x = self.cursor_position.x as f32;
         let y = self.cursor_position.y as f32;
 
+        if self.handle_mouse_grab(state, button, x, y) {
+            return;
+        }
+        if state == ElementState::Released
+            && button == MouseButton::Left
+            && let Some(pane_id) = self.selecting.take()
+        {
+            if let Some(pane) = self.workspace.pane_mut(pane_id)
+                && pane.terminal.selection_to_string().is_none()
+            {
+                pane.terminal.clear_selection();
+                self.dirty_panes.insert(pane_id);
+                self.invalidate_pane_frame(pane_id);
+            }
+            self.window.request_redraw();
+            return;
+        }
         if self.editor_switch.is_some() {
             if state == ElementState::Pressed
                 && button == MouseButton::Left
@@ -8419,65 +8489,51 @@ impl WindowState {
             .unwrap_or_default();
 
         if mouse_mode.intersects(TermMode::MOUSE_MODE) && !self.modifiers.shift_key() {
-            if mouse_mode.contains(TermMode::SGR_MOUSE) {
-                self.send_mouse(pane_id, button, state == ElementState::Pressed);
+            if state == ElementState::Pressed
+                && let Some(cell) = self.cell_in_pane(pane_id, x, y)
+                && self.send_mouse_report(pane_id, cell, input::MouseReport::Press(button))
+            {
+                self.mouse_cell = Some((pane_id, cell.0, cell.1));
+                self.mouse_grab = Some(MouseGrab {
+                    pane: pane_id,
+                    buttons: vec![button],
+                    cell,
+                });
             }
             return;
         }
 
-        if button != MouseButton::Left {
+        if button != MouseButton::Left || state != ElementState::Pressed {
             return;
         }
 
-        match state {
-            ElementState::Pressed => {
-                let Some((point, side)) = self.point_for_pane(pane_id, self.cursor_position) else {
-                    return;
-                };
+        let Some((point, side)) = self.point_for_pane(pane_id, self.cursor_position) else {
+            return;
+        };
 
-                let now = Instant::now();
-                let double_click = self
-                    .last_click
-                    .is_some_and(|(time, last_point, last_pane)| {
-                        last_pane == pane_id
-                            && now.duration_since(time) < Duration::from_millis(400)
-                            && last_point == point
-                    });
+        let now = Instant::now();
+        let double_click = self
+            .last_click
+            .is_some_and(|(time, last_point, last_pane)| {
+                last_pane == pane_id
+                    && now.duration_since(time) < Duration::from_millis(400)
+                    && last_point == point
+            });
 
-                if let Some(pane) = self.workspace.pane_mut(pane_id) {
-                    if double_click {
-                        pane.terminal.start_word_selection(point, side);
-                    } else {
-                        pane.terminal.start_selection(point, side);
-                    }
-                }
-
-                self.last_click = Some((now, point, pane_id));
-                self.selecting = Some(pane_id);
-                self.clear_link_hover();
-                self.dirty_panes.insert(pane_id);
-                self.invalidate_pane_frame(pane_id);
-                self.window.request_redraw();
-            }
-            ElementState::Released => {
-                let Some(pane_id) = self.selecting.take() else {
-                    return;
-                };
-
-                let empty = self
-                    .workspace
-                    .pane(pane_id)
-                    .and_then(|pane| pane.terminal.selection_to_string())
-                    .is_none();
-
-                if empty && let Some(pane) = self.workspace.pane_mut(pane_id) {
-                    pane.terminal.clear_selection();
-                    self.dirty_panes.insert(pane_id);
-                    self.invalidate_pane_frame(pane_id);
-                }
-                self.window.request_redraw();
+        if let Some(pane) = self.workspace.pane_mut(pane_id) {
+            if double_click {
+                pane.terminal.start_word_selection(point, side);
+            } else {
+                pane.terminal.start_selection(point, side);
             }
         }
+
+        self.last_click = Some((now, point, pane_id));
+        self.selecting = Some(pane_id);
+        self.clear_link_hover();
+        self.dirty_panes.insert(pane_id);
+        self.invalidate_pane_frame(pane_id);
+        self.window.request_redraw();
     }
 
     fn on_mouse_wheel(&mut self, delta: MouseScrollDelta, config: &Config) {
@@ -8573,16 +8629,15 @@ impl WindowState {
 
         self.clear_link_hover();
 
-        if mode.intersects(TermMode::MOUSE_MODE)
-            && mode.contains(TermMode::SGR_MOUSE)
-            && !self.modifiers.shift_key()
-        {
-            if let Some((column, row)) = self.cell_in_pane(pane_id, x, y)
-                && let Some(pane) = self.workspace.pane_mut(pane_id)
-            {
-                let bytes =
-                    input::encode_wheel_sgr(wheel_notches > 0.0, column, row, self.modifiers);
-                pane.session.write(&bytes);
+        if mode.intersects(TermMode::MOUSE_MODE) && !self.modifiers.shift_key() {
+            if let Some(cell) = self.cell_in_pane(pane_id, x, y) {
+                self.send_mouse_report(
+                    pane_id,
+                    cell,
+                    input::MouseReport::Wheel {
+                        up: wheel_notches > 0.0,
+                    },
+                );
             }
             return;
         }
@@ -8618,18 +8673,95 @@ impl WindowState {
         }
     }
 
-    fn send_mouse(&mut self, pane_id: PaneId, button: MouseButton, pressed: bool) {
-        let Some((column, row)) = self.cell_in_pane(
-            pane_id,
-            self.cursor_position.x as f32,
-            self.cursor_position.y as f32,
-        ) else {
+    fn send_mouse_report(
+        &self,
+        pane_id: PaneId,
+        cell: (usize, usize),
+        report: input::MouseReport,
+    ) -> bool {
+        let Some(pane) = self.workspace.pane(pane_id) else {
+            return false;
+        };
+        let mode = pane.terminal.mode();
+        mode.intersects(TermMode::MOUSE_MODE)
+            && input::encode_mouse(report, cell.0, cell.1, self.modifiers, mode)
+                .is_some_and(|bytes| pane.session.try_write(&bytes))
+    }
+
+    fn handle_mouse_grab(
+        &mut self,
+        state: ElementState,
+        button: MouseButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let Some(mut grab) = self.mouse_grab.take() else {
+            return false;
+        };
+        let handled = match state {
+            ElementState::Pressed => {
+                if let Some(cell) = self.cell_in_pane(grab.pane, x, y)
+                    && self.send_mouse_report(grab.pane, cell, input::MouseReport::Press(button))
+                {
+                    grab.cell = cell;
+                    if !grab.buttons.contains(&button) {
+                        grab.buttons.push(button);
+                    }
+                }
+                true
+            }
+            ElementState::Released => {
+                if let Some(index) = grab.buttons.iter().position(|held| *held == button) {
+                    let cell = self.cell_in_pane(grab.pane, x, y).unwrap_or(grab.cell);
+                    self.send_mouse_report(grab.pane, cell, input::MouseReport::Release(button));
+                    grab.buttons.remove(index);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !grab.buttons.is_empty() {
+            self.mouse_grab = Some(grab);
+        }
+        self.mouse_cell = None;
+        handled
+    }
+
+    fn report_mouse_motion(&mut self, position: PhysicalPosition<f64>) {
+        if self.modifiers.shift_key() || !self.window_focused {
+            self.mouse_cell = None;
+            return;
+        }
+        let x = position.x as f32;
+        let y = position.y as f32;
+        let pane_id = self.mouse_grab.as_ref().map(|grab| grab.pane).or_else(|| {
+            self.pane_at(x, y).filter(|_| {
+                !self.search_bar_contains(x, y) && !self.about_open && self.tab_menu.is_none()
+            })
+        });
+        let Some((pane, column, row)) = pane_id.and_then(|id| {
+            let (column, row) = self.cell_in_pane(id, x, y)?;
+            Some((id, column, row))
+        }) else {
+            self.mouse_cell = None;
             return;
         };
-        let modifier_state = self.modifiers;
-        if let Some(pane) = self.workspace.pane_mut(pane_id) {
-            let bytes = input::encode_mouse_sgr(button, pressed, column, row, modifier_state);
-            pane.session.write(&bytes);
+        let cell = (pane, column, row);
+        if self.mouse_cell == Some(cell) {
+            return;
+        }
+        self.mouse_cell = Some(cell);
+        let button = self.mouse_grab.as_mut().and_then(|grab| {
+            grab.cell = (column, row);
+            grab.buttons.last().copied()
+        });
+        if self.workspace.pane(pane).is_some_and(|pane| {
+            let mode = pane.terminal.mode();
+            mode.contains(TermMode::MOUSE_MOTION)
+                || (button.is_some() && mode.contains(TermMode::MOUSE_DRAG))
+        }) {
+            self.send_mouse_report(pane, (column, row), input::MouseReport::Motion(button));
         }
     }
 
@@ -8838,6 +8970,61 @@ impl WindowState {
         }
     }
 
+    fn sync_terminal_focus(&mut self) {
+        if self
+            .ime_preedit
+            .as_ref()
+            .is_some_and(|preedit| Some(preedit.target) != self.ime_target())
+        {
+            self.clear_ime_preedit();
+        }
+        let next = if self.window_focused
+            && self.focus == Focus::Terminal
+            && self.search.is_none()
+            && self.rename.is_none()
+            && self.editor_switch.is_none()
+            && !self.about_open
+        {
+            self.focused_pane()
+                .filter(|pane| pane.terminal.mode().contains(TermMode::FOCUS_IN_OUT))
+                .map(|pane| pane.id)
+        } else {
+            None
+        };
+        if self.focus_reported == next {
+            return;
+        }
+        if let Some(pane) = self.focus_reported.and_then(|id| self.workspace.pane(id))
+            && pane.terminal.mode().contains(TermMode::FOCUS_IN_OUT)
+        {
+            pane.session.write(b"\x1b[O");
+        }
+        self.focus_reported = next;
+        if let Some(pane) = next.and_then(|id| self.workspace.pane(id)) {
+            pane.session.write(b"\x1b[I");
+        }
+    }
+
+    fn ime_target(&self) -> Option<ImeTarget> {
+        if self.editor_switch.is_some() || self.rename.is_some() || self.about_open {
+            return None;
+        }
+        if let Some(search) = &self.search {
+            return Some(ImeTarget::Search(search.pane));
+        }
+        match self.focus {
+            Focus::Editor => Some(ImeTarget::Editor),
+            Focus::Terminal => self.workspace.focused_pane().map(ImeTarget::Terminal),
+            Focus::Diff => None,
+        }
+    }
+
+    fn clear_ime_preedit(&mut self) {
+        if self.ime_preedit.take().is_some() {
+            self.window.request_redraw();
+        }
+    }
+
     /// Consume output that is still buffered in the PTYs when the window is
     /// closing. The bounded loop keeps a process that keeps producing output
     /// from blocking shutdown forever.
@@ -8904,7 +9091,6 @@ impl WindowState {
             pane.session.write(reply.as_bytes());
         }
         let notifications = pane.terminal.take_program_notifications();
-        let focus_enabled = pane.terminal.mode().contains(TermMode::FOCUS_IN_OUT);
         let agent_present = detected_present || pane.terminal.has_program_status();
         let mut cwd_changed = false;
         if let Some(cwd) = pane.terminal.take_cwd() {
@@ -8944,13 +9130,6 @@ impl WindowState {
 
         if self.pending_input.contains_key(&pane_id) {
             self.flush_pending_input(pane_id);
-        }
-        if self.window_focused
-            && focus_enabled
-            && self.focus_reported.insert(pane_id)
-            && let Some(pane) = self.workspace.pane_mut(pane_id)
-        {
-            pane.session.write(b"\x1b[I");
         }
 
         let focused_cwd_changed = cwd_changed && self.workspace.focused_pane() == Some(pane_id);
@@ -9365,6 +9544,26 @@ impl WindowState {
                         metrics.height,
                         to_linear(background.color, 1.0),
                     ));
+                }
+                for decoration in &row.decorations {
+                    use crate::term::frame::DecorationKind;
+                    let unit = (metrics.height * 0.06).round().max(1.0);
+                    let x = content.x + decoration.columns.start as f32 * metrics.width;
+                    let end = (content.x + decoration.columns.end as f32 * metrics.width)
+                        .min(content.right());
+                    if end <= x {
+                        continue;
+                    }
+                    let bottom = y + metrics.height - unit;
+                    let color = to_linear(decoration.color, 1.0);
+                    let line_y = match decoration.kind {
+                        DecorationKind::Strike => y + (metrics.height * 0.55).round(),
+                        DecorationKind::Underline | DecorationKind::DoubleUnderline => bottom,
+                    };
+                    quads.push(Quad::new(x, line_y, end - x, unit, color));
+                    if decoration.kind == DecorationKind::DoubleUnderline {
+                        quads.push(Quad::new(x, bottom - 2.0 * unit, end - x, unit, color));
+                    }
                 }
             }
         }
@@ -9917,42 +10116,45 @@ impl WindowState {
             self.popup_occlusion = occlusions;
         }
 
-        let ghost = self.ghost_text(config);
+        let ime_target = self.ime_target();
+        let ime_frame = match ime_target {
+            Some(ImeTarget::Editor) => editor_frame
+                .as_ref()
+                .map(|(content, frame)| (0, *content, frame.as_ref())),
+            Some(ImeTarget::Terminal(pane)) => frames
+                .iter()
+                .find(|(id, _, _, _, _)| *id == pane)
+                .map(|(id, content, frame, _, _)| (id.0, *content, frame.as_ref())),
+            _ => None,
+        };
+        let mut ime_occlusion = None;
+        if let Some((id, content, frame)) = ime_frame
+            && let Some(cursor) = frame.cursor
+        {
+            let x = content.x + cursor.col as f32 * metrics.width;
+            let y = content.y + cursor.row as f32 * metrics.height;
+            self.set_ime_cursor_area(x, y, metrics.width, metrics.height);
+            if self.ime_preedit.is_some() {
+                let area = Rect::new(content.x, y, content.width, metrics.height);
+                let font = (metrics.height * 0.73).max(1.0);
+                if let Some(rect) =
+                    self.draw_ime_preedit(area, x, font, theme, &mut quads, &mut labels)
+                {
+                    ime_occlusion = Some((id, rect));
+                }
+            }
+        }
+
+        let ghost = self
+            .ime_preedit
+            .is_none()
+            .then(|| self.ghost_text(config))
+            .flatten();
         let ghost_pane = if ghost.is_some() {
             self.completion_view.as_ref().map(|view| view.pane)
         } else {
             None
         };
-
-        let mut scene_panes: Vec<PaneLayer<'_>> = frames
-            .iter()
-            .map(|(id, content, frame, _, dirty_rows)| PaneLayer {
-                id: id.0,
-                content: *content,
-                frame: frame.as_ref(),
-                dirty: self.dirty_panes.contains(id),
-                dirty_rows: dirty_rows.clone(),
-                ghost: if Some(*id) == ghost_pane {
-                    ghost.clone()
-                } else {
-                    None
-                },
-            })
-            .collect();
-        if let Some((content, frame)) = diff_frame.as_ref().or(editor_frame.as_ref()) {
-            scene_panes.push(PaneLayer {
-                id: 0,
-                content: *content,
-                frame: frame.as_ref(),
-                dirty: self.editor_dirty,
-                dirty_rows: if diff_frame.is_some() {
-                    None
-                } else {
-                    self.editor_dirty_rows.clone()
-                },
-                ghost: None,
-            });
-        }
 
         if let Some(search) = &self.search
             && let Some(bar) = self.search_bar_rect()
@@ -9977,19 +10179,30 @@ impl WindowState {
             } else {
                 format!("{}/{}", search.current + 1, search.matches.len())
             };
-            let text = if search.query.is_empty() {
+            let preedit = self
+                .ime_preedit
+                .as_ref()
+                .filter(|preedit| preedit.target == ImeTarget::Search(search.pane));
+            let text = if let Some(preedit) = preedit {
+                format!("{}{}▌", search.query, preedit.text)
+            } else if search.query.is_empty() {
                 "Search scrollback…".to_owned()
             } else {
                 format!("{}▌  {count}", search.query)
             };
             let font = (ui_font_size * 0.9).max(10.0);
+            if self.ime_enabled && ime_target == Some(ImeTarget::Search(search.pane)) {
+                let query_width = self.renderer.measure_ui_text(&search.query, font, false);
+                let x = (bar.x + 10.0 * scale + query_width).min(bar.right() - 10.0 * scale);
+                self.set_ime_cursor_area(x, bar.y, metrics.width, bar.height);
+            }
             labels.push(Label {
                 text,
                 x: bar.x + 10.0 * scale,
                 y: bar.y + (bar.height - font * 1.25) * 0.5,
                 width: (bar.width - 20.0 * scale).max(1.0),
                 font_size: font,
-                color: if search.query.is_empty() {
+                color: if search.query.is_empty() && preedit.is_none() {
                     theme.sidebar_text_dim
                 } else {
                     theme.foreground
@@ -9998,7 +10211,7 @@ impl WindowState {
             });
         }
 
-        if let Some((message, _)) = self.paste_notice {
+        let notice_occlusion = if let Some((message, _)) = self.paste_notice {
             let size = self.window.inner_size();
             let width = (420.0 * scale)
                 .min(size.width as f32 - 24.0 * scale)
@@ -10023,6 +10236,47 @@ impl WindowState {
                 color: theme.foreground,
                 bold: false,
             });
+            Some(Rect::new(x, y, width, height))
+        } else {
+            None
+        };
+
+        let mut scene_panes: Vec<PaneLayer<'_>> = frames
+            .iter()
+            .map(|(id, content, frame, _, dirty_rows)| PaneLayer {
+                id: id.0,
+                content: *content,
+                frame: frame.as_ref(),
+                dirty: self.dirty_panes.contains(id),
+                dirty_rows: dirty_rows.clone(),
+                ghost: if Some(*id) == ghost_pane {
+                    ghost.clone()
+                } else {
+                    None
+                },
+                text_occlusion: ime_occlusion
+                    .filter(|(pane, _)| *pane == id.0)
+                    .map(|(_, rect)| rect)
+                    .or(notice_occlusion),
+            })
+            .collect();
+        if let Some((content, frame)) = diff_frame.as_ref().or(editor_frame.as_ref()) {
+            scene_panes.push(PaneLayer {
+                id: 0,
+                content: *content,
+                frame: frame.as_ref(),
+                dirty: self.editor_dirty,
+                dirty_rows: if diff_frame.is_some() {
+                    None
+                } else {
+                    self.editor_dirty_rows.clone()
+                },
+                ghost: None,
+                text_occlusion: ime_occlusion
+                    .filter(|(pane, _)| *pane == 0)
+                    .map(|(_, rect)| rect)
+                    .or(notice_occlusion),
+            });
         }
 
         let scene = Scene {
@@ -10044,28 +10298,76 @@ impl WindowState {
 
         self.dirty_panes.clear();
         self.editor_dirty = false;
+    }
 
-        let ime_target = match self.focus {
-            Focus::Editor => editor_frame
-                .as_ref()
-                .map(|(content, frame)| (*content, frame.as_ref())),
-            Focus::Terminal => frames
-                .iter()
-                .find(|(id, _, _, _, _)| *id == focused)
-                .map(|(_, content, frame, _, _)| (*content, frame.as_ref())),
-            Focus::Diff => None,
-        };
-
-        if let Some((content, frame)) = ime_target
-            && let Some(cursor) = frame.cursor
-        {
-            let position = PhysicalPosition::new(
-                (content.x + cursor.col as f32 * metrics.width) as f64,
-                (content.y + cursor.row as f32 * metrics.height) as f64,
+    fn set_ime_cursor_area(&self, x: f32, y: f32, width: f32, height: f32) {
+        if self.ime_enabled {
+            self.window.set_ime_cursor_area(
+                PhysicalPosition::new(x as f64, y as f64),
+                PhysicalSize::new(width.ceil() as u32, height.ceil() as u32),
             );
-            let size = PhysicalSize::new(metrics.width as u32, metrics.height as u32);
-            self.window.set_ime_cursor_area(position, size);
         }
+    }
+
+    fn draw_ime_preedit(
+        &mut self,
+        area: Rect,
+        cursor_x: f32,
+        font: f32,
+        theme: &Theme,
+        quads: &mut Vec<Quad>,
+        labels: &mut Vec<Label>,
+    ) -> Option<Rect> {
+        let preedit = self.ime_preedit.as_ref()?;
+        if area.width < 2.0 {
+            return None;
+        }
+        let padding = 2.0;
+        let text_width = self.renderer.measure_ui_text(&preedit.text, font, false);
+        let width = (text_width + padding * 2.0).min(area.width);
+        let x = cursor_x.clamp(area.x, area.right() - width);
+        let rect = Rect::new(x, area.y, width, area.height);
+        quads.push(Quad::new(
+            x,
+            rect.y,
+            width,
+            rect.height,
+            to_linear(theme.sidebar_background, 1.0),
+        ));
+        quads.push(Quad::new(
+            x,
+            rect.bottom() - 1.0,
+            width,
+            1.0,
+            to_linear(theme.accent, 1.0),
+        ));
+        if let Some((start, end)) = preedit.cursor {
+            let text_start = x + padding;
+            let max_x = (rect.right() - 1.0).max(text_start);
+            let mut cursor_x = |offset| {
+                let prefix = preedit.text.get(..offset).unwrap_or_default();
+                (text_start + self.renderer.measure_ui_text(prefix, font, false)).min(max_x)
+            };
+            let left = cursor_x(start.min(end));
+            let right = cursor_x(start.max(end));
+            quads.push(Quad::new(
+                left,
+                rect.y,
+                (right - left).max(1.0),
+                rect.height - 1.0,
+                to_linear(theme.accent, if start == end { 0.9 } else { 0.4 }),
+            ));
+        }
+        labels.push(Label {
+            text: preedit.text.clone(),
+            x: x + padding,
+            y: rect.y + (rect.height - font * 1.25) * 0.5,
+            width: (width - padding * 2.0).max(1.0),
+            font_size: font,
+            color: theme.foreground,
+            bold: false,
+        });
+        Some(rect)
     }
 
     fn build_pane_topbars(
@@ -11509,10 +11811,7 @@ fn build_diff_frame(
         let text: String = text.chars().take(cols).collect();
         let mut row = Row::default();
         if !text.is_empty() {
-            row.runs.push(Run {
-                range: 0..text.len(),
-                color,
-            });
+            row.runs.push(Run::plain(0..text.len(), color));
             row.text = text;
         }
         frame_rows.push(row);
@@ -11557,25 +11856,14 @@ fn build_diff_frame(
             if !text.is_empty() {
                 if diff_row.kind == DiffRowKind::File {
                     if let Some(action) = text.find('⟲') {
-                        row.runs.push(Run {
-                            range: 0..action,
-                            color,
-                        });
-                        row.runs.push(Run {
-                            range: action..text.len(),
-                            color: theme.diff_remove_text,
-                        });
+                        row.runs.push(Run::plain(0..action, color));
+                        row.runs
+                            .push(Run::plain(action..text.len(), theme.diff_remove_text));
                     } else {
-                        row.runs.push(Run {
-                            range: 0..text.len(),
-                            color,
-                        });
+                        row.runs.push(Run::plain(0..text.len(), color));
                     }
                 } else {
-                    row.runs.push(Run {
-                        range: 0..text.len(),
-                        color,
-                    });
+                    row.runs.push(Run::plain(0..text.len(), color));
                 }
                 row.text = text;
             }
@@ -12677,6 +12965,7 @@ fn trim_prompt_row(frame: &mut Frame, row_index: usize, columns: usize) {
         row.text.extend(std::iter::repeat_n(' ', cols));
         row.runs.clear();
         row.backgrounds.clear();
+        row.decorations.clear();
         if cursor_row == Some(row_index)
             && let Some(cursor) = &mut frame.cursor
         {
@@ -12711,6 +13000,12 @@ fn trim_prompt_row(frame: &mut Frame, row_index: usize, columns: usize) {
         }
     }
     row.backgrounds = backgrounds;
+    for decoration in &mut row.decorations {
+        decoration.columns = decoration.columns.start.saturating_sub(columns)
+            ..decoration.columns.end.saturating_sub(columns);
+    }
+    row.decorations
+        .retain(|decoration| !decoration.columns.is_empty());
 
     if cursor_row == Some(row_index)
         && let Some(cursor) = &mut frame.cursor
@@ -12787,10 +13082,8 @@ fn blank_region(
 
 fn clear_row(row: &mut Row, cols: usize, theme: &Theme) {
     row.text = " ".repeat(cols);
-    row.runs = vec![Run {
-        range: 0..cols,
-        color: theme.background,
-    }];
+    row.runs = vec![Run::plain(0..cols, theme.background)];
+    row.decorations.clear();
 }
 
 fn editor_switch_buttons(layout: EditorLayout, scale: f32) -> [(EditorSwitchChoice, Rect); 3] {
@@ -12844,19 +13137,16 @@ fn build_editor_frame(editor: &Editor, text: Rect, metrics: CellMetrics, theme: 
                         let start = span.range.start.max(start_byte);
                         let end = span.range.end.min(end_byte);
                         if start < end {
-                            row.runs.push(Run {
-                                range: (start - start_byte)..(end - start_byte),
-                                color: span.color,
-                            });
+                            row.runs.push(Run::plain(
+                                (start - start_byte)..(end - start_byte),
+                                span.color,
+                            ));
                         }
                     }
                 }
 
                 if row.runs.is_empty() {
-                    row.runs.push(Run {
-                        range: 0..text.len(),
-                        color: theme.foreground,
-                    });
+                    row.runs.push(Run::plain(0..text.len(), theme.foreground));
                 }
 
                 row.text = text;

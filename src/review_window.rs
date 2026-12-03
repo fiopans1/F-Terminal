@@ -1865,6 +1865,7 @@ impl ReviewWindow {
                     dirty: true,
                     dirty_rows: None,
                     ghost: None,
+                    text_occlusion: None,
                 });
             }
 

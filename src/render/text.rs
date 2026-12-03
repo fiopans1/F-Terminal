@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
+use alacritty_terminal::term::cell::Flags;
+use cosmic_text::Style;
 use glyphon::{
     Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache,
     TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap, fontdb,
@@ -428,7 +430,7 @@ impl TextPipeline {
                 if top + metrics.height > pane.content.bottom() + 0.5 {
                     break;
                 }
-                pane_areas.push(TextArea {
+                let mut area = TextArea {
                     buffer,
                     left: pane.content.x,
                     top,
@@ -445,7 +447,21 @@ impl TextPipeline {
                         theme.foreground.b,
                     ),
                     custom_glyphs: &[],
-                });
+                };
+                if let Some(overlay) = pane.text_occlusion
+                    && overlay.y < top + metrics.height - 0.5
+                    && overlay.bottom() > top + 0.5
+                {
+                    let mut right = area.clone();
+                    area.bounds.right = area.bounds.right.min(overlay.x.floor() as i32);
+                    right.bounds.left = right.bounds.left.max(overlay.right().ceil() as i32);
+                    if right.bounds.left < right.bounds.right {
+                        pane_areas.push(right);
+                    }
+                }
+                if area.bounds.left < area.bounds.right {
+                    pane_areas.push(area);
+                }
             }
         }
         let ghost_areas =
@@ -572,11 +588,17 @@ fn fill_row_buffer(
         if text.is_empty() {
             continue;
         }
-        let attrs = Attrs::new().family(Family::Name(family)).color(Color::rgb(
+        let mut attrs = Attrs::new().family(Family::Name(family)).color(Color::rgb(
             run.color.r,
             run.color.g,
             run.color.b,
         ));
+        if run.font.contains(Flags::BOLD) {
+            attrs = attrs.weight(Weight::BOLD);
+        }
+        if run.font.contains(Flags::ITALIC) {
+            attrs = attrs.style(Style::Italic);
+        }
         spans.push((text, attrs));
     }
     if spans.is_empty() {

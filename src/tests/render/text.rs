@@ -81,11 +81,9 @@ fn test_frame(text: &str, theme: &Theme) -> Frame {
     Frame {
         rows: vec![Row {
             text: text.into(),
-            runs: vec![Run {
-                range: 0..text.len(),
-                color: theme.foreground,
-            }],
+            runs: vec![Run::plain(0..text.len(), theme.foreground)],
             backgrounds: vec![],
+            decorations: Vec::new(),
         }],
         cols: 10,
         cursor: None,
@@ -260,6 +258,7 @@ fn renders_glyphs_offscreen() {
                 dirty: true,
                 dirty_rows: None,
                 ghost: None,
+                text_occlusion: None,
             },
             PaneLayer {
                 id: 2,
@@ -268,6 +267,7 @@ fn renders_glyphs_offscreen() {
                 dirty: true,
                 dirty_rows: None,
                 ghost: None,
+                text_occlusion: None,
             },
         ],
         labels: vec![Label {
@@ -346,6 +346,7 @@ fn reshapes_clean_rows_after_skipping_a_frame() {
             dirty,
             dirty_rows: None,
             ghost: None,
+            text_occlusion: None,
         }],
         labels: vec![],
         quads: vec![],
@@ -391,6 +392,7 @@ fn renders_color_emoji_with_fallback() {
             dirty: true,
             dirty_rows: None,
             ghost: None,
+            text_occlusion: None,
         }],
         labels: vec![],
         quads: vec![],
@@ -440,6 +442,7 @@ fn shared_text_atlas_survives_alternating_window_renders() {
             dirty: true,
             dirty_rows: None,
             ghost: None,
+            text_occlusion: None,
         }],
         labels: vec![],
         quads: vec![],
@@ -452,6 +455,7 @@ fn shared_text_atlas_survives_alternating_window_renders() {
             dirty: true,
             dirty_rows: None,
             ghost: None,
+            text_occlusion: None,
         }],
         labels: vec![],
         quads: vec![],

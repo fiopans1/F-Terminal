@@ -8,6 +8,14 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Fixed
 
+- Una segunda instancia no sobrescribe las pestañas ni el scrollback de la
+  primera. La barra de título avisa cuando la sesión es temporal.
+- Los pegados que exceden la capacidad de la cola se rechazan por completo y
+  muestran un aviso.
+- Las pestañas restauradas en Windows conservan la distribución de WSL elegida.
+- La terminal muestra negrita, cursiva, subrayado, tachado y la composición del
+  IME. Las aplicaciones de terminal reciben los arrastres del ratón y los
+  cambios de foco entre pestañas y paneles.
 - Las acciones de Git sobre archivos seleccionados usan rutas literales.
   La revisión muestra los cambios preparados antes del primer commit.
 - La revisión conserva rutas con espacios y nombres que empiezan por `b/`, y

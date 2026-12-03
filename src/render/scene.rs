@@ -25,6 +25,8 @@ pub struct PaneLayer<'a> {
     pub dirty_rows: Option<Vec<usize>>,
     /// Optional inline completion ghost text.
     pub ghost: Option<GhostText>,
+    /// Opaque overlay on top of a text row (for example IME composition).
+    pub text_occlusion: Option<Rect>,
 }
 
 /// A simple single-color label for the sidebar and other chrome.
