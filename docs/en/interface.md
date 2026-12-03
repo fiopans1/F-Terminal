@@ -151,8 +151,9 @@ If you want to restore tabs and directories but not the previous content, keep
   debounce and a single in-flight job so complete files are not queued while
   you type.
 - `.jsx`, `.mjs`, `.cjs`, `.ts` and `.tsx` use the JavaScript grammar as a
-  fallback; `.jsonc` and `.json5` use the JSON grammar. TOML does not yet have
-  a grammar in the default package and is displayed without colors.
+  fallback; `.jsonc` and `.json5` use the JSON grammar, and `.py`, `.py3`,
+  `.pyw` and `.pyi` use the Python grammar. TOML does not yet have a grammar in
+  the default package and is displayed without colors.
 - Text buffers are cached per pane; on edit only the edited row is reshaped,
   and cursor movement does not reshape text.
 

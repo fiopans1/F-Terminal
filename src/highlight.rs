@@ -102,6 +102,9 @@ impl Highlighter {
         let extension = extension.as_deref().map(|extension| match extension {
             "jsx" | "mjs" | "cjs" | "ts" | "tsx" => "js",
             "jsonc" | "json5" => "json",
+            // The default syntax set ships a Python grammar; map the common
+            // variants explicitly so they always use it.
+            "py" | "py3" | "pyw" | "pyi" => "py",
             other => other,
         });
 
@@ -117,21 +120,36 @@ impl Highlighter {
 
         let mut highlighter = HighlightLines::new(syntax, &self.theme);
         let mut result = Vec::with_capacity(lines.len());
+        let mut terminated = String::new();
 
         for line in lines {
-            let Ok(ranges) = highlighter.highlight_line(line, &self.syntax_set) else {
+            // The default syntax set is loaded with `load_defaults_newlines`,
+            // so grammars end line-scoped contexts (notably Python `#`
+            // comments) on `\n`. Parsing a line without it leaves the comment
+            // open and colors every following line as a comment.
+            terminated.clear();
+            terminated.push_str(line);
+            terminated.push('\n');
+
+            let Ok(ranges) = highlighter.highlight_line(&terminated, &self.syntax_set) else {
                 result.push(Vec::new());
                 continue;
             };
 
             let mut spans = Vec::with_capacity(ranges.len());
             let mut offset = 0;
+            let line_len = line.len();
             for (style, text) in ranges {
                 let start = offset;
                 offset += text.len();
+                // Drop the synthetic newline from the visible span ranges.
+                let end = offset.min(line_len);
+                if start >= end {
+                    continue;
+                }
                 let color = style.foreground;
                 spans.push(StyledSpan {
-                    range: start..offset,
+                    range: start..end,
                     color: Rgb {
                         r: color.r,
                         g: color.g,

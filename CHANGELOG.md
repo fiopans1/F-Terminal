@@ -33,6 +33,9 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
   cuando hay cambios pendientes. Cancelar conserva el diff visible.
 - Si el archivo abierto cambia en disco, volver a abrirlo recarga el búfer
   limpio sin pisar cambios sin guardar.
+- El resaltado de Python cierra los comentarios `#` al final de cada línea, así
+  que dejan de colorear el resto del archivo. `.py3`, `.pyw` y `.pyi` también
+  usan la gramática de Python.
 - El texto de la terminal y el editor se actualiza al recuperarse de un
   fotograma omitido.
 

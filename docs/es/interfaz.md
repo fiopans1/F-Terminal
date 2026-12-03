@@ -151,8 +151,9 @@ mantén `restore = true` y pon `restore_scrollback = false`.
 - Resaltado TextMate con `syntect` en un hilo aparte, con debounce de 400 ms y un
   único trabajo en vuelo para no encolar ficheros completos mientras escribes.
 - `.jsx`, `.mjs`, `.cjs`, `.ts` y `.tsx` usan la gramática de JavaScript como
-  fallback; `.jsonc` y `.json5` usan la de JSON. TOML todavía no tiene gramática
-  en el paquete por defecto y se muestra sin colores.
+  fallback; `.jsonc` y `.json5` usan la de JSON, y `.py`, `.py3`, `.pyw` y
+  `.pyi` usan la de Python. TOML todavía no tiene gramática en el paquete por
+  defecto y se muestra sin colores.
 - Los buffers de texto se cachean por pane; al escribir solo se reescala la fila
   editada y los movimientos de cursor no reescalan texto.
 
