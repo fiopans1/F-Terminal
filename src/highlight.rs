@@ -1,12 +1,16 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Instant;
 
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme as SyntaxTheme, ThemeSet};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::highlighting::{
+    HighlightIterator, HighlightState, Highlighter as SyntaxHighlighter, Theme as SyntaxTheme,
+    ThemeSet,
+};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use winit::event_loop::EventLoopProxy;
 
 use crate::event::UserEvent;
@@ -25,10 +29,35 @@ pub struct HighlightRequest {
     pub lines: Vec<String>,
 }
 
+/// Handle used by the UI to submit highlighting work and to abandon snapshots
+/// that no longer match the editor contents.
+#[derive(Clone)]
+pub struct HighlightWorker {
+    sender: Sender<HighlightRequest>,
+    /// Latest generation the editor wants highlighted. The worker compares it
+    /// against the job it is running and stops as soon as it becomes stale.
+    latest: Arc<AtomicU64>,
+}
+
+impl HighlightWorker {
+    pub fn send(&self, request: HighlightRequest) -> bool {
+        self.latest.fetch_max(request.generation, Ordering::Relaxed);
+        self.sender.send(request).is_ok()
+    }
+
+    /// Mark `generation` as the newest desired result. Any older in-flight job
+    /// will abort at the next line instead of burning CPU on obsolete text.
+    pub fn invalidate(&self, generation: u64) {
+        self.latest.fetch_max(generation, Ordering::Relaxed);
+    }
+}
+
 /// Spawn the syntax highlighting worker. Keeping syntect off the UI thread is
 /// what makes typing in large files stay smooth.
-pub fn spawn_worker(proxy: EventLoopProxy<UserEvent>) -> Option<Sender<HighlightRequest>> {
+pub fn spawn_worker(proxy: EventLoopProxy<UserEvent>) -> Option<HighlightWorker> {
     let (sender, receiver) = mpsc::channel::<HighlightRequest>();
+    let latest = Arc::new(AtomicU64::new(0));
+    let worker_latest = latest.clone();
 
     thread::Builder::new()
         .name("syntax-highlighter".into())
@@ -44,7 +73,18 @@ pub fn spawn_worker(proxy: EventLoopProxy<UserEvent>) -> Option<Sender<Highlight
 
                 let highlighter = highlighter.get_or_insert_with(Highlighter::new);
                 let started = Instant::now();
-                let spans = highlighter.highlight(&request.path, &request.lines);
+                let generation = request.generation;
+                let spans = highlighter.highlight_while(&request.path, &request.lines, || {
+                    worker_latest.load(Ordering::Relaxed) == generation
+                });
+                let Some(spans) = spans else {
+                    log::debug!(
+                        "abandoned syntax highlighting for {} line(s)",
+                        request.lines.len()
+                    );
+                    let _ = proxy.send_event(UserEvent::HighlightAborted { generation });
+                    continue;
+                };
                 log::debug!(
                     "highlighted {} lines in {:?}",
                     request.lines.len(),
@@ -64,7 +104,7 @@ pub fn spawn_worker(proxy: EventLoopProxy<UserEvent>) -> Option<Sender<Highlight
             }
         })
         .ok()
-        .map(|_| sender)
+        .map(|_| HighlightWorker { sender, latest })
 }
 
 /// TextMate grammars via syntect, the same family of grammars VS Code uses.
@@ -102,6 +142,9 @@ impl Highlighter {
         let extension = extension.as_deref().map(|extension| match extension {
             "jsx" | "mjs" | "cjs" | "ts" | "tsx" => "js",
             "jsonc" | "json5" => "json",
+            // The packdump ships a Python grammar, but map the variants
+            // explicitly so Python keeps its colors on every platform.
+            "py" | "py3" | "pyw" | "pyi" => "py",
             other => other,
         });
 
@@ -112,26 +155,64 @@ impl Highlighter {
     }
 
     /// Return colored byte ranges per line. Lines must not include newlines.
+    #[cfg(test)]
     pub fn highlight(&self, path: &Path, lines: &[String]) -> Vec<Vec<StyledSpan>> {
-        let syntax = self.syntax_for(path);
+        self.highlight_while(path, lines, || true)
+            .expect("an uncancellable highlight always completes")
+    }
 
-        let mut highlighter = HighlightLines::new(syntax, &self.theme);
+    /// Highlight while `keep_going` returns true. Returning `None` means the
+    /// caller's content became stale and the partial result should be dropped.
+    fn highlight_while<F>(
+        &self,
+        path: &Path,
+        lines: &[String],
+        keep_going: F,
+    ) -> Option<Vec<Vec<StyledSpan>>>
+    where
+        F: Fn() -> bool,
+    {
+        let syntax = self.syntax_for(path);
+        let highlighter = SyntaxHighlighter::new(&self.theme);
+        let mut parse_state = ParseState::new(syntax);
+        let mut highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
         let mut result = Vec::with_capacity(lines.len());
+        let mut terminated = String::new();
 
         for line in lines {
-            let Ok(ranges) = highlighter.highlight_line(line, &self.syntax_set) else {
+            if !keep_going() {
+                return None;
+            }
+
+            // `load_defaults_newlines` grammars terminate line contexts (such
+            // as Python comments) with the trailing newline. Parsing a line
+            // without it leaves the comment scope open and colors every
+            // following line as a comment, so always feed a terminated line
+            // and discard the synthetic byte from the span ranges.
+            terminated.clear();
+            terminated.push_str(line);
+            terminated.push('\n');
+
+            let Ok(ops) = parse_state.parse_line(&terminated, &self.syntax_set) else {
                 result.push(Vec::new());
                 continue;
             };
 
-            let mut spans = Vec::with_capacity(ranges.len());
+            let mut spans = Vec::new();
             let mut offset = 0;
-            for (style, text) in ranges {
+            let line_len = line.len();
+            for (style, text) in
+                HighlightIterator::new(&mut highlight_state, &ops, &terminated, &highlighter)
+            {
                 let start = offset;
                 offset += text.len();
+                let end = offset.min(line_len);
+                if start >= end {
+                    continue;
+                }
                 let color = style.foreground;
                 spans.push(StyledSpan {
-                    range: start..offset,
+                    range: start..end,
                     color: Rgb {
                         r: color.r,
                         g: color.g,
@@ -142,7 +223,7 @@ impl Highlighter {
             result.push(spans);
         }
 
-        result
+        Some(result)
     }
 }
 
@@ -163,6 +244,91 @@ mod tests {
                 .iter()
                 .any(|span| span.color != Rgb { r: 0, g: 0, b: 0 })
         );
+    }
+
+    #[test]
+    fn highlights_python_with_the_python_grammar() {
+        let highlighter = Highlighter::new();
+        for extension in ["py", "py3", "pyw", "pyi"] {
+            let path = PathBuf::from(format!("sample.{extension}"));
+            assert_eq!(
+                highlighter.syntax_for(&path).name,
+                "Python",
+                "{extension} should use the Python grammar"
+            );
+        }
+
+        let lines = vec![
+            "def greet(name):".to_owned(),
+            "    print(f\"Hello, {name}!\")".to_owned(),
+        ];
+        let spans = highlighter.highlight(Path::new("sample.py"), &lines);
+        assert_eq!(
+            spans[0].last().map(|span| span.range.end),
+            Some(lines[0].len()),
+            "highlighted spans should cover the whole line: {spans:?}"
+        );
+
+        let colors: std::collections::HashSet<_> = spans[0]
+            .iter()
+            .map(|span| (span.color.r, span.color.g, span.color.b))
+            .collect();
+        assert!(
+            colors.len() > 1,
+            "python keywords and identifiers should have different colors: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn stale_highlight_jobs_can_be_abandoned() {
+        let highlighter = Highlighter::new();
+        let lines: Vec<String> = (0..200)
+            .map(|index| format!("value_{index} = {index}"))
+            .collect();
+
+        let spans = highlighter.highlight_while(Path::new("sample.py"), &lines, || false);
+
+        assert!(spans.is_none());
+    }
+
+    #[test]
+    fn python_comments_do_not_bleed_into_following_lines() {
+        let highlighter = Highlighter::new();
+        let lines = vec!["value = 1  # a comment".to_owned(), "other = 2".to_owned()];
+        let spans = highlighter.highlight(Path::new("sample.py"), &lines);
+
+        let comment_start = lines[0].find('#').unwrap();
+        let comment_color = spans[0]
+            .iter()
+            .find(|span| span.range.contains(&comment_start))
+            .expect("comment span")
+            .color;
+        let next_line_colors: std::collections::HashSet<_> = spans[1]
+            .iter()
+            .map(|span| (span.color.r, span.color.g, span.color.b))
+            .collect();
+
+        assert!(
+            next_line_colors.len() > 1
+                && !next_line_colors.contains(&(comment_color.r, comment_color.g, comment_color.b)),
+            "the comment should end at the newline: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn highlights_multi_page_python_files() {
+        let highlighter = Highlighter::new();
+        let mut lines = Vec::new();
+        for index in 0..300 {
+            lines.push(format!("def function_{index}(value):"));
+            lines.push(format!("    total = value * {index}"));
+            lines.push("    return total".to_owned());
+        }
+
+        let spans = highlighter.highlight(Path::new("large.py"), &lines);
+
+        assert_eq!(spans.len(), lines.len());
+        assert!(spans.iter().all(|line| !line.is_empty()));
     }
 
     #[test]

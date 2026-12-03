@@ -5,6 +5,7 @@ mod agents;
 mod app;
 mod complete;
 mod config;
+mod cwd;
 mod diff_view;
 mod editor;
 mod event;

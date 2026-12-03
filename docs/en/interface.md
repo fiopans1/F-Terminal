@@ -124,11 +124,12 @@ If you want to restore tabs and directories but not the previous content, keep
 - `Esc` or `Cmd+W` closes. The accent dot indicates unsaved changes.
 - Clicking with the mouse places the cursor at the clicked row and column.
 - TextMate highlighting with `syntect` on a separate thread, with a 400 ms
-  debounce and a single in-flight job so complete files are not queued while
-  you type.
+  debounce and a single in-flight job. If you keep typing, the old job is
+  cancelled instead of continuing to process stale text.
 - `.jsx`, `.mjs`, `.cjs`, `.ts` and `.tsx` use the JavaScript grammar as a
-  fallback; `.jsonc` and `.json5` use the JSON grammar. TOML does not yet have
-  a grammar in the default package and is displayed without colors.
+  fallback; `.jsonc` and `.json5` use the JSON grammar; `.py`, `.py3`, `.pyw`
+  and `.pyi` use the Python grammar. TOML does not yet have a grammar in the
+  default package and is displayed without colors.
 - Text buffers are cached per pane; on edit only the edited row is reshaped,
   and cursor movement does not reshape text.
 
@@ -136,8 +137,9 @@ Current editor limitations:
 
 - No undo/redo or text selection.
 - No file watching or autosave.
-- No live highlighting for large files: over 64 KB, over 1,000 lines or lines
-  longer than 2 KB.
+- No live highlighting for very large files: over 1 MB, over 40,000 lines or
+  lines longer than 8 KB. Highlighting is cancelled while typing so it does
+  not compete with editing.
 - UTF-8 only, files up to 2 MB.
 - Tabs are expanded to 4 spaces on load.
 - Closing the editor discards unsaved changes.

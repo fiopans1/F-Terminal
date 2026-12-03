@@ -28,10 +28,8 @@ pub struct WorkingDiffPayload {
 /// produced it so multiple shells can coexist.
 #[derive(Debug)]
 pub enum UserEvent {
-    /// Raw bytes produced by the child process.
-    PtyData { pane: PaneId, bytes: Vec<u8> },
-    /// The child process closed its PTY.
-    PtyClosed { pane: PaneId },
+    /// Buffered output or EOF is ready to be read from the pane's PTY.
+    PtyReady { pane: PaneId },
     /// A background pane spawn finished (success or failure). Results are
     /// carried by a channel in `WindowState`; this event only wakes the UI.
     PaneSpawnReady,
@@ -96,6 +94,10 @@ pub enum UserEvent {
         revision: u64,
         spans: Vec<Vec<StyledSpan>>,
     },
+    /// The syntax highlighter discarded a job because newer edits arrived.
+    HighlightAborted { generation: u64 },
+    /// Working directories resolved by the background cwd worker.
+    CwdsLoaded { updates: Vec<(PaneId, PathBuf)> },
     /// Request to open the Code Review window for a directory.
     OpenCodeReview { cwd: PathBuf },
     /// Request to open the Git manager window for a directory.

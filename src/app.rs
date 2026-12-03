@@ -28,6 +28,7 @@ use crate::agents::{
 use crate::complete;
 use crate::complete::history::History;
 use crate::config::{Config, RenderMode, config_path, save_font_size};
+use crate::cwd;
 use crate::diff_view::{DiffRow, DiffRowKind, build_diff_rows};
 use crate::editor::Editor;
 use crate::event::UserEvent;
@@ -36,7 +37,7 @@ use crate::git::ops::{self as git_ops, Action as GitOpsAction};
 use crate::git::refs::{self as git_refs, BranchInfo};
 use crate::git_status::{self, GitStatus};
 use crate::git_window::GitWindow;
-use crate::highlight::{self, HighlightRequest, StyledSpan};
+use crate::highlight::{self, HighlightRequest, HighlightWorker, StyledSpan};
 use crate::input;
 use crate::layout::{DividerLayout, PaneLayout, Rect, compute_layout};
 use crate::menu;
@@ -800,13 +801,10 @@ impl ApplicationHandler<UserEvent> for App {
         };
 
         match event {
-            UserEvent::PtyData { pane, bytes } => {
-                if state.on_pty_data(pane, &bytes) {
-                    state.relayout(&self.config);
+            UserEvent::PtyReady { pane } => {
+                if !state.ready_ptys.contains(&pane) {
+                    state.ready_ptys.push_back(pane);
                 }
-            }
-            UserEvent::PtyClosed { pane } => {
-                state.close_pane(pane, event_loop, &self.config);
             }
             UserEvent::PaneSpawnReady => {
                 state.drain_spawns(&self.config);
@@ -820,6 +818,10 @@ impl ApplicationHandler<UserEvent> for App {
                 revision,
                 spans,
             } => state.on_highlight(generation, revision, spans),
+            UserEvent::HighlightAborted { generation } => state.on_highlight_aborted(generation),
+            UserEvent::CwdsLoaded { updates } => {
+                state.apply_cwd_updates(updates, &self.config);
+            }
             UserEvent::GitStatus { panes, cwd, status } => {
                 state.on_git_status(panes, cwd, status);
             }
@@ -887,6 +889,7 @@ impl ApplicationHandler<UserEvent> for App {
         let agent_open = self.agent.is_some();
 
         if let Some(state) = &mut self.window {
+            state.drain_pty_output(event_loop, &self.config);
             state.poll_background(&self.config, agent_open);
             state.poll_agent_watcher(&self.config, agent_open);
             state.drain_spawns(&self.config);
@@ -1192,6 +1195,8 @@ struct WindowState {
     view: ViewLayout,
     modifiers: ModifiersState,
     window_focused: bool,
+    window_title: String,
+    ime_area: Option<(PhysicalPosition<f64>, PhysicalSize<u32>)>,
     cursor_position: PhysicalPosition<f64>,
     cursor_icon: CursorIcon,
     scroll_accumulators: HashMap<PaneId, f32>,
@@ -1219,7 +1224,7 @@ struct WindowState {
     explorer_pinned: bool,
     explorer_pane: Option<PaneId>,
     editor: Option<Editor>,
-    highlight_tx: Option<Sender<HighlightRequest>>,
+    highlight_worker: Option<HighlightWorker>,
     highlight_generation: u64,
     highlight_sent_generation: u64,
     highlight_revision_seen: u64,
@@ -1238,6 +1243,7 @@ struct WindowState {
     label_scratch: Vec<Label>,
     editor_dirty: bool,
     last_cwd_poll: Instant,
+    cwd_worker: Option<cwd::CwdWorker>,
     last_git_poll: Instant,
     git_in_flight: HashSet<PaneId>,
     footer_hits: HashMap<PaneId, FooterHits>,
@@ -1252,6 +1258,8 @@ struct WindowState {
     /// are known.
     pending_input: HashMap<PaneId, Vec<PendingInputChunk>>,
     pending_input_since: HashMap<PaneId, Instant>,
+    /// PTYs with buffered output waiting to be parsed into their terminals.
+    ready_ptys: VecDeque<PaneId>,
     /// Panes that already received a focus-in report from this window.
     focus_reported: HashSet<PaneId>,
     /// Spawn failures shown in the pane placeholder until the user retries.
@@ -1933,7 +1941,8 @@ impl WindowState {
             render_started.elapsed()
         );
 
-        let highlight_tx = highlight::spawn_worker(proxy.clone());
+        let highlight_worker = highlight::spawn_worker(proxy.clone());
+        let cwd_worker = cwd::CwdWorker::spawn(proxy.clone());
         let agent_watch_tx = if config.agents.enabled {
             agents::spawn_watcher(proxy.clone())
         } else {
@@ -1968,6 +1977,8 @@ impl WindowState {
             view: ViewLayout::empty(),
             modifiers: ModifiersState::empty(),
             window_focused: true,
+            window_title: "F-Terminal".to_owned(),
+            ime_area: None,
             cursor_position: PhysicalPosition::new(0.0, 0.0),
             cursor_icon: CursorIcon::Default,
             scroll_accumulators: HashMap::new(),
@@ -1997,7 +2008,7 @@ impl WindowState {
             explorer_pinned: false,
             explorer_pane: None,
             editor: None,
-            highlight_tx,
+            highlight_worker,
             highlight_generation: 0,
             highlight_sent_generation: 0,
             highlight_revision_seen: 0,
@@ -2015,6 +2026,7 @@ impl WindowState {
             label_scratch: Vec::new(),
             editor_dirty: false,
             last_cwd_poll: Instant::now(),
+            cwd_worker,
             last_git_poll: Instant::now(),
             git_in_flight: HashSet::new(),
             footer_hits: HashMap::new(),
@@ -2027,6 +2039,7 @@ impl WindowState {
             spawner,
             pending_input: HashMap::new(),
             pending_input_since: HashMap::new(),
+            ready_ptys: VecDeque::new(),
             focus_reported: HashSet::new(),
             spawn_errors: HashMap::new(),
             shells,
@@ -2606,7 +2619,7 @@ impl WindowState {
             }
             if self.workspace.pane(pane_id).is_some() {
                 // A duplicate/stale outcome must never replace a live pane;
-                // its late PtyClosed/PtyData events would corrupt it.
+                // its late PTY readiness events would corrupt it.
                 self.pending_spawns.remove(&pane_id);
                 self.spawn_errors.remove(&pane_id);
                 continue;
@@ -2942,13 +2955,17 @@ impl WindowState {
         self.window.request_redraw();
     }
 
-    fn update_window_title(&self) {
+    fn update_window_title(&mut self) {
         let title = self
             .workspace
             .active_tab()
             .map(|tab| tab.title.as_str())
             .unwrap_or("F-Terminal");
-        self.window.set_title(&format!("{title} — F-Terminal"));
+        let title = format!("{title} — F-Terminal");
+        if self.window_title != title {
+            self.window_title.clone_from(&title);
+            self.window.set_title(&title);
+        }
     }
 
     fn request_close(&mut self, event_loop: &ActiveEventLoop, config: &Config) {
@@ -3348,6 +3365,7 @@ impl WindowState {
         self.pending_spawns.remove(&pane);
         self.pending_input.remove(&pane);
         self.pending_input_since.remove(&pane);
+        self.ready_ptys.retain(|queued| *queued != pane);
         self.focus_reported.remove(&pane);
         self.spawn_errors.remove(&pane);
         self.spawner.cancel(pane);
@@ -3787,21 +3805,52 @@ impl WindowState {
 
     /// Poll the focused child process cwd so the file explorer and the menu
     /// actions follow `cd`.
-    fn refresh_cwds(&mut self, config: &Config) {
-        let mut pids = Vec::new();
+    /// Panes whose cwd is not reported by the shell itself, paired with the
+    /// process that owns the directory.
+    fn cwd_targets(&self) -> Vec<(PaneId, u32)> {
+        let mut targets = Vec::new();
         for tab in &self.workspace.tabs {
             for pane in tab.panes.values() {
                 if pane.cwd_from_shell {
                     continue;
                 }
                 if let Some(pid) = pane.session.process_id() {
-                    pids.push(Pid::from_u32(pid));
+                    targets.push((pane.id, pid));
                 }
             }
         }
-        if pids.is_empty() {
+        targets
+    }
+
+    /// Queue a non-blocking cwd refresh. `sysinfo` takes a full process
+    /// snapshot on Windows, so it must not run on the UI thread while the user
+    /// is typing.
+    fn request_cwd_refresh(&mut self, config: &Config) {
+        let targets = self.cwd_targets();
+        if targets.is_empty() {
             return;
         }
+
+        let sent = self
+            .cwd_worker
+            .as_ref()
+            .is_some_and(|worker| worker.request(targets));
+        if !sent {
+            if self.cwd_worker.take().is_some() {
+                log::warn!("cwd watcher stopped; refreshing on the UI thread");
+            }
+            self.refresh_cwds(config);
+        }
+    }
+
+    /// Blocking variant used by user actions that need the latest directory
+    /// before they can continue (menus, review and Git windows).
+    fn refresh_cwds(&mut self, config: &Config) {
+        let targets = self.cwd_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let pids: Vec<Pid> = targets.iter().map(|(_, pid)| Pid::from_u32(*pid)).collect();
 
         let Some(system) = self.processes.as_mut() else {
             return;
@@ -3812,22 +3861,19 @@ impl WindowState {
             ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
         );
 
-        let mut updates = Vec::new();
-        for tab in &self.workspace.tabs {
-            for pane in tab.panes.values() {
-                if pane.cwd_from_shell {
-                    continue;
-                }
-                if let Some(pid) = pane.session.process_id()
-                    && let Some(cwd) = system
-                        .process(Pid::from_u32(pid))
-                        .and_then(|process| process.cwd())
-                {
-                    updates.push((pane.id, cwd.to_path_buf()));
-                }
-            }
-        }
+        let updates = targets
+            .into_iter()
+            .filter_map(|(pane, pid)| {
+                system
+                    .process(Pid::from_u32(pid))
+                    .and_then(|process| process.cwd())
+                    .map(|cwd| (pane, cwd.to_path_buf()))
+            })
+            .collect();
+        self.apply_cwd_updates(updates, config);
+    }
 
+    fn apply_cwd_updates(&mut self, updates: Vec<(PaneId, PathBuf)>, config: &Config) {
         let focused = self.workspace.focused_pane();
         let mut focused_cwd = None;
         let mut cwd_changed = Vec::new();
@@ -4564,6 +4610,9 @@ impl WindowState {
                 log::info!("editing {}", path.display());
                 self.highlight_revision_seen = editor.revision;
                 self.highlight_generation = self.highlight_generation.wrapping_add(1);
+                if let Some(worker) = &self.highlight_worker {
+                    worker.invalidate(self.highlight_generation);
+                }
                 self.highlight_due = Some(Instant::now() + Duration::from_millis(400));
                 self.highlight_in_flight = false;
                 self.highlight_in_flight_since = None;
@@ -5209,7 +5258,7 @@ impl WindowState {
 
         if now.duration_since(self.last_cwd_poll) >= Duration::from_millis(750) {
             self.last_cwd_poll = now;
-            self.refresh_cwds(config);
+            self.request_cwd_refresh(config);
         }
 
         if now.duration_since(self.last_git_poll) >= GIT_STATUS_POLL_INTERVAL {
@@ -5223,6 +5272,9 @@ impl WindowState {
             self.highlight_revision_seen = editor.revision;
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
             self.highlight_due = Some(now + Duration::from_millis(400));
+            if let Some(worker) = &self.highlight_worker {
+                worker.invalidate(self.highlight_generation);
+            }
         }
 
         if self.highlight_in_flight {
@@ -5269,6 +5321,9 @@ impl WindowState {
             self.highlight_in_flight = false;
             self.highlight_in_flight_since = None;
             self.highlight_in_flight_generation = 0;
+            if let Some(worker) = &self.highlight_worker {
+                worker.invalidate(self.highlight_generation);
+            }
             if let Some(editor) = &mut self.editor {
                 editor.highlight.clear();
                 editor.highlight_dirty = false;
@@ -5277,7 +5332,7 @@ impl WindowState {
             return;
         }
 
-        let Some(sender) = self.highlight_tx.clone() else {
+        let Some(worker) = self.highlight_worker.clone() else {
             self.highlight_due = None;
             self.highlight_sent_generation = self.highlight_generation;
             self.highlight_in_flight = false;
@@ -5296,7 +5351,7 @@ impl WindowState {
             lines: editor.lines.clone(),
         };
 
-        if sender.send(request).is_ok() {
+        if worker.send(request) {
             self.highlight_sent_generation = self.highlight_generation;
             self.highlight_due = None;
             self.highlight_in_flight = true;
@@ -5304,7 +5359,7 @@ impl WindowState {
             self.highlight_in_flight_generation = self.highlight_generation;
         } else {
             log::warn!("syntax highlighter stopped; disabling syntax colors");
-            self.highlight_tx = None;
+            self.highlight_worker = None;
             self.highlight_sent_generation = self.highlight_generation;
             self.highlight_due = None;
             self.highlight_in_flight = false;
@@ -5320,6 +5375,9 @@ impl WindowState {
     }
 
     fn next_wake(&self) -> Duration {
+        if !self.ready_ptys.is_empty() {
+            return Duration::from_millis(16);
+        }
         if !self.window_focused || self.window.is_minimized().unwrap_or(false) {
             return Duration::from_secs(1);
         }
@@ -5371,9 +5429,20 @@ impl WindowState {
         self.window.request_redraw();
     }
 
+    fn on_highlight_aborted(&mut self, generation: u64) {
+        if generation == self.highlight_in_flight_generation {
+            self.highlight_in_flight = false;
+            self.highlight_in_flight_since = None;
+            self.highlight_in_flight_generation = 0;
+        }
+    }
+
     fn close_editor(&mut self, config: &Config) {
         if self.editor.take().is_some() {
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
+            if let Some(worker) = &self.highlight_worker {
+                worker.invalidate(self.highlight_generation);
+            }
             self.highlight_due = None;
             self.highlight_in_flight = false;
             self.highlight_in_flight_since = None;
@@ -8052,6 +8121,34 @@ impl WindowState {
     // PTY / terminal events
     // ------------------------------------------------------------------
 
+    /// Parse buffered PTY output in bounded batches. Processing every read as
+    /// its own event let a busy TUI flood the queue and delay keyboard input;
+    /// now several reads are merged and the UI yields after a few panes.
+    fn drain_pty_output(&mut self, event_loop: &ActiveEventLoop, config: &Config) {
+        let mut relayout = false;
+        for _ in 0..4 {
+            let Some(pane_id) = self.ready_ptys.pop_front() else {
+                break;
+            };
+            let Some((bytes, finished)) = self
+                .workspace
+                .pane(pane_id)
+                .and_then(|pane| pane.session.take_output())
+            else {
+                continue;
+            };
+            if !bytes.is_empty() {
+                relayout |= self.on_pty_data(pane_id, &bytes);
+            }
+            if finished {
+                self.close_pane(pane_id, event_loop, config);
+            }
+        }
+        if relayout {
+            self.relayout(config);
+        }
+    }
+
     fn on_pty_data(&mut self, pane_id: PaneId, bytes: &[u8]) -> bool {
         let detected_present = self
             .detected_agents
@@ -9144,7 +9241,13 @@ impl WindowState {
                 (content.y + cursor.row as f32 * metrics.height) as f64,
             );
             let size = PhysicalSize::new(metrics.width as u32, metrics.height as u32);
-            self.window.set_ime_cursor_area(position, size);
+            // On Windows each call crosses into the IME executor. Skip it when
+            // the cursor did not move so heavy terminal output cannot flood the
+            // event queue while the user is editing.
+            if self.ime_area != Some((position, size)) {
+                self.ime_area = Some((position, size));
+                self.window.set_ime_cursor_area(position, size);
+            }
         }
     }
 
@@ -11249,9 +11352,11 @@ fn push_cursor_quads(
     }
 }
 
-const HIGHLIGHT_LIMIT: usize = 64 * 1024;
-const HIGHLIGHT_MAX_LINES: usize = 1_000;
-const HIGHLIGHT_MAX_LINE_BYTES: usize = 2_048;
+/// Syntax highlighting runs on a worker thread and aborts stale snapshots, so
+/// it can cover realistic source files instead of going dark at 64 KiB.
+const HIGHLIGHT_LIMIT: usize = 1024 * 1024;
+const HIGHLIGHT_MAX_LINES: usize = 40_000;
+const HIGHLIGHT_MAX_LINE_BYTES: usize = 8 * 1024;
 
 struct PopupLayout {
     rect: Rect,

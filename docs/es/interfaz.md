@@ -125,10 +125,12 @@ mantén `restore = true` y pon `restore_scrollback = false`.
 - `Esc` o `Cmd+W` cierra. El punto de acento indica cambios sin guardar.
 - Clic con el ratón coloca el cursor en la fila y columna pulsadas.
 - Resaltado TextMate con `syntect` en un hilo aparte, con debounce de 400 ms y un
-  único trabajo en vuelo para no encolar ficheros completos mientras escribes.
+  único trabajo en vuelo. Si sigues escribiendo, el trabajo antiguo se cancela
+  en vez de seguir procesando texto obsoleto.
 - `.jsx`, `.mjs`, `.cjs`, `.ts` y `.tsx` usan la gramática de JavaScript como
-  fallback; `.jsonc` y `.json5` usan la de JSON. TOML todavía no tiene gramática
-  en el paquete por defecto y se muestra sin colores.
+  fallback; `.jsonc` y `.json5` usan la de JSON; `.py`, `.py3`, `.pyw` y `.pyi`
+  usan la de Python. TOML todavía no tiene gramática en el paquete por defecto y
+  se muestra sin colores.
 - Los buffers de texto se cachean por pane; al escribir solo se reescala la fila
   editada y los movimientos de cursor no reescalan texto.
 
@@ -136,8 +138,9 @@ Limitaciones actuales del editor:
 
 - Sin undo/redo ni selección de texto.
 - Sin file watching ni autoguardado.
-- Sin resaltado en vivo para archivos grandes: más de 64 KB, más de 1.000
-  líneas o líneas de más de 2 KB.
+- Sin resaltado en vivo para archivos enormes: más de 1 MB, más de 40.000
+  líneas o líneas de más de 8 KB. El resaltado se cancela al escribir para no
+  competir con la edición.
 - Solo UTF-8 y archivos de hasta 2 MB.
 - Los tabs se expanden a 4 espacios al cargar.
 - Cerrar el editor descarta cambios no guardados.

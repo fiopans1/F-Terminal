@@ -154,8 +154,19 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 - El cursor del editor se coloca ahora al hacer clic y el frame cacheado se
   invalida, por lo que el cursor se mueve de inmediato.
 - La respuesta del editor al teclear ya no se bloquea con el resaltado de
-  sintaxis: se agrupa un único trabajo en vuelo, hay más debounce, solo se
-  reescala la fila editada y el resaltado se omite en archivos grandes.
+  sintaxis: se agrupa un único trabajo en vuelo, se cancela en cuanto llega una
+  edición nueva, solo se reescala la fila editada y el resaltado cubre archivos
+  de hasta 1 MB (antes se desactivaba a los 64 KB o 1.000 líneas).
+- El resaltado de sintaxis reconoce `.py`, `.py3`, `.pyw` y `.pyi` con la
+  gramática de Python. Además, cada línea se entrega al parser terminada en
+  salto de línea, así que un comentario `#` deja de teñir de comentario todo el
+  resto del archivo.
+- La salida del PTY se acumula y se procesa en lotes acotados en cada vuelta del
+  bucle de eventos, y las escrituras al PTY pasan por un hilo dedicado. Un
+  proceso que imprime sin parar o que no consume la entrada ya no llena la cola
+  de eventos ni bloquea las pulsaciones de teclado.
+- La lectura del directorio de trabajo de cada shell con `sysinfo` se hace en un
+  hilo aparte, eliminando un bloqueo periódico del hilo de UI en Windows.
 - Al abrir una terminal nueva se muestra **Iniciando …** mientras el shell
   arranca, en lugar de un panel en blanco.
 - Al abrir un perfil WSL desde el selector en el home de Windows, el `mise` de
