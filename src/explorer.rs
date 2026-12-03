@@ -126,7 +126,7 @@ fn walk_directory(
     };
 
     let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
-    entries.sort_by_key(|entry| {
+    entries.sort_by_cached_key(|entry| {
         let is_dir = entry.path().is_dir();
         (!is_dir, entry.file_name().to_string_lossy().to_lowercase())
     });

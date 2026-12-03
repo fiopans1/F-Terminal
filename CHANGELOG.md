@@ -33,6 +33,9 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
   durante ráfagas de salida y al escribir en el buscador.
 - Las búsquedas literales en el scrollback son más rápidas en filas ASCII
   sin ajuste de línea.
+- El explorador calcula una sola vez la clave de ordenación de cada entrada.
+  Los panes en el mismo *worktree* comparten el cálculo del estado Git en
+  cada sondeo.
 
 ## 0.0.5 - 2026-11-30
 

@@ -2812,9 +2812,7 @@ impl WindowState {
             for (pane, cwd) in spawned {
                 groups.entry(cwd).or_default().push(pane);
             }
-            for (cwd, panes) in groups {
-                self.request_git_status_group(panes, cwd);
-            }
+            self.request_git_status_groups(groups);
             self.sync_explorer_to_focused();
             self.apply_scrollback_policy(config);
             self.window.request_redraw();
@@ -4004,10 +4002,22 @@ impl WindowState {
             return;
         };
         let cwd = pane.cwd.clone().unwrap_or_else(default_directory);
-        self.request_git_status_group(vec![pane_id], cwd);
+        self.request_git_status_group(vec![pane_id], cwd, Arc::default());
     }
 
-    fn request_git_status_group(&mut self, panes: Vec<PaneId>, cwd: PathBuf) {
+    fn request_git_status_groups(&mut self, groups: HashMap<PathBuf, Vec<PaneId>>) {
+        let poll = Arc::new(git_status::Poll::default());
+        for (cwd, panes) in groups {
+            self.request_git_status_group(panes, cwd, Arc::clone(&poll));
+        }
+    }
+
+    fn request_git_status_group(
+        &mut self,
+        panes: Vec<PaneId>,
+        cwd: PathBuf,
+        poll: Arc<git_status::Poll>,
+    ) {
         let pending: Vec<PaneId> = panes
             .into_iter()
             .filter(|pane_id| !self.git_in_flight.contains(pane_id))
@@ -4024,7 +4034,7 @@ impl WindowState {
         let spawned = std::thread::Builder::new()
             .name("git-status".into())
             .spawn(move || {
-                let status = git_status::inspect(&cwd);
+                let status = poll.inspect(&cwd);
                 let _ = proxy.send_event(UserEvent::GitStatus {
                     panes: event_panes,
                     cwd,
@@ -4043,9 +4053,8 @@ impl WindowState {
         self.git_in_flight
             .retain(|pane_id| self.workspace.pane(*pane_id).is_some());
 
-        // Several splits commonly share a directory. Inspect each distinct cwd
-        // once and fan the result out to every pane in that group. Hidden panes
-        // in a zoomed tab are included so their footers are ready on restore.
+        // Keep each pane's cwd for stale-result checks. The workers share the
+        // status for directories resolving to the same worktree.
         let active_panes = self
             .workspace
             .active_tab()
@@ -4059,9 +4068,7 @@ impl WindowState {
             let cwd = pane.cwd.clone().unwrap_or_else(default_directory);
             groups.entry(cwd).or_default().push(pane_id);
         }
-        for (cwd, panes) in groups {
-            self.request_git_status_group(panes, cwd);
-        }
+        self.request_git_status_groups(groups);
     }
 
     fn on_git_status(&mut self, panes: Vec<PaneId>, cwd: PathBuf, status: Option<GitStatus>) {
