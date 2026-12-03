@@ -79,6 +79,157 @@ fn compiled_search_can_be_reused_after_more_output() {
     assert_eq!(query.matches(&term, 2000).len(), 2);
 }
 
+fn assert_search_matches_regex(
+    term: &Term<VoidListener>,
+    query: &mut SearchQuery,
+    literal: &str,
+    cap: usize,
+) {
+    let start = Point::new(term.topmost_line(), Column(0));
+    let end = Point::new(term.bottommost_line(), term.last_column());
+    let mut regex = RegexSearch::new(&search_pattern(literal)).unwrap();
+    let expected: Vec<_> = RegexIter::new(start, end, Direction::Right, term, &mut regex)
+        .take(cap)
+        .collect();
+    let actual = query.matches(term, cap);
+    assert_eq!(actual, expected, "literal {literal:?}, cap {cap}");
+}
+
+#[test]
+fn search_matches_regex_ranges_on_unwrapped_ascii_rows() {
+    let size = GridSize { cols: 40, lines: 4 };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut term, b"TOP\r\n");
+    for _ in 0..160 {
+        parser.advance(&mut term, b"Error: [123] .? aaab aaaaa AA Aa\r\n");
+    }
+    parser.advance(&mut term, format!("{}LAST", "v".repeat(36)).as_bytes());
+
+    for literal in [
+        "TOP", "LAST", "T", "aa", "aaa", "AA", "Aa", "[123]", "?", "  ", " ",
+    ] {
+        let mut query = SearchQuery::new(literal).unwrap();
+        for cap in [1, 2, 17, 2000] {
+            assert_search_matches_regex(&term, &mut query, literal, cap);
+        }
+    }
+    assert_eq!(search_count(&term, " "), 2000);
+}
+
+#[test]
+fn search_checks_the_current_screen_before_a_long_ascii_history() {
+    let size = GridSize { cols: 40, lines: 4 };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    for _ in 0..160 {
+        parser.advance(&mut term, b"task completed\r\n");
+    }
+    let literal = "task";
+    assert!(SearchQuery::ascii_matches(&term, literal, 1).is_some());
+
+    parser.advance(&mut term, "user ❯ ".as_bytes());
+
+    assert!(SearchQuery::ascii_matches(&term, literal, 1).is_none());
+    let mut query = SearchQuery::new(literal).unwrap();
+    assert_search_matches_regex(&term, &mut query, literal, 1);
+}
+
+#[test]
+fn search_preserves_regex_line_boundaries_on_two_column_grids() {
+    let size = GridSize { cols: 2, lines: 4 };
+    for (input, literal) in [("xx\r\naa", "aa"), ("字\r\nx\r\n", "  ")] {
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+        parser.advance(&mut term, input.as_bytes());
+        let mut query = SearchQuery::new(literal).unwrap();
+        assert_search_matches_regex(&term, &mut query, literal, 2000);
+        assert!(query.matches(&term, 2000).is_empty());
+    }
+}
+
+#[test]
+fn search_preserves_whole_grid_regex_after_erasing_a_wrapped_wide_cell() {
+    let size = GridSize { cols: 9, lines: 4 };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut term, "aasabc  字\r\x1b[Kſ\r\ns".as_bytes());
+    let mut query = SearchQuery::new("s").unwrap();
+
+    assert_search_matches_regex(&term, &mut query, "s", 2000);
+    let point = Point::new(Line(0), Column(2));
+    assert_eq!(query.matches(&term, 2000), vec![point..=point]);
+}
+
+#[test]
+fn search_matches_regex_ranges_across_mixed_scrollback() {
+    let size = GridSize { cols: 40, lines: 4 };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut term, b"TOP\r\n");
+    for _ in 0..160 {
+        parser.advance(
+            &mut term,
+            "INFO Error: [123] .? aaab aaaaa\r\nß K İ ſ Wide字zZ Kk kK\r\ne\u{301}? . AA Aa\r\n"
+                .as_bytes(),
+        );
+        parser.advance(
+            &mut term,
+            format!(
+                "{}abc字字\r\n{}字a\r\n{}softwrap\r\n{}soft\r\nwrap\r\n",
+                "x".repeat(38),
+                "y".repeat(39),
+                "z".repeat(36),
+                "w".repeat(36),
+            )
+            .as_bytes(),
+        );
+    }
+    parser.advance(&mut term, format!("{}LAST", "v".repeat(36)).as_bytes());
+    assert_eq!(term.grid()[term.topmost_line()][Column(0)].c, 'T');
+    assert_eq!(
+        term.grid()[term.bottommost_line()][term.last_column()].c,
+        'T'
+    );
+
+    for literal in [
+        "aa", "aaa", "AA", "Aa", "xabc", "bc字", "字a", "y字", "k", "K", "s", "S", "i", "z", "字",
+        "?", ".", "[123]", "abc", "e\u{301}", "e", " ", "  ", " a", "softwrap", "never", "İ", "ß",
+        "Ω", "TOP", "LAST", "T",
+    ] {
+        let mut query = SearchQuery::new(literal).unwrap();
+        for cap in [0, 1, 2, 17, 2000] {
+            assert_search_matches_regex(&term, &mut query, literal, cap);
+        }
+    }
+    assert!(SearchQuery::new("").is_none());
+    assert_eq!(search_count(&term, " "), 2000);
+    assert_eq!(search_count(&term, "softwrap"), 160);
+}
+
+#[test]
+fn search_matches_regex_after_output_and_resize() {
+    let mut term = Term::new(
+        Config::default(),
+        &GridSize { cols: 16, lines: 3 },
+        VoidListener,
+    );
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    let mut query = SearchQuery::new("ks").unwrap();
+
+    parser.advance(&mut term, b"KS              kS\r\nks\r\n");
+    assert_search_matches_regex(&term, &mut query, "ks", 2000);
+
+    parser.advance(&mut term, "Kſ\r\n123456789012345字kS".as_bytes());
+    assert_search_matches_regex(&term, &mut query, "ks", 2000);
+
+    term.resize(GridSize { cols: 5, lines: 4 });
+    assert_search_matches_regex(&term, &mut query, "ks", 2000);
+
+    term.resize(GridSize { cols: 20, lines: 2 });
+    assert_search_matches_regex(&term, &mut query, "ks", 2000);
+}
+
 #[test]
 fn detects_plain_links_and_strips_trailing_punctuation() {
     let size = GridSize { cols: 40, lines: 3 };

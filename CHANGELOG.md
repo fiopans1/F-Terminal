@@ -31,6 +31,8 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 - El editor pega bloques de texto en una operación. La terminal actualiza
   las filas modificadas directamente y agrupa las búsquedas de scrollback
   durante ráfagas de salida y al escribir en el buscador.
+- Las búsquedas literales en el scrollback son más rápidas en filas ASCII
+  sin ajuste de línea.
 
 ## 0.0.5 - 2026-11-30
 
