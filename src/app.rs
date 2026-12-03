@@ -1349,6 +1349,7 @@ struct WindowState {
     completion_selected: usize,
     popup_occlusion: Vec<Occlusion>,
     session_writer: Option<SessionWriter>,
+    session_transient: bool,
     next_session_key: u64,
     last_session_save: Instant,
     last_scrollback_save: Instant,
@@ -1734,7 +1735,7 @@ struct RestoredWorkspace {
 
 fn restore_workspace(
     workspace: &mut Workspace,
-    shells: &ShellCatalog,
+    shells: &mut ShellCatalog,
     session: Option<&SessionState>,
     default_dir: &Path,
     restore_scrollback: bool,
@@ -1761,7 +1762,7 @@ fn restore_workspace(
             };
 
             for (pane_id, saved) in pane_ids.iter().zip(&tab.panes) {
-                let profile_id = if shells.get(&saved.profile_id).is_some() {
+                let profile_id = if shells.restore_profile(&saved.profile_id) {
                     saved.profile_id.clone()
                 } else {
                     shells.default_id.clone()
@@ -1909,7 +1910,8 @@ impl WindowState {
     ) -> anyhow::Result<Self> {
         let startup = Instant::now();
         let session_started = Instant::now();
-        let saved_session = config.restore_session.then(session::load).flatten();
+        let session_writer = config.restore_session.then(SessionWriter::new).flatten();
+        let saved_session = session_writer.as_ref().and_then(|_| session::load());
         log::debug!("session load took {:?}", session_started.elapsed());
         let saved_window = saved_session
             .as_ref()
@@ -1960,7 +1962,7 @@ impl WindowState {
         let working_directory = default_directory();
         log::info!("working directory: {}", working_directory.display());
         let shells_started = Instant::now();
-        let shells = ShellCatalog::detect(config.shell.as_deref());
+        let mut shells = ShellCatalog::detect(config.shell.as_deref());
         log::debug!("shell profiles detected in {:?}", shells_started.elapsed());
         log::info!(
             "detected {} shell profile(s), default: {}",
@@ -1981,7 +1983,7 @@ impl WindowState {
         let mut workspace = Workspace::new();
         let restored = restore_workspace(
             &mut workspace,
-            &shells,
+            &mut shells,
             saved_session.as_ref(),
             &working_directory,
             config.restore_scrollback,
@@ -2036,11 +2038,7 @@ impl WindowState {
             None
         };
         let completion = complete::Engine::new(false);
-        let session_writer = if config.restore_session {
-            SessionWriter::new()
-        } else {
-            None
-        };
+        let session_transient = config.restore_session && session_writer.is_none();
 
         let now = Instant::now();
         let mut state = Self {
@@ -2140,6 +2138,7 @@ impl WindowState {
             completion_selected: 0,
             popup_occlusion: Vec::new(),
             session_writer,
+            session_transient,
             next_session_key,
             last_session_save: now,
             last_scrollback_save: now,
@@ -6514,6 +6513,9 @@ impl WindowState {
         if !config.restore_session {
             return;
         }
+        let Some(writer) = &self.session_writer else {
+            return;
+        };
         let Some(state) = self.session_state() else {
             return;
         };
@@ -6556,13 +6558,11 @@ impl WindowState {
             return;
         }
 
-        if let Some(writer) = &self.session_writer {
-            writer.request(session::SaveJob {
-                state: state.clone(),
-                keys,
-                scrollbacks,
-            });
-        }
+        writer.request(session::SaveJob {
+            state: state.clone(),
+            keys,
+            scrollbacks,
+        });
 
         self.last_saved_session = Some(state);
         self.last_session_save = now;
@@ -10848,7 +10848,11 @@ impl WindowState {
         push_app_icon(quads, layout.icon);
 
         let line_height = ui_font_size * 1.35;
-        let app_name = "F-Terminal";
+        let app_name = if self.session_transient {
+            "F-Terminal · Session not saved"
+        } else {
+            "F-Terminal"
+        };
         let app_width = self
             .renderer
             .measure_ui_text(app_name, ui_font_size, true)

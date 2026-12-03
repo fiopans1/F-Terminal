@@ -11,6 +11,17 @@ fn grid_for(text: &str) -> (Grid<Cell>, GridSize) {
 }
 
 #[test]
+fn only_one_live_writer_can_own_a_session_directory() {
+    let dir = std::env::temp_dir().join(format!("f-terminal-session-lock-{}", std::process::id()));
+    let first = SessionWriter::open(&dir).unwrap();
+    assert!(SessionWriter::open(&dir).is_err());
+    drop(first);
+    let next = SessionWriter::open(&dir).unwrap();
+    drop(next);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn scrollback_export_keeps_complete_recent_rows_within_the_limit() {
     let (grid, size) = grid_for("old\r\n\x1b[31mrécent\x1b[0m\r\n");
     let (newest_grid, _) = grid_for("\x1b[31mrécent\x1b[0m\r\n");

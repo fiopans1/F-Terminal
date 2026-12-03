@@ -176,6 +176,7 @@ struct Queue {
 /// Background writer. Only the latest queued job matters, so a slow disk never
 /// builds an unbounded backlog while the terminal is producing output.
 pub struct SessionWriter {
+    _lock: fs::File,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
@@ -183,13 +184,29 @@ pub struct SessionWriter {
 impl SessionWriter {
     pub fn new() -> Option<Self> {
         let root = session_root()?;
-        if let Err(error) = fs::create_dir_all(&root) {
-            log::warn!(
-                "could not create session directory {}: {error}",
-                root.display()
-            );
-            return None;
+        match Self::open(&root) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                log::warn!(
+                    "session persistence unavailable in {}: {error:#}",
+                    root.display()
+                );
+                None
+            }
         }
+    }
+
+    fn open(root: &Path) -> anyhow::Result<Self> {
+        fs::create_dir_all(root)?;
+        // Keep the lock file in place: deleting it would let another process
+        // lock a different file while the current writer still owns this one.
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("session.lock"))?;
+        lock.try_lock()?;
 
         let queue = Arc::new((
             Mutex::new(Queue {
@@ -199,13 +216,13 @@ impl SessionWriter {
             Condvar::new(),
         ));
         let thread_queue = queue.clone();
+        let root = root.to_path_buf();
         let handle = std::thread::Builder::new()
             .name("session-writer".into())
-            .spawn(move || writer_loop(root, thread_queue))
-            .map_err(|error| log::warn!("could not start the session writer: {error}"))
-            .ok()?;
+            .spawn(move || writer_loop(root, thread_queue))?;
 
-        Some(Self {
+        Ok(Self {
+            _lock: lock,
             queue,
             handle: Some(handle),
         })

@@ -75,16 +75,27 @@ fn candidate(label: &str) -> complete::Candidate {
 
 #[test]
 fn restores_tabs_panes_and_session_keys() {
-    let shells = ShellCatalog {
-        profiles: vec![TerminalProfile {
-            id: "test".into(),
-            name: "Test".into(),
-            short: "T".into(),
-            program: PathBuf::from("sh"),
-            args: Vec::new(),
-            env: Vec::new(),
-            cwd_mode: crate::shell::CwdMode::Native,
-        }],
+    let mut shells = ShellCatalog {
+        profiles: vec![
+            TerminalProfile {
+                id: "test".into(),
+                name: "Test".into(),
+                short: "T".into(),
+                program: PathBuf::from("sh"),
+                args: Vec::new(),
+                env: Vec::new(),
+                cwd_mode: crate::shell::CwdMode::Native,
+            },
+            TerminalProfile {
+                id: "windows:wsl".into(),
+                name: "WSL".into(),
+                short: "WSL".into(),
+                program: PathBuf::from("wsl.exe"),
+                args: Vec::new(),
+                env: vec![("WSLENV".into(), "TERM/u".into())],
+                cwd_mode: crate::shell::CwdMode::Wsl { distro: None },
+            },
+        ],
         default_id: "test".into(),
     };
     let cwd = std::env::temp_dir().to_string_lossy().into_owned();
@@ -107,7 +118,7 @@ fn restores_tabs_panes_and_session_keys() {
                 panes: vec![
                     SavedPane {
                         key: 1,
-                        profile_id: "test".into(),
+                        profile_id: "windows:wsl:Ubuntu".into(),
                         cwd: Some(cwd.clone()),
                         grid: None,
                         initial_command: None,
@@ -142,7 +153,7 @@ fn restores_tabs_panes_and_session_keys() {
     let mut workspace = Workspace::new();
     let restored = restore_workspace(
         &mut workspace,
-        &shells,
+        &mut shells,
         Some(&session),
         Path::new("."),
         false,
@@ -152,6 +163,15 @@ fn restores_tabs_panes_and_session_keys() {
     assert_eq!(workspace.active_index(), 1);
     assert_eq!(restored.next_key, 4);
     assert_eq!(restored.pending.len(), 3);
+    let restored_wsl = restored
+        .pending
+        .values()
+        .find(|spawn| spawn.session_key == 1)
+        .unwrap();
+    assert_eq!(restored_wsl.profile_id, "windows:wsl:Ubuntu");
+    let wsl = shells.get(&restored_wsl.profile_id).unwrap();
+    assert_eq!(wsl.args, ["-d", "Ubuntu"]);
+    assert_eq!(wsl.program, Path::new("wsl.exe"));
     let mut keys: Vec<u64> = restored
         .pending
         .values()

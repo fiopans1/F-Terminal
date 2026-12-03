@@ -166,6 +166,13 @@ del prompt y no modifica tu `PS1`/`PROMPT` ni el historial del shell.
 Como referencia, un pane de 120 columnas con 6000 líneas se estima en unos
 23 MB de historial.
 
+## Guardado de sesiones
+
+Solo una instancia de F-Terminal puede guardar en cada directorio de sesión.
+Las instancias adicionales abren un espacio de trabajo nuevo y muestran
+**Session not saved** en la barra de título. Usa un
+`F_TERMINAL_SESSION_DIR` distinto para guardar otra instancia por separado.
+
 ## Render compartido o aislado
 
 - `mode = "shared"` (por defecto): la ventana principal crea un único
