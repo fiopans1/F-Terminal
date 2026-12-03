@@ -11,6 +11,43 @@ fn grid_for(text: &str) -> (Grid<Cell>, GridSize) {
 }
 
 #[test]
+fn scrollback_export_keeps_complete_recent_rows_within_the_limit() {
+    let (grid, size) = grid_for("old\r\n\x1b[31mrécent\x1b[0m\r\n");
+    let (newest_grid, _) = grid_for("\x1b[31mrécent\x1b[0m\r\n");
+    let theme = Theme::foundry();
+    let newest = ansi_from_grid(&newest_grid, size, theme).unwrap();
+    let output = ansi_from_grid_with_limit(&grid, size, theme, newest.len()).unwrap();
+
+    assert_eq!(output, newest);
+    assert!(output.ends_with("récent\x1b[0m\r\n"));
+}
+
+#[test]
+fn scrollback_reader_recovers_recent_rows_from_an_older_oversized_export() {
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!(
+        "f-terminal-oversized-scrollback-{}.ansi",
+        std::process::id()
+    ));
+    let (grid, size) = grid_for("discard this long row\r\n\x1b[31mrécent\x1b[0m\r\n");
+    let theme = Theme::foundry();
+    let full = ansi_from_grid(&grid, size, theme).unwrap();
+    let limit = full.len() as u64 - 12;
+    fs::write(&path, full).unwrap();
+
+    let restored = read_scrollback_file(fs::File::open(&path).unwrap(), limit)
+        .unwrap()
+        .unwrap();
+
+    let (recent, _) = grid_for("\x1b[31mrécent\x1b[0m\r\n");
+    assert_eq!(
+        restored,
+        ansi_from_grid(&recent, size, theme).unwrap().as_bytes()
+    );
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn writes_session_metadata_and_scrollback() {
     let dir = std::env::temp_dir().join(format!("f-terminal-session-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
