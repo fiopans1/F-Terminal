@@ -254,7 +254,9 @@ impl Action {
 }
 
 fn path_args(prefix: &[&str], paths: &[String]) -> Vec<String> {
-    let mut args: Vec<String> = prefix.iter().map(|value| (*value).to_owned()).collect();
+    let mut args = Vec::with_capacity(1 + prefix.len() + paths.len());
+    args.push("--literal-pathspecs".to_owned());
+    args.extend(prefix.iter().map(|value| (*value).to_owned()));
     args.extend(paths.iter().cloned());
     args
 }

@@ -4,6 +4,46 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn selected_file_operations_use_literal_paths() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "f-terminal-git-paths-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    command::run(&dir, &["init", "-q"]).unwrap();
+    fs::write(dir.join("note[1].txt"), b"selected").unwrap();
+    fs::write(dir.join("note1.txt"), b"neighbor").unwrap();
+
+    let paths = vec!["note[1].txt".to_owned()];
+    apply(
+        &dir,
+        &Action::Stage {
+            paths: paths.clone(),
+        },
+    )
+    .unwrap();
+    let staged = command::run(&dir, &["diff", "--cached", "--name-only"]).unwrap();
+    assert_eq!(staged.stdout.trim(), "note[1].txt");
+    command::run(&dir, &["rm", "--cached", "--", "note[1].txt"]).unwrap();
+
+    apply(
+        &dir,
+        &Action::Discard {
+            paths,
+            untracked: true,
+        },
+    )
+    .unwrap();
+    assert!(!dir.join("note[1].txt").exists());
+    assert!(dir.join("note1.txt").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn reverts_modified_staged_untracked_and_renamed_files() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)

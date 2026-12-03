@@ -105,3 +105,40 @@ fn marks_untracked_files_in_working_diffs() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn working_diff_includes_staged_files_before_the_first_commit() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "f-terminal-review-unborn-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q"]).unwrap();
+    git(&dir, &["config", "diff.mnemonicPrefix", "true"]).unwrap();
+    std::fs::write(dir.join("staged.txt"), "staged\n").unwrap();
+    git(&dir, &["add", "staged.txt"]).unwrap();
+    std::fs::write(dir.join("staged.txt"), "edited after staging\n").unwrap();
+    let summary = ReviewSummary {
+        title: "Local changes".to_owned(),
+        subtitle: String::new(),
+        kind: ReviewKind::Working,
+    };
+
+    let detail = load_detail(&dir, &summary, &Default::default()).unwrap();
+
+    assert_eq!(detail.files.len(), 1);
+    let file = &detail.files[0];
+    assert_eq!(file.path, "staged.txt");
+    assert_eq!(file.status, FileStatus::Added);
+    assert!(!file.untracked);
+    assert!(
+        file.lines
+            .iter()
+            .any(|line| line.text == "edited after staging")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

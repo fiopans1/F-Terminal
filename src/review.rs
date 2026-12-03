@@ -255,8 +255,30 @@ pub fn load_detail(
     let mut untracked_paths_found = Vec::new();
     let mut diff = match &summary.kind {
         ReviewKind::Working => {
-            let tracked =
-                git(repo, &["diff", "--no-color", "--no-ext-diff", "HEAD"]).unwrap_or_default();
+            let tracked = match git(repo, &["diff", "--no-color", "--no-ext-diff", "HEAD", "--"]) {
+                Ok(diff) => diff,
+                Err(error) => {
+                    if crate::git::status::load(repo)?.head.is_some() {
+                        return Err(error);
+                    }
+                    // Ask Git for the empty tree ID in the repository's object format.
+                    let empty_tree = crate::git::command::run_with_stdin(
+                        repo,
+                        &["hash-object", "-t", "tree", "--stdin"],
+                        "",
+                    )?;
+                    git(
+                        repo,
+                        &[
+                            "diff",
+                            "--no-color",
+                            "--no-ext-diff",
+                            empty_tree.stdout.trim(),
+                            "--",
+                        ],
+                    )?
+                }
+            };
             let (untracked, untracked_paths) = untracked_diff(repo)?;
             untracked_paths_found = untracked_paths;
             let mut combined = tracked;
@@ -680,6 +702,10 @@ fn git_at(repo: &Path, args: &[&str]) -> Result<String> {
         .arg("color.ui=false")
         .arg("-c")
         .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("diff.mnemonicPrefix=false")
+        .arg("-c")
+        .arg("diff.noprefix=false")
         .arg("-C")
         .arg(repo)
         .args(args)
