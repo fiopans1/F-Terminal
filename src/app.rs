@@ -1336,6 +1336,7 @@ struct WindowState {
     pending_input: HashMap<PaneId, Vec<PendingInputChunk>>,
     pending_input_since: HashMap<PaneId, Instant>,
     ready_ptys: VecDeque<PaneId>,
+    pty_output_scratch: Vec<u8>,
     /// Panes that already received a focus-in report from this window.
     focus_reported: HashSet<PaneId>,
     /// Spawn failures shown in the pane placeholder until the user retries.
@@ -2128,6 +2129,7 @@ impl WindowState {
             pending_input: HashMap::new(),
             pending_input_since: HashMap::new(),
             ready_ptys: VecDeque::new(),
+            pty_output_scratch: Vec::new(),
             focus_reported: HashSet::new(),
             spawn_errors: HashMap::new(),
             shells,
@@ -8828,14 +8830,15 @@ impl WindowState {
         // Each ready pane has a bounded batch. Yield to input, resize, and
         // redraw events even when many panes produce continuous output.
         let mut relayout = false;
+        let mut bytes = std::mem::take(&mut self.pty_output_scratch);
         for _ in 0..4 {
             let Some(pane) = self.ready_ptys.pop_front() else {
                 break;
             };
-            if let Some((bytes, finished)) = self
+            if let Some(finished) = self
                 .workspace
                 .pane(pane)
-                .and_then(|pane| pane.session.take_output())
+                .and_then(|pane| pane.session.take_output(&mut bytes))
             {
                 if !bytes.is_empty() {
                     relayout |= self.on_pty_data(pane, &bytes);
@@ -8845,6 +8848,8 @@ impl WindowState {
                 }
             }
         }
+        bytes.clear();
+        self.pty_output_scratch = bytes;
         if relayout {
             self.relayout(config);
         }
@@ -8854,6 +8859,7 @@ impl WindowState {
     /// closing. The bounded loop keeps a process that keeps producing output
     /// from blocking shutdown forever.
     fn flush_pending_output(&mut self) {
+        let mut bytes = std::mem::take(&mut self.pty_output_scratch);
         let panes: Vec<PaneId> = self
             .workspace
             .tabs
@@ -8862,10 +8868,10 @@ impl WindowState {
             .collect();
         for pane in panes {
             for _ in 0..8 {
-                let Some((bytes, _finished)) = self
+                let Some(_finished) = self
                     .workspace
                     .pane(pane)
-                    .and_then(|pane| pane.session.take_output())
+                    .and_then(|pane| pane.session.take_output(&mut bytes))
                 else {
                     break;
                 };
@@ -8875,6 +8881,8 @@ impl WindowState {
                 self.on_pty_data(pane, &bytes);
             }
         }
+        bytes.clear();
+        self.pty_output_scratch = bytes;
     }
 
     fn on_pty_data(&mut self, pane_id: PaneId, bytes: &[u8]) -> bool {

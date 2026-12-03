@@ -36,6 +36,7 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 - El explorador calcula una sola vez la clave de ordenación de cada entrada.
   Los panes en el mismo *worktree* comparten el cálculo del estado Git en
   cada sondeo.
+- Se reutilizan los búferes de salida del PTY durante ráfagas prolongadas.
 
 ## 0.0.5 - 2026-11-30
 

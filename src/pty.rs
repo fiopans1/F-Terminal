@@ -128,12 +128,13 @@ impl PtyOutput {
         !pending.cancelled && pending.schedule()
     }
 
-    fn take(&self) -> Option<(Vec<u8>, bool)> {
+    fn take(&self, bytes: &mut Vec<u8>) -> Option<bool> {
         let mut pending = self.pending.lock().ok()?;
         pending.scheduled = false;
-        let result = (std::mem::take(&mut pending.bytes), pending.finished);
+        bytes.clear();
+        std::mem::swap(&mut pending.bytes, bytes);
         self.space_available.notify_one();
-        Some(result)
+        Some(pending.finished)
     }
 
     fn stop(&self) {
@@ -147,6 +148,32 @@ impl PtyOutput {
         self.pending
             .lock()
             .map_or(true, |pending| pending.cancelled)
+    }
+}
+
+fn forward_output(mut reader: impl Read, output: &PtyOutput, mut wake: impl FnMut() -> bool) {
+    let mut buffer = vec![0u8; READ_BYTES];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let Some(should_wake) = output.push(&buffer[..read]) else {
+                    return;
+                };
+                if should_wake && !wake() {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                // EIO is the normal way a PTY reports child exit.
+                log::debug!("PTY read ended: {error}");
+                break;
+            }
+        }
+    }
+    if output.finish() {
+        wake();
     }
 }
 
@@ -353,7 +380,7 @@ impl Session {
     /// call this only after they have been inserted into the workspace, so no
     /// output is dropped or attributed to an unknown pane.
     pub fn start_reader(&mut self) -> bool {
-        let Some(mut reader) = self.reader.take() else {
+        let Some(reader) = self.reader.take() else {
             return true;
         };
         let proxy = self.proxy.clone();
@@ -362,29 +389,9 @@ impl Session {
         let spawned = std::thread::Builder::new()
             .name(format!("pty-reader-{}", pane.0))
             .spawn(move || {
-                let mut buffer = vec![0u8; READ_BYTES];
-                loop {
-                    match reader.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(read) => {
-                            let Some(wake) = output.push(&buffer[..read]) else {
-                                return;
-                            };
-                            if wake && proxy.send_event(UserEvent::PtyReady { pane }).is_err() {
-                                return;
-                            }
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(error) => {
-                            // EIO is the normal way a PTY reports child exit.
-                            log::debug!("PTY read ended: {error}");
-                            break;
-                        }
-                    }
-                }
-                if output.finish() {
-                    let _ = proxy.send_event(UserEvent::PtyReady { pane });
-                }
+                forward_output(reader, &output, || {
+                    proxy.send_event(UserEvent::PtyReady { pane }).is_ok()
+                });
             });
         match spawned {
             Ok(_) => true,
@@ -408,8 +415,8 @@ impl Session {
         }
     }
 
-    pub fn take_output(&self) -> Option<(Vec<u8>, bool)> {
-        self.output.take()
+    pub fn take_output(&self, bytes: &mut Vec<u8>) -> Option<bool> {
+        self.output.take(bytes)
     }
 
     pub fn resize(&mut self, rows: usize, cols: usize) {
