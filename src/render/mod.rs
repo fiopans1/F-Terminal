@@ -331,7 +331,16 @@ impl Renderer {
         let width = self.config.width;
         let height = self.config.height;
 
-        let frame_texture = match self.surface.get_current_texture() {
+        let surface_texture = self.surface.get_current_texture();
+        if !matches!(
+            &surface_texture,
+            wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_)
+        ) {
+            // The caller has already consumed grid damage when building the
+            // scene. Rebuild shaped rows from its latest frame on recovery.
+            self.text.invalidate_panes();
+        }
+        let frame_texture = match surface_texture {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Timeout => {

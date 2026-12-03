@@ -499,6 +499,10 @@ impl TextPipeline {
         }
     }
 
+    pub fn invalidate_panes(&mut self) {
+        self.pane_buffers.clear();
+    }
+
     pub fn render(&self, pass: &mut wgpu::RenderPass<'_>) {
         let shared = self.shared.borrow();
         let Some(bundle) = shared.atlases.get(&self.format) else {

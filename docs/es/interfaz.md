@@ -110,8 +110,9 @@ Los datos viven junto a la configuración:
 | macOS / Linux | `~/.config/f-terminal/session.json` |
 | Windows | `%APPDATA%\f-terminal\session.json` |
 
-El scrollback se guarda en `session-scrollback/*.ansi` y puede contener
-información sensible que haya aparecido en la terminal.
+El scrollback se guarda en `session-scrollback/*.ansi`. Cada pane conserva las
+filas completas más recientes hasta un límite de 16 MiB. El historial puede
+contener información sensible que haya aparecido en la terminal.
 
 Para desactivarlo, en `config.toml`:
 
@@ -141,6 +142,9 @@ mantén `restore = true` y pon `restore_scrollback = false`.
 - Divisor arrastrable para redimensionar.
 - `Cmd+S` / `Ctrl+S` guarda.
 - `Esc` o `Cmd+W` cierra. El punto de acento indica cambios sin guardar.
+- Si quedan cambios sin guardar, abrir otro archivo o la configuración ofrece
+  **Guardar**, **Descartar** o **Cancelar**. Usa `Tab` o las flechas izquierda
+  y derecha para elegir, `Enter` para confirmar o `Esc` para cancelar.
 - Clic con el ratón coloca el cursor en la fila y columna pulsadas.
 - Resaltado TextMate con `syntect` en un hilo aparte, con debounce de 400 ms y un
   único trabajo en vuelo para no encolar ficheros completos mientras escribes.

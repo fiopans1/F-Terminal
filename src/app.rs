@@ -58,16 +58,17 @@ use crate::shell::{ShellCatalog, TerminalProfile};
 use crate::sidebar::{
     self, LayoutSpec, Sidebar, SidebarHit, SidebarLayout, SidebarMode, SidebarRow, TabSummary,
 };
-use crate::term::GridSize;
 use crate::term::color::{Rgb, Theme, to_linear};
 use crate::term::frame::{Background, Cursor, CursorShapeKind, Frame, Row, Run};
 use crate::term::program_status::{BlockKind, ProgramRecord, ProgramState};
+use crate::term::{GridSize, SearchQuery};
 use crate::ui;
 use crate::workspace::{
     CloseOutcome, LayoutNode, Pane, PaneId, PaneRestore, SplitDirection, Tab, TabId, Workspace,
 };
 
 const GIT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const LIVE_SEARCH_INTERVAL: Duration = Duration::from_millis(100);
 const APP_DEVELOPER: &str = "fiopans1";
 const APP_REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -816,14 +817,7 @@ impl ApplicationHandler<UserEvent> for App {
         };
 
         match event {
-            UserEvent::PtyData { pane, bytes } => {
-                if state.on_pty_data(pane, &bytes) {
-                    state.relayout(&self.config);
-                }
-            }
-            UserEvent::PtyClosed { pane } => {
-                state.close_pane(pane, event_loop, &self.config);
-            }
+            UserEvent::PtyReady { pane } => state.ready_ptys.push_back(pane),
             UserEvent::PaneSpawnReady => {
                 state.drain_spawns(&self.config);
             }
@@ -912,12 +906,17 @@ impl ApplicationHandler<UserEvent> for App {
         let agent_open = self.agent.is_some();
 
         if let Some(state) = &mut self.window {
+            state.drain_pty_output(event_loop, &self.config);
             state.poll_background(&self.config, agent_open);
             state.poll_agent_watcher(&self.config, agent_open);
             state.drain_spawns(&self.config);
             state.flush_stale_pending_input();
             state.autosave_session(&self.config);
-            if state.search.as_ref().is_some_and(|search| search.dirty) {
+            if state
+                .search
+                .as_ref()
+                .is_some_and(|search| search.dirty && Instant::now() >= search.refresh_at)
+            {
                 state.refresh_search();
             }
             if agent_open
@@ -1203,13 +1202,39 @@ struct TabMenuLayout {
     rows: [Rect; 2],
 }
 
-#[derive(Clone, Debug)]
 struct SearchState {
     pane: PaneId,
     query: String,
+    compiled: Option<SearchQuery>,
     matches: Vec<std::ops::RangeInclusive<Point>>,
     current: usize,
     dirty: bool,
+    refresh_at: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorSwitchChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+impl EditorSwitchChoice {
+    const ALL: [Self; 3] = [Self::Save, Self::Discard, Self::Cancel];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Save => "Save",
+            Self::Discard => "Discard",
+            Self::Cancel => "Cancel",
+        }
+    }
+}
+
+struct EditorSwitch {
+    path: PathBuf,
+    selected: usize,
+    save_failed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1271,6 +1296,7 @@ struct WindowState {
     explorer_pinned: bool,
     explorer_pane: Option<PaneId>,
     editor: Option<Editor>,
+    editor_switch: Option<EditorSwitch>,
     highlight_tx: Option<Sender<HighlightRequest>>,
     highlight_generation: u64,
     highlight_sent_generation: u64,
@@ -1304,6 +1330,7 @@ struct WindowState {
     /// are known.
     pending_input: HashMap<PaneId, Vec<PendingInputChunk>>,
     pending_input_since: HashMap<PaneId, Instant>,
+    ready_ptys: VecDeque<PaneId>,
     /// Panes that already received a focus-in report from this window.
     focus_reported: HashSet<PaneId>,
     /// Spawn failures shown in the pane placeholder until the user retries.
@@ -2064,6 +2091,7 @@ impl WindowState {
             explorer_pinned: false,
             explorer_pane: None,
             editor: None,
+            editor_switch: None,
             highlight_tx,
             highlight_generation: 0,
             highlight_sent_generation: 0,
@@ -2094,6 +2122,7 @@ impl WindowState {
             spawner,
             pending_input: HashMap::new(),
             pending_input_since: HashMap::new(),
+            ready_ptys: VecDeque::new(),
             focus_reported: HashSet::new(),
             spawn_errors: HashMap::new(),
             shells,
@@ -2295,7 +2324,7 @@ impl WindowState {
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(event, event_loop, config);
             }
-            WindowEvent::Ime(Ime::Commit(text)) => {
+            WindowEvent::Ime(Ime::Commit(text)) if self.editor_switch.is_none() => {
                 if self.search.is_some() {
                     self.search_push(&text);
                     self.window.request_redraw();
@@ -2510,7 +2539,12 @@ impl WindowState {
                 editor_width,
                 content_area.height,
             );
-            let header_height = (28.0 * scale).round();
+            let header_lines = if self.editor_switch.is_some() {
+                2.0
+            } else {
+                1.0
+            };
+            let header_height = (28.0 * scale).round() * header_lines;
             let header = Rect::new(panel.x, panel.y, panel.width, header_height);
             let close_size = (18.0 * scale).round();
             let close = Rect::new(
@@ -2699,7 +2733,7 @@ impl WindowState {
             }
             if self.workspace.pane(pane_id).is_some() {
                 // A duplicate/stale outcome must never replace a live pane;
-                // its late PtyClosed/PtyData events would corrupt it.
+                // its late PTY readiness events would corrupt it.
                 self.pending_spawns.remove(&pane_id);
                 self.spawn_errors.remove(&pane_id);
                 continue;
@@ -4798,8 +4832,35 @@ impl WindowState {
     }
 
     fn open_file(&mut self, path: PathBuf, config: &Config) {
+        if self.editor_switch.is_some() {
+            return;
+        }
         self.close_search();
         self.clear_link_hover();
+        if let Some(editor) = &self.editor {
+            if editor.path == path {
+                self.diff_view = None;
+                self.focus = Focus::Editor;
+                self.relayout(config);
+                return;
+            }
+            if editor.dirty {
+                self.editor_switch = Some(EditorSwitch {
+                    path,
+                    selected: 0,
+                    save_failed: false,
+                });
+                self.diff_view = None;
+                self.focus = Focus::Editor;
+                self.relayout(config);
+                return;
+            }
+        }
+        self.load_editor_file(path);
+        self.relayout(config);
+    }
+
+    fn load_editor_file(&mut self, path: PathBuf) {
         match Editor::open(&path) {
             Ok(editor) => {
                 log::info!("editing {}", path.display());
@@ -4813,7 +4874,6 @@ impl WindowState {
                 self.diff_view = None;
                 self.editor = Some(editor);
                 self.focus = Focus::Editor;
-                self.relayout(config);
             }
             Err(error) => log::warn!("failed to open {}: {error:#}", path.display()),
         }
@@ -5561,11 +5621,20 @@ impl WindowState {
     }
 
     fn next_wake(&self) -> Duration {
+        let now = Instant::now();
+        let search_wait = self
+            .search
+            .as_ref()
+            .filter(|search| search.dirty)
+            .map(|search| search.refresh_at.saturating_duration_since(now))
+            .unwrap_or(Duration::from_secs(1));
+        if !self.ready_ptys.is_empty() {
+            return Duration::from_millis(16);
+        }
         if !self.window_focused || self.window.is_minimized().unwrap_or(false) {
-            return Duration::from_secs(1);
+            return search_wait.max(Duration::from_millis(16));
         }
 
-        let now = Instant::now();
         let cwd_wait =
             Duration::from_millis(750).saturating_sub(now.duration_since(self.last_cwd_poll));
         let highlight_wait = self
@@ -5579,7 +5648,9 @@ impl WindowState {
             highlight_wait.min(Duration::from_millis(100))
         };
 
-        pending_input_wait.max(Duration::from_millis(16))
+        pending_input_wait
+            .min(search_wait)
+            .max(Duration::from_millis(16))
     }
 
     fn on_highlight(&mut self, generation: u64, revision: u64, spans: Vec<Vec<StyledSpan>>) {
@@ -5614,6 +5685,7 @@ impl WindowState {
 
     fn close_editor(&mut self, config: &Config) {
         if self.editor.take().is_some() {
+            self.editor_switch = None;
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
             self.highlight_due = None;
             self.highlight_in_flight = false;
@@ -5625,14 +5697,69 @@ impl WindowState {
         }
     }
 
-    fn save_editor(&mut self) {
-        if let Some(editor) = &mut self.editor {
-            match editor.save() {
-                Ok(()) => log::info!("saved {}", editor.path.display()),
-                Err(error) => log::error!("failed to save {}: {error:#}", editor.path.display()),
+    fn save_editor(&mut self) -> bool {
+        let Some(editor) = &mut self.editor else {
+            return false;
+        };
+        let saved = match editor.save() {
+            Ok(()) => {
+                log::info!("saved {}", editor.path.display());
+                true
             }
-        }
+            Err(error) => {
+                log::error!("failed to save {}: {error:#}", editor.path.display());
+                false
+            }
+        };
         self.window.request_redraw();
+        saved
+    }
+
+    fn resolve_editor_switch(&mut self, choice: EditorSwitchChoice, config: &Config) {
+        if choice == EditorSwitchChoice::Save && !self.save_editor() {
+            if let Some(pending) = &mut self.editor_switch {
+                pending.save_failed = true;
+            }
+            return;
+        }
+        if let Some(pending) = self.editor_switch.take() {
+            if choice != EditorSwitchChoice::Cancel {
+                self.load_editor_file(pending.path);
+            }
+            self.relayout(config);
+        }
+    }
+
+    fn editor_switch_choice_at(&self, x: f32, y: f32) -> Option<EditorSwitchChoice> {
+        let layout = self.view.editor?;
+        let scale = self.renderer.scale_factor() as f32;
+        editor_switch_buttons(layout, scale)
+            .into_iter()
+            .find_map(|(choice, rect)| rect.contains(x, y).then_some(choice))
+    }
+
+    fn on_editor_switch_key(&mut self, key: &Key, config: &Config) {
+        let Some(pending) = &mut self.editor_switch else {
+            return;
+        };
+        let count = EditorSwitchChoice::ALL.len();
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.resolve_editor_switch(EditorSwitchChoice::Cancel, config);
+            }
+            Key::Named(NamedKey::Enter) => {
+                let choice = EditorSwitchChoice::ALL[pending.selected];
+                self.resolve_editor_switch(choice, config);
+            }
+            Key::Named(NamedKey::Tab | NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                let backwards = *key == Key::Named(NamedKey::ArrowLeft)
+                    || (*key == Key::Named(NamedKey::Tab) && self.modifiers.shift_key());
+                let step = if backwards { count - 1 } else { 1 };
+                pending.selected = (pending.selected + step) % count;
+                self.window.request_redraw();
+            }
+            _ => {}
+        }
     }
 
     fn ensure_editor_visible(&mut self) {
@@ -6955,6 +7082,13 @@ impl WindowState {
             return;
         }
 
+        if self.editor_switch.is_some() {
+            if !event.repeat {
+                self.on_editor_switch_key(&event.logical_key, config);
+            }
+            return;
+        }
+
         if let Some(DragState::Pane(drag)) = self.drag {
             if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
                 self.drag = None;
@@ -7197,9 +7331,11 @@ impl WindowState {
         self.search = Some(SearchState {
             pane,
             query: String::new(),
+            compiled: None,
             matches: Vec::new(),
             current: 0,
             dirty: false,
+            refresh_at: Instant::now(),
         });
         self.window.request_redraw();
     }
@@ -7229,23 +7365,21 @@ impl WindowState {
     }
 
     fn refresh_search(&mut self) {
-        let Some((pane_id, query)) = self
-            .search
-            .as_ref()
-            .map(|search| (search.pane, search.query.clone()))
-        else {
+        let Some(search) = &mut self.search else {
             return;
         };
-        let matches = self
+        let mut matches = Vec::new();
+        if let Some((pane, query)) = self
             .workspace
-            .pane(pane_id)
-            .map(|pane| pane.terminal.search_matches(&query, 2000))
-            .unwrap_or_default();
-        if let Some(search) = &mut self.search {
-            search.dirty = false;
-            search.current = search.current.min(matches.len().saturating_sub(1));
-            search.matches = matches;
+            .pane(search.pane)
+            .zip(search.compiled.as_mut())
+        {
+            matches = pane.terminal.search_matches(query, 2000);
         }
+        search.dirty = false;
+        search.refresh_at = Instant::now() + LIVE_SEARCH_INTERVAL;
+        search.current = search.current.min(matches.len().saturating_sub(1));
+        search.matches = matches;
         self.scroll_to_search_match();
         self.window.request_redraw();
     }
@@ -7259,14 +7393,18 @@ impl WindowState {
         }) else {
             return;
         };
-        if let Some(pane) = self.workspace.pane_mut(pane_id) {
-            pane.terminal.scroll_to_point(point);
+        if let Some(pane) = self.workspace.pane_mut(pane_id)
+            && pane.terminal.scroll_to_point(point)
+        {
             self.dirty_panes.insert(pane_id);
             self.invalidate_pane_frame(pane_id);
         }
     }
 
     fn advance_search(&mut self, forward: bool) {
+        if self.search.as_ref().is_some_and(|search| search.dirty) {
+            self.refresh_search();
+        }
         let Some(len) = self
             .search
             .as_ref()
@@ -7290,19 +7428,18 @@ impl WindowState {
         let Some(search) = &mut self.search else {
             return;
         };
-        if search.query.chars().count() >= 256 {
-            return;
-        }
+        let remaining = 256usize.saturating_sub(search.query.chars().count());
         let text: String = text
             .chars()
             .filter(|character| !character.is_control())
+            .take(remaining)
             .collect();
         if text.is_empty() {
             return;
         }
         search.query.push_str(&text);
+        search.compiled = SearchQuery::new(&search.query);
         search.current = 0;
-        search.dirty = true;
         self.refresh_search();
     }
 
@@ -7318,8 +7455,8 @@ impl WindowState {
             Key::Named(NamedKey::Backspace) => {
                 if let Some(search) = &mut self.search {
                     search.query.pop();
+                    search.compiled = SearchQuery::new(&search.query);
                     search.current = 0;
-                    search.dirty = true;
                 }
                 self.refresh_search();
                 true
@@ -7658,6 +7795,16 @@ impl WindowState {
     fn on_cursor_moved(&mut self, position: PhysicalPosition<f64>, config: &Config) {
         self.cursor_position = position;
 
+        if self.editor_switch.is_some() {
+            let on_button = self.editor_switch_choice_at(position.x as f32, position.y as f32);
+            self.set_cursor(if on_button.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+            return;
+        }
+
         if self.manual_resize.is_some() {
             self.update_manual_resize(position);
             return;
@@ -7860,6 +8007,16 @@ impl WindowState {
     ) {
         let x = self.cursor_position.x as f32;
         let y = self.cursor_position.y as f32;
+
+        if self.editor_switch.is_some() {
+            if state == ElementState::Pressed
+                && button == MouseButton::Left
+                && let Some(choice) = self.editor_switch_choice_at(x, y)
+            {
+                self.resolve_editor_switch(choice, config);
+            }
+            return;
+        }
 
         if state == ElementState::Pressed {
             self.topbar_pressed = false;
@@ -8295,6 +8452,9 @@ impl WindowState {
     }
 
     fn on_mouse_wheel(&mut self, delta: MouseScrollDelta, config: &Config) {
+        if self.editor_switch.is_some() {
+            return;
+        }
         let x = self.cursor_position.x as f32;
         let y = self.cursor_position.y as f32;
 
@@ -8620,6 +8780,32 @@ impl WindowState {
     // PTY / terminal events
     // ------------------------------------------------------------------
 
+    fn drain_pty_output(&mut self, event_loop: &ActiveEventLoop, config: &Config) {
+        // Each ready pane has a bounded batch. Yield to input, resize, and
+        // redraw events even when many panes produce continuous output.
+        let mut relayout = false;
+        for _ in 0..4 {
+            let Some(pane) = self.ready_ptys.pop_front() else {
+                break;
+            };
+            if let Some((bytes, finished)) = self
+                .workspace
+                .pane(pane)
+                .and_then(|pane| pane.session.take_output())
+            {
+                if !bytes.is_empty() {
+                    relayout |= self.on_pty_data(pane, &bytes);
+                }
+                if finished {
+                    self.close_pane(pane, event_loop, config);
+                }
+            }
+        }
+        if relayout {
+            self.relayout(config);
+        }
+    }
+
     fn on_pty_data(&mut self, pane_id: PaneId, bytes: &[u8]) -> bool {
         let detected_present = self
             .detected_agents
@@ -8643,6 +8829,7 @@ impl WindowState {
         }
         if let Some(search) = &mut self.search
             && search.pane == pane_id
+            && search.compiled.is_some()
         {
             search.dirty = true;
         }
@@ -8815,10 +9002,6 @@ impl WindowState {
         {
             self.search = None;
         }
-        if self.search.as_ref().is_some_and(|search| search.dirty) {
-            self.refresh_search();
-        }
-
         self.refresh_completion(config);
 
         let Some(tab) = self.workspace.active_tab() else {
@@ -9297,7 +9480,16 @@ impl WindowState {
 
             let header_font = ui_font_size * 0.88;
             let header_line = header_font * 1.35;
-            let (title, title_color) = if let Some(diff) = &self.diff_view {
+            let (title, title_color) = if let Some(pending) = &self.editor_switch {
+                if pending.save_failed {
+                    ("Could not save changes".to_owned(), theme.diff_remove_text)
+                } else {
+                    (
+                        "Save changes before opening another file?".to_owned(),
+                        theme.sidebar_text,
+                    )
+                }
+            } else if let Some(diff) = &self.diff_view {
                 if let Some(index) = diff.pending_revert {
                     let file = diff
                         .detail
@@ -9350,15 +9542,22 @@ impl WindowState {
                     theme.sidebar_text,
                 )
             };
-            let editor_dirty =
-                self.diff_view.is_none() && self.editor.as_ref().is_some_and(|editor| editor.dirty);
+            let editor_dirty = self.diff_view.is_none()
+                && self.editor_switch.is_none()
+                && self.editor.as_ref().is_some_and(|editor| editor.dirty);
             let dirty_width = if editor_dirty { 16.0 * scale } else { 0.0 };
+            let header_height = (28.0 * scale).round();
+            let title_right = if self.editor_switch.is_some() {
+                layout.header.right()
+            } else {
+                layout.close.x
+            };
 
             labels.push(Label {
                 text: title,
                 x: layout.header.x + layout.padding,
-                y: layout.header.y + (layout.header.height - header_line) / 2.0,
-                width: (layout.close.x - layout.header.x - layout.padding * 2.0 - dirty_width)
+                y: layout.header.y + (header_height - header_line) / 2.0,
+                width: (title_right - layout.header.x - layout.padding * 2.0 - dirty_width)
                     .max(1.0),
                 font_size: header_font,
                 color: title_color,
@@ -9377,7 +9576,32 @@ impl WindowState {
                 });
             }
 
-            push_close_icon(&mut quads, layout.close, scale, theme.sidebar_text);
+            if let Some(pending) = &self.editor_switch {
+                for (index, (choice, rect)) in
+                    editor_switch_buttons(layout, scale).into_iter().enumerate()
+                {
+                    ui::button(
+                        &mut quads,
+                        &mut labels,
+                        ui::ButtonSpec {
+                            rect,
+                            label: choice.label(),
+                            kind: match choice {
+                                EditorSwitchChoice::Save => ui::ButtonKind::Primary,
+                                EditorSwitchChoice::Discard => ui::ButtonKind::Danger,
+                                EditorSwitchChoice::Cancel => ui::ButtonKind::Secondary,
+                            },
+                            enabled: true,
+                            hovered: false,
+                            focused: pending.selected == index,
+                        },
+                        theme,
+                        ui::Tokens::new(ui_font_size, scale),
+                    );
+                }
+            } else {
+                push_close_icon(&mut quads, layout.close, scale, theme.sidebar_text);
+            }
         }
 
         let mut occlusions: Vec<Occlusion> = Vec::new();
@@ -11070,7 +11294,7 @@ fn pane_footer_band(pane: &PaneLayout, metrics: CellMetrics) -> Rect {
 /// footer share that background and removes the app-colored strip around it.
 fn dominant_background(frame: &Frame) -> Rgb {
     let total = frame.rows.len().saturating_mul(frame.cols).max(1);
-    let mut counts: Vec<(Rgb, usize)> = Vec::new();
+    let mut counts = HashMap::new();
 
     for row in &frame.rows {
         for background in &row.backgrounds {
@@ -11078,22 +11302,18 @@ fn dominant_background(frame: &Frame) -> Rgb {
             if width == 0 {
                 continue;
             }
-            if let Some(entry) = counts
-                .iter_mut()
-                .find(|(color, _)| *color == background.color)
-            {
-                entry.1 += width;
-            } else {
-                counts.push((background.color, width));
-            }
+            let order = counts.len();
+            let color = (background.color.r, background.color.g, background.color.b);
+            let (count, _) = counts.entry(color).or_insert((0, order));
+            *count += width;
         }
     }
 
     counts
         .into_iter()
-        .max_by_key(|(_, count)| *count)
-        .filter(|(_, count)| *count * 2 >= total)
-        .map(|(color, _)| color)
+        .max_by_key(|(_, count_and_order)| *count_and_order)
+        .filter(|(_, (count, _))| *count >= total.div_ceil(2))
+        .map(|((r, g, b), _)| Rgb { r, g, b })
         .unwrap_or(frame.background)
 }
 
@@ -12478,6 +12698,21 @@ fn clear_row(row: &mut Row, cols: usize, theme: &Theme) {
         range: 0..cols,
         color: theme.background,
     }];
+}
+
+fn editor_switch_buttons(layout: EditorLayout, scale: f32) -> [(EditorSwitchChoice, Rect); 3] {
+    let gap = 4.0 * scale;
+    let available = (layout.header.width - 2.0 * layout.padding - 2.0 * gap).max(0.0);
+    let width = (available / 3.0).min(76.0 * scale);
+    let x = layout.header.right() - layout.padding - 3.0 * width - 2.0 * gap;
+    let height = (22.0 * scale).min(layout.header.height / 2.0);
+    let y = layout.header.bottom() - height - gap;
+    std::array::from_fn(|index| {
+        (
+            EditorSwitchChoice::ALL[index],
+            Rect::new(x + (width + gap) * index as f32, y, width, height),
+        )
+    })
 }
 
 fn editor_cursor_for_point(

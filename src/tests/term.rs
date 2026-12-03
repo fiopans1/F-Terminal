@@ -46,10 +46,7 @@ fn reads_tail_lines_trimmed() {
 }
 
 fn search_count(term: &Term<VoidListener>, query: &str) -> usize {
-    let mut regex = RegexSearch::new(&search_pattern(query)).unwrap();
-    let start = Point::new(term.topmost_line(), Column(0));
-    let end = Point::new(term.bottommost_line(), term.last_column());
-    RegexIter::new(start, end, Direction::Right, term, &mut regex).count()
+    SearchQuery::new(query).unwrap().matches(term, 2000).len()
 }
 
 #[test]
@@ -67,6 +64,19 @@ fn search_uses_smart_case() {
 fn search_treats_the_query_as_a_literal() {
     assert_eq!(regex_literal("a.b[c]"), r"a\.b\[c\]");
     assert_eq!(search_pattern("a.b"), r"(?i)a\.b");
+}
+
+#[test]
+fn compiled_search_can_be_reused_after_more_output() {
+    let size = GridSize { cols: 20, lines: 4 };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    let mut query = SearchQuery::new("prompt").unwrap();
+
+    parser.advance(&mut term, b"Prompt");
+    assert_eq!(query.matches(&term, 2000).len(), 1);
+    parser.advance(&mut term, b"\r\nnew prompt");
+    assert_eq!(query.matches(&term, 2000).len(), 2);
 }
 
 #[test]

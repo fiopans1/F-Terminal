@@ -99,6 +99,30 @@ pub struct Terminal {
     scrollback_limit: usize,
 }
 
+pub struct SearchQuery(RegexSearch);
+
+impl SearchQuery {
+    /// Search literally, ignoring case until the query contains an uppercase character.
+    pub fn new(query: &str) -> Option<Self> {
+        if query.is_empty() {
+            return None;
+        }
+        RegexSearch::new(&search_pattern(query)).ok().map(Self)
+    }
+
+    fn matches<T>(
+        &mut self,
+        term: &Term<T>,
+        max_matches: usize,
+    ) -> Vec<std::ops::RangeInclusive<Point>> {
+        let start = Point::new(term.topmost_line(), Column(0));
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        RegexIter::new(start, end, Direction::Right, term, &mut self.0)
+            .take(max_matches)
+            .collect()
+    }
+}
+
 impl Terminal {
     pub fn new(size: GridSize, proxy: EventProxy, scrollback_lines: usize) -> Self {
         let scrollback_limit = scrollback_lines.max(1);
@@ -212,8 +236,10 @@ impl Terminal {
         self.term.scroll_display(scroll);
     }
 
-    pub fn scroll_to_point(&mut self, point: Point) {
+    pub fn scroll_to_point(&mut self, point: Point) -> bool {
+        let previous = self.display_offset();
         self.term.scroll_to_point(point);
+        self.display_offset() != previous
     }
 
     /// Find an OSC 8 hyperlink or a plain URL under a terminal cell.
@@ -221,27 +247,13 @@ impl Terminal {
         link_at_in_term(&self.term, point)
     }
 
-    /// Search the scrollback and visible screen for a literal, smart-case
-    /// query. Results are capped so a broad query cannot allocate forever.
+    /// Search the scrollback and visible screen, capping the result count.
     pub fn search_matches(
         &self,
-        query: &str,
+        query: &mut SearchQuery,
         max_matches: usize,
     ) -> Vec<std::ops::RangeInclusive<Point>> {
-        if query.is_empty() || max_matches == 0 {
-            return Vec::new();
-        }
-        // Smart case: an all-lowercase query ignores case, any uppercase
-        // character makes the search case-sensitive.
-        let pattern = search_pattern(query);
-        let Ok(mut regex) = RegexSearch::new(&pattern) else {
-            return Vec::new();
-        };
-        let start = Point::new(self.term.topmost_line(), Column(0));
-        let end = Point::new(self.term.bottommost_line(), self.term.last_column());
-        RegexIter::new(start, end, Direction::Right, &self.term, &mut regex)
-            .take(max_matches)
-            .collect()
+        query.matches(&self.term, max_matches)
     }
 
     pub fn frame(&self, theme: &Theme) -> Frame {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -92,29 +93,37 @@ impl Editor {
     }
 
     pub fn insert_str(&mut self, text: &str) {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        if normalized.is_empty() {
+        if text.is_empty() {
             return;
         }
 
-        // Fast path for text without line breaks or tabs (typing, simple paste).
-        if !normalized.contains('\n') && !normalized.contains('\t') {
-            let byte = byte_index(&self.lines[self.cursor_row], self.cursor_col);
-            self.lines[self.cursor_row].insert_str(byte, &normalized);
-            self.cursor_col += normalized.chars().count();
-            self.mark_dirty();
-            return;
-        }
-
-        for character in normalized.chars() {
-            if character == '\t' {
-                for _ in 0..4 {
-                    self.insert_char(' ');
-                }
-            } else {
-                self.insert_char(character);
+        let text = if text.contains('\r') {
+            Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(text)
+        };
+        let text = if text.contains('\t') {
+            Cow::Owned(text.replace('\t', "    "))
+        } else {
+            text
+        };
+        let row = self.cursor_row;
+        let byte = byte_index(&self.lines[row], self.cursor_col);
+        if let Some((first, rest)) = text.split_once('\n') {
+            let tail = self.lines[row].split_off(byte);
+            self.lines[row].push_str(first);
+            let mut inserted: Vec<String> = rest.split('\n').map(str::to_owned).collect();
+            if let Some(last) = inserted.last_mut() {
+                self.cursor_col = char_len(last);
+                last.push_str(&tail);
             }
+            self.cursor_row += inserted.len();
+            self.lines.splice(row + 1..row + 1, inserted);
+        } else {
+            self.lines[row].insert_str(byte, &text);
+            self.cursor_col += char_len(&text);
         }
+        self.mark_dirty();
     }
 
     fn insert_newline(&mut self) {

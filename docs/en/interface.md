@@ -109,7 +109,8 @@ The data lives alongside the configuration:
 | macOS / Linux | `~/.config/f-terminal/session.json` |
 | Windows | `%APPDATA%\f-terminal\session.json` |
 
-Scrollback is saved in `session-scrollback/*.ansi` and may contain sensitive
+Scrollback is saved in `session-scrollback/*.ansi`. Each pane keeps the most
+recent complete rows within a 16 MiB limit. Scrollback may contain sensitive
 information that appeared in the terminal.
 
 To disable it, in `config.toml`:
@@ -140,6 +141,9 @@ If you want to restore tabs and directories but not the previous content, keep
 - Draggable divider for resizing.
 - `Cmd+S` / `Ctrl+S` saves.
 - `Esc` or `Cmd+W` closes. The accent dot indicates unsaved changes.
+- Opening another file or Settings with unsaved edits offers **Save**,
+  **Discard**, and **Cancel**. Use `Tab` or the left and right arrow keys
+  to choose an action, `Enter` to confirm, or `Esc` to cancel.
 - Clicking with the mouse places the cursor at the clicked row and column.
 - TextMate highlighting with `syntect` on a separate thread, with a 400 ms
   debounce and a single in-flight job so complete files are not queued while

@@ -45,6 +45,21 @@ fn backspace_joins_lines() {
 }
 
 #[test]
+fn multiline_paste_preserves_the_suffix_and_unicode_cursor_position() {
+    let path = scratch_file("é-tail\nnext");
+    let mut editor = Editor::open(&path).unwrap();
+    editor.move_right();
+
+    editor.insert_str("😀\t\r\nmid\r終\r\n");
+
+    assert_eq!(editor.lines, ["é😀    ", "mid", "終", "-tail", "next"]);
+    assert_eq!((editor.cursor_row, editor.cursor_col), (3, 0));
+    assert_eq!(editor.revision, 1);
+    assert!(editor.dirty);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn scrolling_follows_the_cursor() {
     let path = scratch_file("0123456789");
     let mut editor = Editor::open(&path).unwrap();

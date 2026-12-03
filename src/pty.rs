@@ -1,5 +1,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -10,6 +12,75 @@ use crate::event::UserEvent;
 use crate::shell::{CwdMode, TerminalProfile, wsl_directory};
 use crate::term::GridSize;
 use crate::workspace::PaneId;
+
+const READ_BYTES: usize = 64 * 1024;
+const OUTPUT_LIMIT: usize = 2 * READ_BYTES;
+
+#[derive(Default)]
+struct PendingOutput {
+    bytes: Vec<u8>,
+    scheduled: bool,
+    finished: bool,
+    cancelled: bool,
+}
+
+impl PendingOutput {
+    fn schedule(&mut self) -> bool {
+        !std::mem::replace(&mut self.scheduled, true)
+    }
+}
+
+#[derive(Default)]
+struct PtyOutput {
+    pending: Mutex<PendingOutput>,
+    space_available: Condvar,
+}
+
+impl PtyOutput {
+    fn push(&self, bytes: &[u8]) -> Option<bool> {
+        let pending = self.pending.lock().ok()?;
+        let mut pending = self
+            .space_available
+            .wait_while(pending, |pending| {
+                !pending.cancelled && pending.bytes.len() + bytes.len() > OUTPUT_LIMIT
+            })
+            .ok()?;
+        if pending.cancelled {
+            return None;
+        }
+        pending.bytes.extend_from_slice(bytes);
+        Some(pending.schedule())
+    }
+
+    fn finish(&self) -> bool {
+        let Ok(mut pending) = self.pending.lock() else {
+            return false;
+        };
+        pending.finished = true;
+        !pending.cancelled && pending.schedule()
+    }
+
+    fn take(&self) -> Option<(Vec<u8>, bool)> {
+        let mut pending = self.pending.lock().ok()?;
+        pending.scheduled = false;
+        let result = (std::mem::take(&mut pending.bytes), pending.finished);
+        self.space_available.notify_one();
+        Some(result)
+    }
+
+    fn stop(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.cancelled = true;
+            self.space_available.notify_one();
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.pending
+            .lock()
+            .map_or(true, |pending| pending.cancelled)
+    }
+}
 
 /// PowerShell does not keep its process current directory in sync with
 /// `Set-Location`, so `sysinfo` cannot follow `cd`. Wrap the prompt so every
@@ -85,7 +156,8 @@ fn configure_bash_cwd(command: &mut CommandBuilder, profile: &TerminalProfile) {
 /// A PTY and the child process attached to it.
 pub struct Session {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    input: Sender<Vec<u8>>,
+    output: Arc<PtyOutput>,
     child: Box<dyn Child + Send + Sync>,
     /// Kept unread until the pane is inserted into the workspace. This lets a
     /// pane be built on a worker thread without losing early shell output.
@@ -151,7 +223,7 @@ impl Session {
         }
 
         let spawn_started = Instant::now();
-        let child = pair
+        let mut child = pair
             .slave
             .spawn_command(command)
             .context("failed to spawn the shell")?;
@@ -170,14 +242,36 @@ impl Session {
             .master
             .try_clone_reader()
             .context("failed to clone the PTY reader")?;
-        let writer = pair
+        let mut writer = pair
             .master
             .take_writer()
             .context("failed to take the PTY writer")?;
 
+        let output = Arc::new(PtyOutput::default());
+        let writer_output = Arc::clone(&output);
+        let (input, writes) = mpsc::channel::<Vec<u8>>();
+        let writer_thread = std::thread::Builder::new()
+            .name(format!("pty-writer-{}", pane.0))
+            .spawn(move || {
+                while let Ok(bytes) = writes.recv() {
+                    if writer_output.is_cancelled() {
+                        break;
+                    }
+                    if let Err(error) = writer.write_all(&bytes) {
+                        log::debug!("PTY write failed: {error}");
+                        break;
+                    }
+                }
+            });
+        if let Err(error) = writer_thread {
+            let _ = child.kill();
+            return Err(error).context("failed to start the PTY writer");
+        }
+
         Ok(Self {
             master: pair.master,
-            writer,
+            input,
+            output,
             child,
             reader: Some(reader),
             proxy,
@@ -195,27 +289,23 @@ impl Session {
         };
         let proxy = self.proxy.clone();
         let pane = self.pane;
+        let output = Arc::clone(&self.output);
         let spawned = std::thread::Builder::new()
             .name(format!("pty-reader-{}", pane.0))
             .spawn(move || {
-                // 64 KiB is enough to drain a busy PTY without reserving a
-                // large buffer for every open pane.
-                let mut buffer = vec![0u8; 64 * 1024];
+                let mut buffer = vec![0u8; READ_BYTES];
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(read) => {
-                            if proxy
-                                .send_event(UserEvent::PtyData {
-                                    pane,
-                                    bytes: buffer[..read].to_vec(),
-                                })
-                                .is_err()
-                            {
-                                // UI is gone.
+                            let Some(wake) = output.push(&buffer[..read]) else {
+                                return;
+                            };
+                            if wake && proxy.send_event(UserEvent::PtyReady { pane }).is_err() {
                                 return;
                             }
                         }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(error) => {
                             // EIO is the normal way a PTY reports child exit.
                             log::debug!("PTY read ended: {error}");
@@ -223,7 +313,9 @@ impl Session {
                         }
                     }
                 }
-                let _ = proxy.send_event(UserEvent::PtyClosed { pane });
+                if output.finish() {
+                    let _ = proxy.send_event(UserEvent::PtyReady { pane });
+                }
             });
         match spawned {
             Ok(_) => true,
@@ -241,10 +333,14 @@ impl Session {
         self.child.process_id()
     }
 
-    pub fn write(&mut self, bytes: &[u8]) {
-        if let Err(error) = self.writer.write_all(bytes) {
-            log::debug!("PTY write failed: {error}");
+    pub fn write(&self, bytes: &[u8]) {
+        if !bytes.is_empty() && self.input.send(bytes.to_vec()).is_err() {
+            log::debug!("PTY writer has stopped for pane {}", self.pane.0);
         }
+    }
+
+    pub fn take_output(&self) -> Option<(Vec<u8>, bool)> {
+        self.output.take()
     }
 
     pub fn resize(&mut self, rows: usize, cols: usize) {
@@ -266,7 +362,12 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.output.stop();
         // Best effort: make sure the shell does not survive the window.
         let _ = self.child.kill();
     }
 }
+
+#[cfg(test)]
+#[path = "tests/pty.rs"]
+mod tests;

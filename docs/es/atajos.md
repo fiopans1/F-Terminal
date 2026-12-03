@@ -26,6 +26,7 @@
 | Abrir explorador del sistema | `Cmd+Shift+O` |
 | Guardar en el editor | `Cmd+S` |
 | Cerrar editor | `Esc` o `Cmd+W` |
+| Elegir una acción en el aviso de cambios sin guardar | `Tab`, `←` o `→`. `Enter` confirma y `Esc` cancela. |
 | Copiar / pegar | `Cmd+C` / `Cmd+V` |
 | Limpiar terminal | `Cmd+K` |
 | Aumentar / reducir / restablecer letra | `Cmd+=` / `Cmd+-` / `Cmd+0` |
@@ -54,6 +55,7 @@
 | Abrir explorador del sistema | `Ctrl+Shift+O` |
 | Guardar en el editor | `Ctrl+S` |
 | Cerrar editor | `Esc` o `Ctrl+W` |
+| Elegir una acción en el aviso de cambios sin guardar | `Tab`, `←` o `→`. `Enter` confirma y `Esc` cancela. |
 | Copiar / pegar | `Ctrl+Shift+C` / `Ctrl+Shift+V`, `Ctrl+Insert` / `Shift+Insert` |
 | Limpiar terminal | `Ctrl+Shift+K` |
 | Aumentar / reducir / restablecer letra | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |

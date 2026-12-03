@@ -1,5 +1,6 @@
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
@@ -119,33 +120,25 @@ pub fn update_rows<T: EventListener>(
     let colors = content.colors;
     let selection = content.selection;
     let cursor = cursor_for(&content, cols, screen_lines);
-    let mut damaged = vec![false; screen_lines];
-    for row in damaged_rows {
-        if let Some(flag) = damaged.get_mut(*row) {
-            *flag = true;
-        }
-    }
-    for (index, row) in frame.rows.iter_mut().enumerate() {
-        if damaged[index] {
+    for &index in damaged_rows {
+        if let Some(row) = frame.rows.get_mut(index) {
             row.text.clear();
             row.runs.clear();
             row.backgrounds.clear();
+            let line = Line(index as i32 - content.display_offset as i32);
+            let cells = &term.grid()[line];
+            for col in 0..cols {
+                let column = Column(col);
+                push_cell(
+                    row,
+                    &cells[column],
+                    Point::new(line, column),
+                    theme,
+                    colors,
+                    selection,
+                );
+            }
         }
-    }
-
-    for (index, indexed) in content.display_iter.enumerate() {
-        let row_index = index / cols;
-        if !damaged.get(row_index).copied().unwrap_or(false) {
-            continue;
-        }
-        push_cell(
-            &mut frame.rows[row_index],
-            indexed.cell,
-            indexed.point,
-            theme,
-            colors,
-            selection,
-        );
     }
 
     frame.background = theme.resolve(Color::Named(NamedColor::Background), colors);
