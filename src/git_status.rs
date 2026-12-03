@@ -27,8 +27,9 @@ pub fn inspect(start: &Path) -> Option<GitStatus> {
     let root = repo_root(start)?;
     let branch = branch_name(&root).unwrap_or_else(|| "HEAD".to_owned());
 
-    let numstat = run_git(&root, &["diff", "--numstat", "HEAD"])
-        .or_else(|| run_git(&root, &["diff", "--numstat"]))
+    let numstat = crate::git::working_diff_base(&root)
+        .ok()
+        .and_then(|base| run_git(&root, &["diff", "--numstat", &base]))
         .unwrap_or_default();
     let (additions, deletions) = sum_numstat(&numstat);
 

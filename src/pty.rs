@@ -1,6 +1,6 @@
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -15,6 +15,68 @@ use crate::workspace::PaneId;
 
 const READ_BYTES: usize = 64 * 1024;
 const OUTPUT_LIMIT: usize = 2 * READ_BYTES;
+const INPUT_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct PendingInput {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct PtyInput {
+    pending: Mutex<PendingInput>,
+    ready: Condvar,
+}
+
+impl PtyInput {
+    fn push(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let Ok(mut pending) = self.pending.lock() else {
+            return false;
+        };
+        if pending.stopped {
+            return false;
+        }
+        if pending.bytes.saturating_add(bytes.len()) > INPUT_LIMIT {
+            log::warn!(
+                "dropping {} bytes of PTY input: the write queue is full",
+                bytes.len()
+            );
+            return false;
+        }
+        pending.bytes += bytes.len();
+        pending.chunks.push_back(bytes.to_vec());
+        self.ready.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<Vec<u8>> {
+        let mut pending = self.pending.lock().ok()?;
+        loop {
+            if pending.stopped {
+                return None;
+            }
+            if let Some(chunk) = pending.chunks.pop_front() {
+                pending.bytes = pending.bytes.saturating_sub(chunk.len());
+                return Some(chunk);
+            }
+            pending = self.ready.wait(pending).ok()?;
+        }
+    }
+
+    fn stop(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.stopped = true;
+            pending.chunks.clear();
+            pending.bytes = 0;
+            self.ready.notify_one();
+        }
+    }
+}
 
 #[derive(Default)]
 struct PendingOutput {
@@ -38,11 +100,17 @@ struct PtyOutput {
 
 impl PtyOutput {
     fn push(&self, bytes: &[u8]) -> Option<bool> {
+        debug_assert!(
+            bytes.len() <= OUTPUT_LIMIT,
+            "PTY read chunk is larger than the output buffer"
+        );
         let pending = self.pending.lock().ok()?;
         let mut pending = self
             .space_available
             .wait_while(pending, |pending| {
-                !pending.cancelled && pending.bytes.len() + bytes.len() > OUTPUT_LIMIT
+                !pending.cancelled
+                    && !pending.bytes.is_empty()
+                    && pending.bytes.len() + bytes.len() > OUTPUT_LIMIT
             })
             .ok()?;
         if pending.cancelled {
@@ -156,7 +224,7 @@ fn configure_bash_cwd(command: &mut CommandBuilder, profile: &TerminalProfile) {
 /// A PTY and the child process attached to it.
 pub struct Session {
     master: Box<dyn MasterPty + Send>,
-    input: Sender<Vec<u8>>,
+    input: Arc<PtyInput>,
     output: Arc<PtyOutput>,
     child: Box<dyn Child + Send + Sync>,
     /// Kept unread until the pane is inserted into the workspace. This lets a
@@ -249,11 +317,12 @@ impl Session {
 
         let output = Arc::new(PtyOutput::default());
         let writer_output = Arc::clone(&output);
-        let (input, writes) = mpsc::channel::<Vec<u8>>();
+        let input = Arc::new(PtyInput::default());
+        let writer_input = Arc::clone(&input);
         let writer_thread = std::thread::Builder::new()
             .name(format!("pty-writer-{}", pane.0))
             .spawn(move || {
-                while let Ok(bytes) = writes.recv() {
+                while let Some(bytes) = writer_input.pop() {
                     if writer_output.is_cancelled() {
                         break;
                     }
@@ -334,7 +403,7 @@ impl Session {
     }
 
     pub fn write(&self, bytes: &[u8]) {
-        if !bytes.is_empty() && self.input.send(bytes.to_vec()).is_err() {
+        if !bytes.is_empty() && !self.input.push(bytes) {
             log::debug!("PTY writer has stopped for pane {}", self.pane.0);
         }
     }
@@ -363,6 +432,8 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.output.stop();
+        // Wake the writer so it can exit once the pending write completes.
+        self.input.stop();
         // Best effort: make sure the shell does not survive the window.
         let _ = self.child.kill();
     }

@@ -141,6 +141,8 @@ If you want to restore tabs and directories but not the previous content, keep
 - Draggable divider for resizing.
 - `Cmd+S` / `Ctrl+S` saves.
 - `Esc` or `Cmd+W` closes. The accent dot indicates unsaved changes.
+- If the open file changes on disk, opening it again reloads the clean buffer.
+  Unsaved edits are never overwritten automatically.
 - Opening another file or Settings with unsaved edits offers **Save**,
   **Discard**, and **Cancel**. Use `Tab` or the left and right arrow keys
   to choose an action, `Enter` to confirm, or `Esc` to cancel.

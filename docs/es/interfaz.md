@@ -142,6 +142,8 @@ mantén `restore = true` y pon `restore_scrollback = false`.
 - Divisor arrastrable para redimensionar.
 - `Cmd+S` / `Ctrl+S` guarda.
 - `Esc` o `Cmd+W` cierra. El punto de acento indica cambios sin guardar.
+- Si el archivo abierto cambia en disco, volver a abrirlo recarga el búfer
+  limpio. Los cambios sin guardar nunca se sobrescriben automáticamente.
 - Si quedan cambios sin guardar, abrir otro archivo o la configuración ofrece
   **Guardar**, **Descartar** o **Cancelar**. Usa `Tab` o las flechas izquierda
   y derecha para elegir, `Enter` para confirmar o `Esc` para cancelar.

@@ -33,6 +33,8 @@ for the focused pane. The search walks the scrollback and the visible screen,
 treats the query as literal text and uses *smart case*: lowercase ignores case;
 if you type any uppercase character, it becomes case-sensitive. Results are
 highlighted and capped at 2000 matches to keep the interface responsive.
+Keystrokes are batched for about 100 ms before the scrollback is scanned, so
+typing stays smooth on large histories.
 
 | Action | Key |
 |---|---|

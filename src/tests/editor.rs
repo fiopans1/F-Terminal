@@ -1,5 +1,5 @@
 use super::*;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn scratch_file(contents: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -66,5 +66,21 @@ fn scrolling_follows_the_cursor() {
     editor.move_end();
     editor.ensure_visible(1, 4);
     assert!(editor.scroll_col > 0);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn detects_external_changes_but_not_its_own_saves() {
+    let path = scratch_file("one");
+    let mut editor = Editor::open(&path).unwrap();
+    assert!(!editor.disk_changed());
+
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&path, "changed on disk").unwrap();
+    assert!(editor.disk_changed());
+
+    editor.insert_char('!');
+    editor.save().unwrap();
+    assert!(!editor.disk_changed());
     fs::remove_file(path).unwrap();
 }

@@ -430,20 +430,27 @@ fn read_scrollback_file(mut file: fs::File, limit: u64) -> std::io::Result<Optio
     };
     let mut prefix = [0; SCROLLBACK_MAGIC.len()];
     file.read_exact(&mut prefix)?;
-    if prefix != magic {
-        return Ok(None);
-    }
-    file.seek(SeekFrom::Start(size - tail_bytes - 1))?;
-    let mut bytes = magic.to_vec();
-    file.take(tail_bytes + 1).read_to_end(&mut bytes)?;
-    let Some(partial_row_end) = bytes[magic.len()..].iter().position(|byte| *byte == b'\n') else {
+    let tail_start = size.saturating_sub(tail_bytes + 1);
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    let Some(partial_row_end) = bytes.iter().position(|byte| *byte == b'\n') else {
+        log::warn!("could not recover a complete scrollback row from the end of a saved history");
         return Ok(None);
     };
-    let start = magic.len() + partial_row_end + 1;
-    let length = bytes.len() - partial_row_end - 1;
-    bytes.copy_within(start.., magic.len());
-    bytes.truncate(length);
-    Ok((bytes.len() > magic.len()).then_some(bytes))
+    let tail = &bytes[partial_row_end + 1..];
+
+    if prefix == magic {
+        let mut output = Vec::with_capacity(magic.len() + tail.len());
+        output.extend_from_slice(magic);
+        output.extend_from_slice(tail);
+        return Ok((!tail.is_empty()).then_some(output));
+    }
+
+    // A legacy export has no header. Recover the newest complete rows and
+    // apply the same viewport sanitizing as the small-file path.
+    let history = sanitize_legacy_scrollback(tail);
+    Ok((!history.is_empty()).then_some(history))
 }
 
 fn decode_scrollback(bytes: &[u8]) -> Option<Vec<u8>> {

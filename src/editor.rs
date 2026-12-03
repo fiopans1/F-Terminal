@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 
@@ -19,6 +20,8 @@ pub struct Editor {
     pub scroll_row: usize,
     pub scroll_col: usize,
     pub dirty: bool,
+    /// Modification time of the file when it was last read or written.
+    disk_modified: Option<SystemTime>,
     /// Increments whenever the buffer content changes.
     pub revision: u64,
     pub highlight: Vec<Vec<StyledSpan>>,
@@ -27,6 +30,7 @@ pub struct Editor {
 
 impl Editor {
     pub fn open(path: &Path) -> Result<Self> {
+        let disk_modified = fs::metadata(path).and_then(|meta| meta.modified()).ok();
         let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
         if bytes.len() > MAX_BYTES {
             bail!(
@@ -58,6 +62,7 @@ impl Editor {
             scroll_row: 0,
             scroll_col: 0,
             dirty: false,
+            disk_modified,
             revision: 0,
             highlight: Vec::new(),
             highlight_dirty: true,
@@ -68,7 +73,19 @@ impl Editor {
         fs::write(&self.path, self.lines.join("\n"))
             .with_context(|| format!("failed to write {}", self.path.display()))?;
         self.dirty = false;
+        self.disk_modified = fs::metadata(&self.path)
+            .and_then(|meta| meta.modified())
+            .ok();
         Ok(())
+    }
+
+    /// Whether the file changed on disk since it was opened or last saved.
+    /// Callers use this to reload a clean buffer instead of showing stale text.
+    pub fn disk_changed(&self) -> bool {
+        fs::metadata(&self.path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            != self.disk_modified
     }
 
     fn mark_dirty(&mut self) {

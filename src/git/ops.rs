@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::git::command;
 
@@ -122,7 +124,7 @@ pub fn apply(repo: &Path, action: &Action) -> Result<String> {
             if *untracked {
                 command::run_args(repo, &path_args(&["clean", "-fd", "--"], paths))?;
             } else {
-                command::run_args(repo, &path_args(&["restore", "--worktree", "--"], paths))?;
+                discard_worktree_changes(repo, paths)?;
             }
             Ok(format!("Discarded: {}", files(paths.len())))
         }
@@ -134,13 +136,7 @@ pub fn apply(repo: &Path, action: &Action) -> Result<String> {
                 command::run_args(repo, &path_args(&["clean", "-fd", "--"], paths))?;
                 Ok(format!("Deleted: {}", files(paths.len())))
             } else {
-                command::run_args(
-                    repo,
-                    &path_args(
-                        &["restore", "--source=HEAD", "--staged", "--worktree", "--"],
-                        paths,
-                    ),
-                )?;
+                revert_paths(repo, paths)?;
                 Ok(format!("Reverted: {}", files(paths.len())))
             }
         }
@@ -259,6 +255,120 @@ fn path_args(prefix: &[&str], paths: &[String]) -> Vec<String> {
     args.extend(prefix.iter().map(|value| (*value).to_owned()));
     args.extend(paths.iter().cloned());
     args
+}
+
+/// Intent-to-add entries have an empty blob in the index. Restoring one to
+/// the worktree would truncate the user's file, so they need to be deleted
+/// instead of restored.
+fn intent_to_add_paths(repo: &Path, paths: &[String]) -> Result<HashSet<String>> {
+    let args = path_args(
+        &[
+            "diff",
+            "--cached",
+            "--ita-visible-in-index",
+            "--name-only",
+            "-z",
+            "--",
+        ],
+        paths,
+    );
+    let listed = command::run_args(repo, &args)?;
+    let args = path_args(&["diff", "--cached", "--name-only", "-z", "--"], paths);
+    let staged = command::run_args(repo, &args)?;
+
+    let staged: HashSet<&str> = staged
+        .stdout
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .collect();
+    Ok(listed
+        .stdout
+        .split('\0')
+        .filter(|path| !path.is_empty() && !staged.contains(path))
+        .map(str::to_owned)
+        .collect())
+}
+
+fn remove_index_entries(repo: &Path, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    command::run_args(repo, &path_args(&["rm", "-f", "--cached", "--"], paths))?;
+    Ok(())
+}
+
+fn remove_worktree_paths(repo: &Path, paths: &[String]) -> Result<()> {
+    for path in paths {
+        let full = repo.join(path);
+        match fs::symlink_metadata(&full) {
+            Ok(metadata) if metadata.is_dir() => {
+                fs::remove_dir_all(&full)
+                    .with_context(|| format!("failed to remove {}", full.display()))?;
+            }
+            Ok(_) => {
+                fs::remove_file(&full)
+                    .with_context(|| format!("failed to remove {}", full.display()))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to inspect {}", full.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn discard_worktree_changes(repo: &Path, paths: &[String]) -> Result<()> {
+    let intent_to_add = intent_to_add_paths(repo, paths)?;
+    if !intent_to_add.is_empty() {
+        let new_paths: Vec<String> = intent_to_add.iter().cloned().collect();
+        remove_index_entries(repo, &new_paths)?;
+        remove_worktree_paths(repo, &new_paths)?;
+    }
+
+    let restore: Vec<String> = paths
+        .iter()
+        .filter(|path| !intent_to_add.contains(*path))
+        .cloned()
+        .collect();
+    if !restore.is_empty() {
+        command::run_args(repo, &path_args(&["restore", "--worktree", "--"], &restore))?;
+    }
+    Ok(())
+}
+
+fn revert_paths(repo: &Path, paths: &[String]) -> Result<()> {
+    let intent_to_add = intent_to_add_paths(repo, paths)?;
+    if !intent_to_add.is_empty() {
+        let new_paths: Vec<String> = intent_to_add.iter().cloned().collect();
+        remove_index_entries(repo, &new_paths)?;
+        remove_worktree_paths(repo, &new_paths)?;
+    }
+
+    let restore: Vec<String> = paths
+        .iter()
+        .filter(|path| !intent_to_add.contains(*path))
+        .cloned()
+        .collect();
+    if restore.is_empty() {
+        return Ok(());
+    }
+
+    if crate::git::head_exists(repo) {
+        command::run_args(
+            repo,
+            &path_args(
+                &["restore", "--source=HEAD", "--staged", "--worktree", "--"],
+                &restore,
+            ),
+        )?;
+    } else {
+        // There is no commit to restore from. The selected paths were added
+        // to the index, so remove them from both the index and the worktree.
+        remove_index_entries(repo, &restore)?;
+        remove_worktree_paths(repo, &restore)?;
+    }
+    Ok(())
 }
 
 fn validate_branch(repo: &Path, name: &str) -> Result<()> {

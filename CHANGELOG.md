@@ -10,21 +10,27 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 - Las acciones de Git sobre archivos seleccionados usan rutas literales.
   La revisión muestra los cambios preparados antes del primer commit.
+- La revisión conserva rutas con espacios y nombres que empiezan por `b/`, y
+  calcula las estadísticas de un repositorio sin commits contra el árbol vacío.
+- Revertir un archivo preparado antes del primer commit ya no falla, y
+  descartar una entrada *intent-to-add* elimina el archivo sin truncarlo.
 - El guardado del scrollback conserva las filas recientes dentro del límite
   de restauración y recupera las filas recientes de exportaciones anteriores
   que lo superaban.
 - El editor pide guardar, descartar o cancelar antes de abrir otro archivo
-  cuando hay cambios pendientes.
+  cuando hay cambios pendientes. Cancelar conserva el diff visible.
+- Si el archivo abierto cambia en disco, volver a abrirlo recarga el búfer
+  limpio sin pisar cambios sin guardar.
 - El texto de la terminal y el editor se actualiza al recuperarse de un
   fotograma omitido.
 
 ### Changed
 
-- Las escrituras al PTY se envían a un hilo dedicado y la salida se entrega
-  en lotes acotados para mantener la interfaz receptiva.
+- Las escrituras al PTY se envían a un hilo dedicado con una cola acotada y la
+  salida pendiente se vacía también al cerrar la ventana.
 - El editor pega bloques de texto en una operación. La terminal actualiza
   las filas modificadas directamente y agrupa las búsquedas de scrollback
-  durante ráfagas de salida.
+  durante ráfagas de salida y al escribir en el buscador.
 
 ## 0.0.5 - 2026-11-30
 

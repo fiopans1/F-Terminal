@@ -48,6 +48,62 @@ fn scrollback_reader_recovers_recent_rows_from_an_older_oversized_export() {
 }
 
 #[test]
+fn scrollback_reader_matches_the_limited_exporter_at_every_limit() {
+    let (grid, size) = grid_for("first row\r\nsecond row with unicode é\r\nthird\r\n");
+    let theme = Theme::foundry();
+    let full = ansi_from_grid(&grid, size, theme).unwrap();
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!(
+        "f-terminal-scrollback-limits-{}.ansi",
+        std::process::id()
+    ));
+    fs::write(&path, &full).unwrap();
+
+    for limit in 1..=full.len() {
+        let restored = read_scrollback_file(fs::File::open(&path).unwrap(), limit as u64).unwrap();
+        let expected = ansi_from_grid_with_limit(&grid, size, theme, limit).map(String::into_bytes);
+        let expected = expected.filter(|bytes| bytes.len() > SCROLLBACK_MAGIC.len());
+        assert_eq!(restored, expected, "limit {limit}");
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn scrollback_reader_recovers_a_legacy_oversized_export() {
+    let size = GridSize {
+        cols: 600,
+        lines: 8,
+    };
+    let mut term = Term::new(TermConfig::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(
+        &mut term,
+        format!("{}\r\n\x1b[31mrécent\x1b[0m\r\nprompt\r\n", "x".repeat(500)).as_bytes(),
+    );
+    let grid = term.grid().clone();
+    let theme = Theme::foundry();
+    let full = ansi_from_grid(&grid, size, theme).unwrap();
+    let legacy = full.strip_prefix(SCROLLBACK_MAGIC).expect("export header");
+    let limit = 200u64;
+    assert!(legacy.len() as u64 > limit);
+
+    let path = std::env::temp_dir().join(format!(
+        "f-terminal-legacy-scrollback-{}.ansi",
+        std::process::id()
+    ));
+    fs::write(&path, legacy).unwrap();
+    let restored = read_scrollback_file(fs::File::open(&path).unwrap(), limit)
+        .unwrap()
+        .expect("recovered tail");
+
+    let text = String::from_utf8_lossy(&restored);
+    assert!(text.contains("récent"), "{text:?}");
+    assert!(!text.contains("xxxxxxxx"), "{text:?}");
+    assert!(!text.contains("prompt"), "{text:?}");
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn writes_session_metadata_and_scrollback() {
     let dir = std::env::temp_dir().join(format!("f-terminal-session-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

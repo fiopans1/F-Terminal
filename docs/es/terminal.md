@@ -33,7 +33,9 @@ gráfica.
 pane enfocado. La búsqueda recorre el scrollback y la pantalla visible, trata la
 consulta como texto literal y usa *smart case*: en minúsculas ignora
 mayúsculas; si escribes alguna mayúscula, distingue. Los resultados se resaltan
-y se limitan a 2000 coincidencias para mantener la interfaz fluida.
+y se limitan a 2000 coincidencias para mantener la interfaz fluida. Las
+pulsaciones se agrupan durante unos 100 ms antes de recorrer el scrollback, para
+que escribir siga siendo fluido en historiales grandes.
 
 | Acción | Tecla |
 |---|---|

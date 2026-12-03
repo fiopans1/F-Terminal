@@ -38,6 +38,34 @@ pub fn load_snapshot(start: &Path) -> Result<Snapshot> {
     })
 }
 
+/// Whether the repository has a commit at `HEAD`. An unborn branch (a fresh
+/// `git init`) has no HEAD commit even though `git rev-parse` still knows the
+/// symbolic branch name.
+pub fn head_exists(repo: &Path) -> bool {
+    command::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_ok()
+}
+
+/// Ask Git for the empty tree ID in the repository's object format. Works for
+/// both SHA-1 and SHA-256 repositories.
+pub fn empty_tree(repo: &Path) -> Result<String> {
+    let output = command::run_with_stdin(repo, &["hash-object", "-t", "tree", "--stdin"], "")?;
+    let tree = output.stdout.trim();
+    if tree.is_empty() {
+        bail!("Git did not return an empty tree ID");
+    }
+    Ok(tree.to_owned())
+}
+
+/// Base commit used for a working-tree diff. An unborn branch is compared
+/// against the empty tree so staged and unstaged files are both visible.
+pub fn working_diff_base(repo: &Path) -> Result<String> {
+    if head_exists(repo) {
+        Ok("HEAD".to_owned())
+    } else {
+        empty_tree(repo)
+    }
+}
+
 pub fn repository_root(start: &Path) -> Result<PathBuf> {
     let start = if start.is_file() {
         start.parent().unwrap_or(start)

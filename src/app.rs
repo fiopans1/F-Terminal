@@ -955,6 +955,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(state) = &mut self.window {
+            // The event loop can stop before every queued `PtyReady` event was
+            // delivered, so pull any buffered output before snapshotting the
+            // session. Otherwise the last screen changes are lost on restore.
+            state.flush_pending_output();
             state.save_session(&self.config, true);
         }
     }
@@ -1234,6 +1238,7 @@ impl EditorSwitchChoice {
 struct EditorSwitch {
     path: PathBuf,
     selected: usize,
+    hovered: Option<EditorSwitchChoice>,
     save_failed: bool,
 }
 
@@ -3082,6 +3087,7 @@ impl WindowState {
 
     fn request_close(&mut self, event_loop: &ActiveEventLoop, config: &Config) {
         self.commit_rename(config);
+        self.flush_pending_output();
         self.save_session(config, true);
         event_loop.exit();
     }
@@ -4839,6 +4845,13 @@ impl WindowState {
         self.clear_link_hover();
         if let Some(editor) = &self.editor {
             if editor.path == path {
+                if !editor.dirty && editor.disk_changed() {
+                    // The file changed outside the editor: reload a clean
+                    // buffer so the panel does not keep showing stale text.
+                    self.load_editor_file(path);
+                    self.relayout(config);
+                    return;
+                }
                 self.diff_view = None;
                 self.focus = Focus::Editor;
                 self.relayout(config);
@@ -4848,9 +4861,11 @@ impl WindowState {
                 self.editor_switch = Some(EditorSwitch {
                     path,
                     selected: 0,
+                    hovered: None,
                     save_failed: false,
                 });
-                self.diff_view = None;
+                // Keep the current diff visible until the user resolves the
+                // prompt; Cancel must not lose it.
                 self.focus = Focus::Editor;
                 self.relayout(config);
                 return;
@@ -5724,6 +5739,8 @@ impl WindowState {
         }
         if let Some(pending) = self.editor_switch.take() {
             if choice != EditorSwitchChoice::Cancel {
+                // If the target cannot be read, the previous buffer is left
+                // untouched (including its dirty state) rather than losing it.
                 self.load_editor_file(pending.path);
             }
             self.relayout(config);
@@ -7424,6 +7441,14 @@ impl WindowState {
         self.window.request_redraw();
     }
 
+    fn schedule_search_refresh(&mut self) {
+        if let Some(search) = &mut self.search {
+            search.dirty = true;
+            search.refresh_at = Instant::now() + LIVE_SEARCH_INTERVAL;
+        }
+        self.window.request_redraw();
+    }
+
     fn search_push(&mut self, text: &str) {
         let Some(search) = &mut self.search else {
             return;
@@ -7440,7 +7465,9 @@ impl WindowState {
         search.query.push_str(&text);
         search.compiled = SearchQuery::new(&search.query);
         search.current = 0;
-        self.refresh_search();
+        // Searching the grid on every keystroke makes typing feel sluggish on
+        // large scrollbacks. Let the event loop batch these refreshes instead.
+        self.schedule_search_refresh();
     }
 
     fn handle_search_key(&mut self, event: &winit::event::KeyEvent) -> bool {
@@ -7458,7 +7485,7 @@ impl WindowState {
                     search.compiled = SearchQuery::new(&search.query);
                     search.current = 0;
                 }
-                self.refresh_search();
+                self.schedule_search_refresh();
                 true
             }
             Key::Named(NamedKey::Enter) => {
@@ -7796,8 +7823,18 @@ impl WindowState {
         self.cursor_position = position;
 
         if self.editor_switch.is_some() {
-            let on_button = self.editor_switch_choice_at(position.x as f32, position.y as f32);
-            self.set_cursor(if on_button.is_some() {
+            let hovered = self.editor_switch_choice_at(position.x as f32, position.y as f32);
+            let changed = self
+                .editor_switch
+                .as_ref()
+                .is_some_and(|pending| pending.hovered != hovered);
+            if let Some(pending) = &mut self.editor_switch {
+                pending.hovered = hovered;
+            }
+            if changed {
+                self.window.request_redraw();
+            }
+            self.set_cursor(if hovered.is_some() {
                 CursorIcon::Pointer
             } else {
                 CursorIcon::Default
@@ -8806,6 +8843,33 @@ impl WindowState {
         }
     }
 
+    /// Consume output that is still buffered in the PTYs when the window is
+    /// closing. The bounded loop keeps a process that keeps producing output
+    /// from blocking shutdown forever.
+    fn flush_pending_output(&mut self) {
+        let panes: Vec<PaneId> = self
+            .workspace
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.panes.keys().copied())
+            .collect();
+        for pane in panes {
+            for _ in 0..8 {
+                let Some((bytes, _finished)) = self
+                    .workspace
+                    .pane(pane)
+                    .and_then(|pane| pane.session.take_output())
+                else {
+                    break;
+                };
+                if bytes.is_empty() {
+                    break;
+                }
+                self.on_pty_data(pane, &bytes);
+            }
+        }
+    }
+
     fn on_pty_data(&mut self, pane_id: PaneId, bytes: &[u8]) -> bool {
         let detected_present = self
             .detected_agents
@@ -9592,7 +9656,7 @@ impl WindowState {
                                 EditorSwitchChoice::Cancel => ui::ButtonKind::Secondary,
                             },
                             enabled: true,
-                            hovered: false,
+                            hovered: pending.hovered == Some(choice),
                             focused: pending.selected == index,
                         },
                         theme,
