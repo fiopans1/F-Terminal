@@ -19,8 +19,8 @@ Soporte VT incluido:
 - Alternate screen y scrollback.
 - Respuestas DA/DSR y consultas de color.
 - Título de ventana por OSC.
-- Foco, IME commit y bracketed paste.
-- Ratón SGR y rueda.
+- Informes de foco, composición con IME y bracketed paste.
+- Ratón SGR y clásico, con arrastre, movimiento y rueda.
 - Redimensionado real del PTY (`TIOCSWINSZ`/ConPTY).
 
 El renderer no conoce `alacritty_terminal`: consume un `Frame` ya resuelto con
@@ -33,7 +33,9 @@ gráfica.
 pane enfocado. La búsqueda recorre el scrollback y la pantalla visible, trata la
 consulta como texto literal y usa *smart case*: en minúsculas ignora
 mayúsculas; si escribes alguna mayúscula, distingue. Los resultados se resaltan
-y se limitan a 2000 coincidencias para mantener la interfaz fluida.
+y se limitan a 2000 coincidencias para mantener la interfaz fluida. Las
+pulsaciones se agrupan durante unos 100 ms antes de recorrer el scrollback, para
+que escribir siga siendo fluido en historiales grandes.
 
 | Acción | Tecla |
 |---|---|

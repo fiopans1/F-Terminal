@@ -37,3 +37,18 @@ fn lists_directories_first_and_expands_them() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn sorts_names_case_insensitively_with_directories_first() {
+    let root = scratch_dir();
+    fs::create_dir(root.join("zFolder")).unwrap();
+    fs::create_dir(root.join("BFolder")).unwrap();
+    fs::write(root.join("a.txt"), b"").unwrap();
+    fs::write(root.join("C.txt"), b"").unwrap();
+
+    let explorer = FileExplorer::new(root.clone());
+    let names: Vec<_> = explorer.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["BFolder", "zFolder", "a.txt", "C.txt"]);
+
+    fs::remove_dir_all(root).unwrap();
+}

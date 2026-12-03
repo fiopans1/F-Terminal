@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -176,6 +176,7 @@ struct Queue {
 /// Background writer. Only the latest queued job matters, so a slow disk never
 /// builds an unbounded backlog while the terminal is producing output.
 pub struct SessionWriter {
+    _lock: fs::File,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
@@ -183,13 +184,29 @@ pub struct SessionWriter {
 impl SessionWriter {
     pub fn new() -> Option<Self> {
         let root = session_root()?;
-        if let Err(error) = fs::create_dir_all(&root) {
-            log::warn!(
-                "could not create session directory {}: {error}",
-                root.display()
-            );
-            return None;
+        match Self::open(&root) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                log::warn!(
+                    "session persistence unavailable in {}: {error:#}",
+                    root.display()
+                );
+                None
+            }
         }
+    }
+
+    fn open(root: &Path) -> anyhow::Result<Self> {
+        fs::create_dir_all(root)?;
+        // Keep the lock file in place: deleting it would let another process
+        // lock a different file while the current writer still owns this one.
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("session.lock"))?;
+        lock.try_lock()?;
 
         let queue = Arc::new((
             Mutex::new(Queue {
@@ -199,13 +216,13 @@ impl SessionWriter {
             Condvar::new(),
         ));
         let thread_queue = queue.clone();
+        let root = root.to_path_buf();
         let handle = std::thread::Builder::new()
             .name("session-writer".into())
-            .spawn(move || writer_loop(root, thread_queue))
-            .map_err(|error| log::warn!("could not start the session writer: {error}"))
-            .ok()?;
+            .spawn(move || writer_loop(root, thread_queue))?;
 
-        Some(Self {
+        Ok(Self {
+            _lock: lock,
             queue,
             handle: Some(handle),
         })
@@ -400,31 +417,57 @@ pub fn load() -> Option<SessionState> {
 /// Read a pane's saved scrollback. Called only when that pane is spawned, so
 /// inactive tabs do not pay the I/O cost at startup.
 pub fn read_scrollback(path: &Path) -> Option<Vec<u8>> {
-    let metadata = fs::metadata(path).ok()?;
-    if metadata.len() > MAX_SCROLLBACK_BYTES {
-        log::warn!(
-            "ignoring oversized scrollback file {} ({} bytes)",
-            path.display(),
-            metadata.len()
-        );
-        return None;
-    }
-    match fs::read(path) {
-        Ok(bytes) => {
-            // Current-format files can be replayed as-is (the leading SGR
-            // resets are harmless), avoiding a second copy of the history in
-            // memory while the pane is being built.
-            if bytes.starts_with(SCROLLBACK_MAGIC.as_bytes()) {
-                (bytes.len() > SCROLLBACK_MAGIC.len()).then_some(bytes)
-            } else {
-                decode_scrollback(&bytes)
-            }
-        }
+    let file = fs::File::open(path).ok()?;
+    match read_scrollback_file(file, MAX_SCROLLBACK_BYTES) {
+        Ok(bytes) => bytes,
         Err(error) => {
             log::warn!("could not read {}: {error}", path.display());
             None
         }
     }
+}
+
+fn read_scrollback_file(mut file: fs::File, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let magic = SCROLLBACK_MAGIC.as_bytes();
+    let size = file.metadata()?.len();
+    if size <= limit {
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        return Ok(if bytes.starts_with(magic) {
+            (bytes.len() > magic.len()).then_some(bytes)
+        } else {
+            decode_scrollback(&bytes)
+        });
+    }
+
+    // Older versions could write oversized exports in this format. Each
+    // complete row begins with its own SGR state, so the tail can be replayed.
+    let Some(tail_bytes) = limit.checked_sub(magic.len() as u64) else {
+        return Ok(None);
+    };
+    let mut prefix = [0; SCROLLBACK_MAGIC.len()];
+    file.read_exact(&mut prefix)?;
+    let tail_start = size.saturating_sub(tail_bytes + 1);
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    let Some(partial_row_end) = bytes.iter().position(|byte| *byte == b'\n') else {
+        log::warn!("could not recover a complete scrollback row from the end of a saved history");
+        return Ok(None);
+    };
+    let tail = &bytes[partial_row_end + 1..];
+
+    if prefix == magic {
+        let mut output = Vec::with_capacity(magic.len() + tail.len());
+        output.extend_from_slice(magic);
+        output.extend_from_slice(tail);
+        return Ok((!tail.is_empty()).then_some(output));
+    }
+
+    // A legacy export has no header. Recover the newest complete rows and
+    // apply the same viewport sanitizing as the small-file path.
+    let history = sanitize_legacy_scrollback(tail);
+    Ok((!history.is_empty()).then_some(history))
 }
 
 fn decode_scrollback(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -508,6 +551,15 @@ fn ansi_row_is_blank(mut row: &[u8]) -> bool {
 /// cursor are the empty tail of the viewport and are left out: saving them
 /// pushed the next prompt to the bottom on every relaunch.
 pub fn ansi_from_grid(grid: &Grid<Cell>, size: GridSize, theme: Theme) -> Option<String> {
+    ansi_from_grid_with_limit(grid, size, theme, MAX_SCROLLBACK_BYTES as usize)
+}
+
+fn ansi_from_grid_with_limit(
+    grid: &Grid<Cell>,
+    size: GridSize,
+    theme: Theme,
+    limit: usize,
+) -> Option<String> {
     let columns = size.cols.min(grid.columns());
     if columns == 0 {
         return None;
@@ -518,21 +570,22 @@ pub fn ansi_from_grid(grid: &Grid<Cell>, size: GridSize, theme: Theme) -> Option
     // The cursor row is the live prompt/input line. It is recreated by the new
     // shell, so it is not part of the history either.
     let end = grid.cursor.point.line.0.clamp(top, bottom + 1);
-    let mut output = String::from(SCROLLBACK_MAGIC);
+    let budget = limit.checked_sub(SCROLLBACK_MAGIC.len())?;
+    let mut reversed = Vec::new();
+    let mut row_ansi = String::new();
 
-    for line in top..end {
+    // Work back from the prompt to retain the newest complete rows within
+    // the same byte limit used by the reader.
+    'rows: for line in (top..end).rev() {
         let row = &grid[Line(line)];
+        row_ansi.clear();
+        let remaining = budget - reversed.len();
         let mut last = 0;
         for column in 0..columns {
             if !is_default_blank(&row[Column(column)]) {
                 last = column + 1;
             }
         }
-        if last == 0 {
-            output.push_str("\x1b[0m\r\n");
-            continue;
-        }
-
         let mut current_fg = None;
         let mut current_bg = None;
         let mut current_flags = Flags::empty();
@@ -542,7 +595,7 @@ pub fn ansi_from_grid(grid: &Grid<Cell>, size: GridSize, theme: Theme) -> Option
                 continue;
             }
             if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
-                output.push(' ');
+                row_ansi.push(' ');
                 continue;
             }
 
@@ -552,27 +605,37 @@ pub fn ansi_from_grid(grid: &Grid<Cell>, size: GridSize, theme: Theme) -> Option
                 (cell.fg, cell.bg)
             };
             if current_fg != Some(fg) || current_bg != Some(bg) || current_flags != cell.flags {
-                write_sgr(&mut output, fg, bg, cell.flags, theme);
+                write_sgr(&mut row_ansi, fg, bg, cell.flags, theme);
                 current_fg = Some(fg);
                 current_bg = Some(bg);
                 current_flags = cell.flags;
             }
 
             if cell.flags.contains(Flags::HIDDEN) {
-                output.push(' ');
+                row_ansi.push(' ');
             } else {
-                output.push(cell.c);
+                row_ansi.push(cell.c);
                 if let Some(zerowidth) = cell.zerowidth() {
                     for character in zerowidth {
-                        output.push(*character);
+                        row_ansi.push(*character);
                     }
                 }
             }
+            if row_ansi.len() > remaining {
+                break 'rows;
+            }
         }
-        output.push_str("\x1b[0m\r\n");
+        row_ansi.push_str("\x1b[0m\r\n");
+        if row_ansi.len() > remaining {
+            break;
+        }
+        reversed.extend(row_ansi.bytes().rev());
     }
 
-    Some(output)
+    // Both row and byte order are restored together, including UTF-8 bytes.
+    reversed.extend(SCROLLBACK_MAGIC.bytes().rev());
+    reversed.reverse();
+    String::from_utf8(reversed).ok()
 }
 
 fn is_default_blank(cell: &Cell) -> bool {

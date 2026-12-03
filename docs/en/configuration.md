@@ -166,6 +166,14 @@ the prompt and does not modify your `PS1`/`PROMPT` or shell history.
 For reference, a 120-column pane with 6000 lines is estimated at about 23 MB
 of history.
 
+## Session persistence
+
+Only one F-Terminal instance can save to a session directory at a time.
+Additional instances restore the saved workspace read-only and show **Session
+not saved** in the title bar, so they never overwrite the first instance. Use a
+separate `F_TERMINAL_SESSION_DIR` if you want to save another instance
+independently.
+
 ## Shared or isolated rendering
 
 - `mode = "shared"` (default): the main window creates a single

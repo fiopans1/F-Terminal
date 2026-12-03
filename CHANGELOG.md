@@ -6,6 +6,50 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+### Fixed
+
+- Una segunda instancia no sobrescribe las pestañas ni el scrollback de la
+  primera: restaura la sesión en modo de solo lectura y la barra de título
+  avisa cuando la sesión es temporal. Un directorio de sesión de solo lectura
+  tampoco impide restaurar el estado guardado.
+- Los pegados que exceden la capacidad de la cola se rechazan por completo y
+  muestran un aviso. Los avisos de rechazo se retiran tras un pegado correcto.
+- Los reportes de foco no se pierden si la cola de entrada está llena, y los
+  botones de ratón extendidos siguen enviándose.
+- Las pestañas restauradas en Windows conservan la distribución de WSL elegida.
+- La terminal muestra negrita, cursiva, subrayado, tachado y la composición del
+  IME. Las aplicaciones de terminal reciben los arrastres del ratón y los
+  cambios de foco entre pestañas y paneles.
+- Las acciones de Git sobre archivos seleccionados usan rutas literales.
+  La revisión muestra los cambios preparados antes del primer commit.
+- La revisión conserva rutas con espacios y nombres que empiezan por `b/`, y
+  calcula las estadísticas de un repositorio sin commits contra el árbol vacío.
+- Revertir un archivo preparado antes del primer commit ya no falla, y
+  descartar una entrada *intent-to-add* elimina el archivo sin truncarlo.
+- El guardado del scrollback conserva las filas recientes dentro del límite
+  de restauración y recupera las filas recientes de exportaciones anteriores
+  que lo superaban.
+- El editor pide guardar, descartar o cancelar antes de abrir otro archivo
+  cuando hay cambios pendientes. Cancelar conserva el diff visible.
+- Si el archivo abierto cambia en disco, volver a abrirlo recarga el búfer
+  limpio sin pisar cambios sin guardar.
+- El texto de la terminal y el editor se actualiza al recuperarse de un
+  fotograma omitido.
+
+### Changed
+
+- Las escrituras al PTY se envían a un hilo dedicado con una cola acotada y la
+  salida pendiente se vacía también al cerrar la ventana.
+- El editor pega bloques de texto en una operación. La terminal actualiza
+  las filas modificadas directamente y agrupa las búsquedas de scrollback
+  durante ráfagas de salida y al escribir en el buscador.
+- Las búsquedas literales en el scrollback son más rápidas en filas ASCII
+  sin ajuste de línea, incluso cuando el prompt visible contiene Unicode.
+- El explorador calcula una sola vez la clave de ordenación de cada entrada.
+  Los panes en el mismo *worktree* comparten el cálculo del estado Git en
+  cada sondeo.
+- Se reutilizan los búferes de salida del PTY durante ráfagas prolongadas.
+
 ## 0.0.5 - 2026-11-30
 
 ### Added

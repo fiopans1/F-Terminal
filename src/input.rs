@@ -3,6 +3,18 @@ use winit::event::{ElementState, KeyEvent, MouseButton};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
+pub fn encode_paste(text: String, mode: TermMode) -> Vec<u8> {
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        bytes
+    } else {
+        text.into_bytes()
+    }
+}
+
 /// Translate a winit key event into the byte sequence expected by a terminal
 /// application (classic xterm encoding).
 ///
@@ -221,31 +233,66 @@ fn ctrl_byte(character: char) -> Option<u8> {
     }
 }
 
-/// Encode a mouse button event using the SGR protocol (mode 1006).
-pub fn encode_mouse_sgr(
-    button: MouseButton,
-    pressed: bool,
+#[derive(Clone, Copy)]
+pub enum MouseReport {
+    Press(MouseButton),
+    Release(MouseButton),
+    Motion(Option<MouseButton>),
+    Wheel { up: bool },
+}
+
+pub fn encode_mouse(
+    report: MouseReport,
     column: usize,
     row: usize,
     modifiers: ModifiersState,
-) -> Vec<u8> {
-    let mut code = match button {
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    let sgr = mode.contains(TermMode::SGR_MOUSE);
+    let code = match report {
+        MouseReport::Press(button) => mouse_button_code(button)?,
+        MouseReport::Release(button) if sgr => mouse_button_code(button)?,
+        MouseReport::Release(_) => 3,
+        MouseReport::Motion(Some(button)) => 32 + mouse_button_code(button)?,
+        MouseReport::Motion(None) => 35,
+        MouseReport::Wheel { up } => 64 + u16::from(!up),
+    } + mouse_modifier_bits(modifiers);
+    if sgr {
+        let final_byte = if matches!(report, MouseReport::Release(_)) {
+            'm'
+        } else {
+            'M'
+        };
+        return Some(format!("\x1b[<{code};{};{}{final_byte}", column + 1, row + 1).into_bytes());
+    }
+
+    let utf8 = mode.contains(TermMode::UTF8_MOUSE);
+    let limit = if utf8 { 2015 } else { 223 };
+    if column >= limit || row >= limit {
+        return None;
+    }
+
+    let mut bytes = b"\x1b[M".to_vec();
+    for value in [u32::from(code) + 32, column as u32 + 33, row as u32 + 33] {
+        if utf8 {
+            let mut buffer = [0; 4];
+            bytes.extend_from_slice(char::from_u32(value)?.encode_utf8(&mut buffer).as_bytes());
+        } else {
+            bytes.push(u8::try_from(value).ok()?);
+        }
+    }
+    Some(bytes)
+}
+
+fn mouse_button_code(button: MouseButton) -> Option<u16> {
+    Some(match button {
         MouseButton::Left => 0,
         MouseButton::Middle => 1,
         MouseButton::Right => 2,
-        MouseButton::Back => 3,
-        MouseButton::Forward => 4,
+        MouseButton::Back => 128,
+        MouseButton::Forward => 129,
         MouseButton::Other(other) => 8 + (other & 0x0f),
-    };
-    code += mouse_modifier_bits(modifiers);
-    let final_byte = if pressed { 'M' } else { 'm' };
-    format!("\x1b[<{code};{};{}{final_byte}", column + 1, row + 1).into_bytes()
-}
-
-/// Encode a wheel event using the SGR protocol.
-pub fn encode_wheel_sgr(up: bool, column: usize, row: usize, modifiers: ModifiersState) -> Vec<u8> {
-    let code = 64 + u16::from(!up) + mouse_modifier_bits(modifiers);
-    format!("\x1b[<{code};{};{}M", column + 1, row + 1).into_bytes()
+    })
 }
 
 fn mouse_modifier_bits(modifiers: ModifiersState) -> u16 {

@@ -85,6 +85,24 @@ impl ShellCatalog {
         self.profiles.iter().find(|profile| profile.id == id)
     }
 
+    pub fn restore_profile(&mut self, id: &str) -> bool {
+        if self.get(id).is_some() {
+            return true;
+        }
+        // A named WSL profile can be launched before the distro list arrives.
+        let Some(distro) = id
+            .strip_prefix("windows:wsl:")
+            .filter(|name| !name.is_empty())
+        else {
+            return false;
+        };
+        let Some(base) = self.get("windows:wsl") else {
+            return false;
+        };
+        self.profiles.push(base.wsl_distro(distro));
+        true
+    }
+
     /// Add profiles discovered after startup (for example WSL distributions),
     /// preserving the current default profile. Returns how many were added.
     pub fn merge_profiles(&mut self, profiles: Vec<TerminalProfile>) -> usize {
@@ -109,6 +127,22 @@ impl ShellCatalog {
     pub fn default_profile(&self) -> &TerminalProfile {
         self.get(&self.default_id)
             .unwrap_or_else(|| &self.profiles[0])
+    }
+}
+
+impl TerminalProfile {
+    fn wsl_distro(&self, distro: &str) -> Self {
+        Self {
+            id: format!("windows:wsl:{distro}"),
+            name: format!("{distro} (WSL)"),
+            short: self.short.clone(),
+            program: self.program.clone(),
+            args: vec!["-d".to_owned(), distro.to_owned()],
+            env: self.env.clone(),
+            cwd_mode: CwdMode::Wsl {
+                distro: Some(distro.to_owned()),
+            },
+        }
     }
 }
 

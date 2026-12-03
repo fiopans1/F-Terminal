@@ -77,16 +77,7 @@ pub fn detect(profiles: &mut Vec<TerminalProfile>, preferred: Option<&str>) {
     }
 
     if let Some(wsl) = wsl_exe() {
-        let env = wsl_env();
-        candidates.push(TerminalProfile {
-            id: "windows:wsl".to_owned(),
-            name: "WSL".to_owned(),
-            short: "WSL".to_owned(),
-            program: wsl.clone(),
-            args: Vec::new(),
-            env: env.clone(),
-            cwd_mode: CwdMode::Wsl { distro: None },
-        });
+        candidates.push(wsl_profile(wsl));
     }
 
     profiles.extend(candidates);
@@ -100,22 +91,23 @@ pub fn wsl_profiles() -> Vec<TerminalProfile> {
     let Some(wsl) = wsl_exe() else {
         return Vec::new();
     };
-    let env = wsl_env();
-
-    wsl_distros(&wsl)
+    let profile = wsl_profile(wsl);
+    wsl_distros(&profile.program)
         .into_iter()
-        .map(|distro| TerminalProfile {
-            id: format!("windows:wsl:{distro}"),
-            name: format!("{distro} (WSL)"),
-            short: "WSL".to_owned(),
-            program: wsl.clone(),
-            args: vec!["-d".to_owned(), distro.clone()],
-            env: env.clone(),
-            cwd_mode: CwdMode::Wsl {
-                distro: Some(distro),
-            },
-        })
+        .map(|distro| profile.wsl_distro(&distro))
         .collect()
+}
+
+fn wsl_profile(program: PathBuf) -> TerminalProfile {
+    TerminalProfile {
+        id: "windows:wsl".to_owned(),
+        name: "WSL".to_owned(),
+        short: "WSL".to_owned(),
+        program,
+        args: Vec::new(),
+        env: wsl_env(),
+        cwd_mode: CwdMode::Wsl { distro: None },
+    }
 }
 
 fn simple(id: &str, name: &str, short: &str, program: PathBuf, args: Vec<&str>) -> TerminalProfile {

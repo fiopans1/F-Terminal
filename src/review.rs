@@ -71,6 +71,14 @@ pub struct DiffLine {
 }
 
 #[derive(Clone, Debug)]
+struct DiffFileMeta {
+    path: String,
+    old_path: Option<String>,
+    status: FileStatus,
+    untracked: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct FileDiff {
     pub path: String,
     pub old_path: Option<String>,
@@ -252,32 +260,43 @@ pub fn load_detail(
     summary: &ReviewSummary,
     tokens: &ForgeTokens,
 ) -> Result<ReviewDetail> {
-    let mut untracked_paths_found = Vec::new();
+    let mut metadata = Vec::new();
     let mut diff = match &summary.kind {
         ReviewKind::Working => {
-            let tracked =
-                git(repo, &["diff", "--no-color", "--no-ext-diff", "HEAD"]).unwrap_or_default();
-            let (untracked, untracked_paths) = untracked_diff(repo)?;
-            untracked_paths_found = untracked_paths;
+            let base = crate::git::working_diff_base(repo)?;
+            metadata = diff_metadata(repo, &["diff", "--raw", "-z", "--no-ext-diff", &base, "--"])?;
+            let tracked = git(repo, &["diff", "--no-color", "--no-ext-diff", &base, "--"])?;
+            let (untracked, untracked_meta) = untracked_diff(repo)?;
+            metadata.extend(untracked_meta);
             let mut combined = tracked;
             combined.push_str(&untracked);
             combined
         }
         ReviewKind::Branch { base } => {
             let range = format!("{base}...HEAD");
+            metadata = diff_metadata(
+                repo,
+                &["diff", "--raw", "-z", "--no-ext-diff", &range, "--"],
+            )?;
             git(repo, &["diff", "--no-color", "--no-ext-diff", &range])?
         }
-        ReviewKind::Commit { hash } => git(
-            repo,
-            &[
-                "show",
-                "--no-color",
-                "--no-ext-diff",
-                "--format=",
-                "--patch",
-                hash,
-            ],
-        )?,
+        ReviewKind::Commit { hash } => {
+            metadata = diff_metadata(
+                repo,
+                &["show", "--raw", "-z", "--no-ext-diff", "--format=", hash],
+            )?;
+            git(
+                repo,
+                &[
+                    "show",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--format=",
+                    "--patch",
+                    hash,
+                ],
+            )?
+        }
         ReviewKind::RemoteChange { forge, id } => {
             forge::load_change_diff(repo, *forge, *id, tokens)?
         }
@@ -301,11 +320,7 @@ pub fn load_detail(
         diff.push_str("... diff truncated ...\n");
     }
 
-    let mut detail = parse_diff(&diff, summary.clone());
-    for file in &mut detail.files {
-        file.untracked = untracked_paths_found.iter().any(|path| path == &file.path);
-    }
-    Ok(detail)
+    Ok(parse_diff_with_metadata(&diff, summary.clone(), metadata))
 }
 
 fn repository_root(start: &Path) -> Result<PathBuf> {
@@ -346,7 +361,11 @@ fn load_reviews(repo: &Path) -> Result<Vec<ReviewSummary>> {
             .lines()
             .filter(|line| line.starts_with("?? "))
             .count();
-        let stat = git(repo, &["diff", "--shortstat", "HEAD"]).unwrap_or_default();
+        let stat = git(
+            repo,
+            &["diff", "--shortstat", &crate::git::working_diff_base(repo)?],
+        )
+        .unwrap_or_default();
         let stat = stat.trim();
         let subtitle = match (stat.is_empty(), untracked) {
             (false, 0) => stat.to_owned(),
@@ -427,16 +446,21 @@ fn default_base(repo: &Path) -> Option<String> {
     None
 }
 
-fn untracked_diff(repo: &Path) -> Result<(String, Vec<String>)> {
-    let status = git(repo, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+fn untracked_diff(repo: &Path) -> Result<(String, Vec<DiffFileMeta>)> {
+    let status = git(
+        repo,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
     let mut diff = String::new();
-    let mut paths = Vec::new();
+    let mut metadata = Vec::new();
 
-    for line in status.lines() {
-        let Some(path) = line.strip_prefix("?? ") else {
+    for record in status.split('\0') {
+        let Some(path) = record.strip_prefix("?? ") else {
             continue;
         };
-        paths.push(path.to_owned());
+        if path.is_empty() {
+            continue;
+        }
         let file = repo.join(path);
         let Ok(file) = fs::File::open(&file) else {
             continue;
@@ -452,6 +476,12 @@ fn untracked_diff(repo: &Path) -> Result<(String, Vec<String>)> {
             diff.push_str(&format!(
                 "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+[untracked file omitted]\n"
             ));
+            metadata.push(DiffFileMeta {
+                path: path.to_owned(),
+                old_path: None,
+                status: FileStatus::Added,
+                untracked: true,
+            });
             continue;
         }
 
@@ -472,18 +502,114 @@ fn untracked_diff(repo: &Path) -> Result<(String, Vec<String>)> {
             diff.push_str(line);
             diff.push('\n');
         }
+        metadata.push(DiffFileMeta {
+            path: path.to_owned(),
+            old_path: None,
+            status: FileStatus::Added,
+            untracked: true,
+        });
     }
 
-    Ok((diff, paths))
+    Ok((diff, metadata))
 }
 
+fn diff_metadata(repo: &Path, args: &[&str]) -> Result<Vec<DiffFileMeta>> {
+    Ok(parse_raw_metadata(&git(repo, args)?))
+}
+
+fn parse_raw_metadata(raw: &str) -> Vec<DiffFileMeta> {
+    let mut fields = raw.split('\0');
+    let mut metadata = Vec::new();
+
+    while let Some(record) = fields.next() {
+        let record = record.strip_prefix('\n').unwrap_or(record);
+        let Some(header) = record.strip_prefix(':') else {
+            continue;
+        };
+        let mut parts = header.split(' ');
+        let _old_mode = parts.next();
+        let _new_mode = parts.next();
+        let _old_sha = parts.next();
+        let _new_sha = parts.next();
+        let status = parts.next().unwrap_or("M");
+        let code = status.as_bytes().first().copied().unwrap_or(b'M');
+
+        let (old_path, path) = match code {
+            b'R' | b'C' => (
+                Some(fields.next().unwrap_or_default().to_owned()),
+                fields.next().unwrap_or_default().to_owned(),
+            ),
+            _ => (None, fields.next().unwrap_or_default().to_owned()),
+        };
+        if path.is_empty() {
+            continue;
+        }
+
+        metadata.push(DiffFileMeta {
+            path,
+            old_path,
+            status: match code {
+                b'A' => FileStatus::Added,
+                b'D' => FileStatus::Deleted,
+                b'R' | b'C' => FileStatus::Renamed,
+                _ => FileStatus::Modified,
+            },
+            untracked: false,
+        });
+    }
+
+    metadata
+}
+
+fn diff_header_path(raw: &str) -> Option<String> {
+    let raw = raw.split('\t').next().unwrap_or(raw);
+    let raw = if let Some(quoted) = raw.strip_prefix('"').and_then(|raw| raw.strip_suffix('"')) {
+        unescape_quoted_path(quoted)
+    } else {
+        raw.to_owned()
+    };
+    (raw != "/dev/null" && !raw.is_empty()).then_some(raw)
+}
+
+fn unescape_quoted_path(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            output.push(character);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => output.push('\n'),
+            Some('t') => output.push('\t'),
+            Some('r') => output.push('\r'),
+            Some('\\') => output.push('\\'),
+            Some('"') => output.push('"'),
+            Some(other) => output.push(other),
+            None => output.push('\\'),
+        }
+    }
+    output
+}
+
+#[cfg(test)]
 fn parse_diff(diff: &str, summary: ReviewSummary) -> ReviewDetail {
+    parse_diff_with_metadata(diff, summary, Vec::new())
+}
+
+fn parse_diff_with_metadata(
+    diff: &str,
+    summary: ReviewSummary,
+    metadata: Vec<DiffFileMeta>,
+) -> ReviewDetail {
     let mut files: Vec<FileDiff> = Vec::new();
     let mut current: Option<FileDiff> = None;
+    let mut metadata = metadata.into_iter();
     let mut old_line = 0u32;
     let mut new_line = 0u32;
     let mut parsed_lines = 0usize;
     let mut truncated = false;
+    let mut current_has_metadata = false;
 
     for raw in diff.lines() {
         if parsed_lines >= MAX_DIFF_LINES {
@@ -496,23 +622,33 @@ fn parse_diff(diff: &str, summary: ReviewSummary) -> ReviewDetail {
                 files.push(file);
             }
 
-            let path = raw
-                .split_whitespace()
-                .last()
-                .map(|value| value.trim_start_matches("b/"))
-                .unwrap_or("file")
-                .to_owned();
+            let meta = metadata.next();
+            let has_metadata = meta.is_some();
+            let (path, old_path, status, untracked) = match meta {
+                Some(meta) => (meta.path, meta.old_path, meta.status, meta.untracked),
+                None => (
+                    raw.split_whitespace()
+                        .last()
+                        .and_then(|value| value.strip_prefix("b/").or(Some(value)))
+                        .unwrap_or("file")
+                        .to_owned(),
+                    None,
+                    FileStatus::Modified,
+                    false,
+                ),
+            };
 
             current = Some(FileDiff {
                 path,
-                old_path: None,
-                status: FileStatus::Modified,
+                old_path,
+                status,
                 additions: 0,
                 deletions: 0,
                 binary: false,
-                untracked: false,
+                untracked,
                 lines: Vec::new(),
             });
+            current_has_metadata = has_metadata;
             continue;
         }
 
@@ -531,6 +667,39 @@ fn parse_diff(diff: &str, summary: ReviewSummary) -> ReviewDetail {
                 new: None,
             });
             parsed_lines += 1;
+            continue;
+        }
+
+        if let Some(rest) = raw.strip_prefix("--- ") {
+            if !current_has_metadata && let Some(path) = diff_header_path(rest) {
+                let path = path.strip_prefix("a/").unwrap_or(&path).to_owned();
+                if path != file.path {
+                    file.old_path = Some(path);
+                }
+            }
+            continue;
+        }
+
+        if let Some(rest) = raw.strip_prefix("+++ ") {
+            if !current_has_metadata {
+                match diff_header_path(rest) {
+                    Some(path) => {
+                        let path = path.strip_prefix("b/").unwrap_or(&path).to_owned();
+                        if file.old_path.as_deref().is_some_and(|old| old != path) {
+                            file.status = FileStatus::Renamed;
+                        } else {
+                            file.old_path = None;
+                        }
+                        file.path = path;
+                    }
+                    None => {
+                        if let Some(old) = file.old_path.take() {
+                            file.path = old;
+                        }
+                        file.status = FileStatus::Deleted;
+                    }
+                }
+            }
             continue;
         }
 
@@ -556,14 +725,18 @@ fn parse_diff(diff: &str, summary: ReviewSummary) -> ReviewDetail {
         }
 
         if let Some(old_path) = raw.strip_prefix("rename from ") {
-            file.old_path = Some(old_path.to_owned());
-            file.status = FileStatus::Renamed;
+            if !current_has_metadata {
+                file.old_path = Some(old_path.to_owned());
+                file.status = FileStatus::Renamed;
+            }
             continue;
         }
 
         if let Some(new_path) = raw.strip_prefix("rename to ") {
-            file.path = new_path.to_owned();
-            file.status = FileStatus::Renamed;
+            if !current_has_metadata {
+                file.path = new_path.to_owned();
+                file.status = FileStatus::Renamed;
+            }
             continue;
         }
 
@@ -680,6 +853,14 @@ fn git_at(repo: &Path, args: &[&str]) -> Result<String> {
         .arg("color.ui=false")
         .arg("-c")
         .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("diff.mnemonicPrefix=false")
+        .arg("-c")
+        .arg("diff.noprefix=false")
+        .arg("-c")
+        .arg("diff.srcPrefix=a/")
+        .arg("-c")
+        .arg("diff.dstPrefix=b/")
         .arg("-C")
         .arg(repo)
         .args(args)

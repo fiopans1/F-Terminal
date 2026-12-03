@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::process::git_command;
 
@@ -11,32 +13,52 @@ pub struct GitStatus {
     pub deletions: usize,
 }
 
-/// Inspect the repository that contains `start`.
-///
-/// Returns `None` when the directory is not inside a Git repository or when
-/// Git is not available. The repository root and branch are resolved directly
-/// from `.git`, so a poll only spawns one process (the diff), or none at all
-/// outside a repository.
-pub fn inspect(start: &Path) -> Option<GitStatus> {
-    let start = if start.is_file() {
-        start.parent().unwrap_or(start)
-    } else {
-        start
-    };
+/// Share one status calculation per worktree during a polling round.
+/// Separate worktrees can still be inspected concurrently.
+#[derive(Default)]
+pub struct Poll {
+    worktrees: Mutex<HashMap<PathBuf, Arc<OnceLock<GitStatus>>>>,
+}
 
-    let root = repo_root(start)?;
-    let branch = branch_name(&root).unwrap_or_else(|| "HEAD".to_owned());
+impl Poll {
+    pub fn inspect(&self, start: &Path) -> Option<GitStatus> {
+        let start = if start.is_file() {
+            start.parent().unwrap_or(start)
+        } else {
+            start
+        };
+        let root = repo_root(start)?;
+        let status = match self.worktrees.lock() {
+            Ok(mut worktrees) => Arc::clone(worktrees.entry(root.clone()).or_default()),
+            // A poisoned cache must not make an otherwise valid repository
+            // look like a non-repository to the footer.
+            Err(_) => return Some(inspect_root(&root)),
+        };
+        Some(status.get_or_init(|| inspect_root(&root)).clone())
+    }
+}
 
-    let numstat = run_git(&root, &["diff", "--numstat", "HEAD"])
-        .or_else(|| run_git(&root, &["diff", "--numstat"]))
+fn inspect_root(root: &Path) -> GitStatus {
+    let branch = branch_name(root).unwrap_or_else(|| "HEAD".to_owned());
+
+    let numstat = run_git(root, &["diff", "--numstat", "HEAD", "--"])
+        .or_else(|| {
+            // An unborn branch needs an empty tree in the repository's hash
+            // format. Resolve it only if the usual diff cannot use HEAD.
+            if crate::git::head_exists(root) {
+                return None;
+            }
+            let base = crate::git::empty_tree(root).ok()?;
+            run_git(root, &["diff", "--numstat", &base, "--"])
+        })
         .unwrap_or_default();
     let (additions, deletions) = sum_numstat(&numstat);
 
-    Some(GitStatus {
+    GitStatus {
         branch,
         additions,
         deletions,
-    })
+    }
 }
 
 fn repo_root(start: &Path) -> Option<PathBuf> {

@@ -26,6 +26,7 @@
 | Open system file explorer | `Cmd+Shift+O` |
 | Save in the editor | `Cmd+S` |
 | Close editor | `Esc` or `Cmd+W` |
+| Choose an action in the unsaved-changes prompt | `Tab`, `←`, or `→`. `Enter` confirms and `Esc` cancels. |
 | Copy / paste | `Cmd+C` / `Cmd+V` |
 | Clear terminal | `Cmd+K` |
 | Increase / decrease / reset font size | `Cmd+=` / `Cmd+-` / `Cmd+0` |
@@ -54,6 +55,7 @@
 | Open system file explorer | `Ctrl+Shift+O` |
 | Save in the editor | `Ctrl+S` |
 | Close editor | `Esc` or `Ctrl+W` |
+| Choose an action in the unsaved-changes prompt | `Tab`, `←`, or `→`. `Enter` confirms and `Esc` cancels. |
 | Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V`, `Ctrl+Insert` / `Shift+Insert` |
 | Clear terminal | `Ctrl+Shift+K` |
 | Increase / decrease / reset font size | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |

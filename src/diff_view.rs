@@ -192,10 +192,7 @@ pub fn build_file_frame(
                     DiffLineKind::Meta => theme.diff_meta_text,
                     DiffLineKind::Context => theme.foreground,
                 };
-                row.runs.push(Run {
-                    range: 0..text.len(),
-                    color,
-                });
+                row.runs.push(Run::plain(0..text.len(), color));
                 row.text = text;
             }
         }

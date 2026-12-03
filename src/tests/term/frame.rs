@@ -32,6 +32,19 @@ fn ansi_colors_are_resolved() {
 }
 
 #[test]
+fn frame_preserves_ansi_font_weights_and_cell_decorations() {
+    let frame = frame_for("\x1b[1mA\x1b[0;3mB\x1b[0;4;9m界Z\x1b[0m_".as_bytes());
+    let row = &frame.rows[0];
+    assert_eq!(row.runs[0].font, Flags::BOLD);
+    assert_eq!(row.runs[1].font, Flags::ITALIC);
+    assert_eq!(row.runs[2].font, Flags::empty());
+    assert_eq!(row.decorations.len(), 2);
+    assert_eq!(row.decorations[0].kind, DecorationKind::Underline);
+    assert_eq!(row.decorations[1].kind, DecorationKind::Strike);
+    assert!(row.decorations.iter().all(|span| span.columns == (2..5)));
+}
+
+#[test]
 fn backgrounds_are_merged() {
     let frame = frame_for(b"\x1b[44mAB\x1b[0mC");
 
@@ -81,7 +94,7 @@ fn partial_row_update_matches_a_full_rebuild() {
     let mut frame = build(&term, &theme);
     term.reset_damage();
 
-    parser.advance(&mut term, b"\rX\nnext");
+    parser.advance(&mut term, b"\r\x1b[1;4mX\x1b[0m\n\x1b[3;9mnext");
     let damaged: Vec<usize> = match term.damage() {
         alacritty_terminal::term::TermDamage::Partial(lines) => {
             lines.map(|line| line.line).collect()

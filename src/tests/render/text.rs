@@ -81,11 +81,9 @@ fn test_frame(text: &str, theme: &Theme) -> Frame {
     Frame {
         rows: vec![Row {
             text: text.into(),
-            runs: vec![Run {
-                range: 0..text.len(),
-                color: theme.foreground,
-            }],
+            runs: vec![Run::plain(0..text.len(), theme.foreground)],
             backgrounds: vec![],
+            decorations: Vec::new(),
         }],
         cols: 10,
         cursor: None,
@@ -260,6 +258,7 @@ fn renders_glyphs_offscreen() {
                 dirty: true,
                 dirty_rows: None,
                 ghost: None,
+                text_occlusion: None,
             },
             PaneLayer {
                 id: 2,
@@ -268,6 +267,7 @@ fn renders_glyphs_offscreen() {
                 dirty: true,
                 dirty_rows: None,
                 ghost: None,
+                text_occlusion: None,
             },
         ],
         labels: vec![Label {
@@ -329,6 +329,46 @@ fn renders_glyphs_offscreen() {
 }
 
 #[test]
+fn reshapes_clean_rows_after_skipping_a_frame() {
+    let (device, queue) = test_device();
+    let config = Config::default();
+    let theme = Theme::tokyo_night();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut pipeline = TextPipeline::new_isolated(&device, &queue, format, 1.0, &config);
+    pipeline.update_viewport(&queue, 120, 40);
+    let old = test_frame("A", &theme);
+    let new = test_frame("Z", &theme);
+    let scene = |frame, dirty| Scene {
+        panes: vec![PaneLayer {
+            id: 1,
+            content: Rect::new(0.0, 0.0, 120.0, 40.0),
+            frame,
+            dirty,
+            dirty_rows: None,
+            ghost: None,
+            text_occlusion: None,
+        }],
+        labels: vec![],
+        quads: vec![],
+    };
+    let first_glyph = |pipeline: &TextPipeline| {
+        pipeline.pane_buffers[&1].rows[0]
+            .layout_runs()
+            .next()
+            .unwrap()
+            .glyphs[0]
+            .glyph_id
+    };
+
+    pipeline.prepare(&device, &queue, &scene(&old, true), &theme);
+    let old_glyph = first_glyph(&pipeline);
+    pipeline.invalidate_panes();
+    pipeline.prepare(&device, &queue, &scene(&new, false), &theme);
+
+    assert_ne!(first_glyph(&pipeline), old_glyph);
+}
+
+#[test]
 fn renders_color_emoji_with_fallback() {
     let (device, queue) = test_device();
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -352,6 +392,7 @@ fn renders_color_emoji_with_fallback() {
             dirty: true,
             dirty_rows: None,
             ghost: None,
+            text_occlusion: None,
         }],
         labels: vec![],
         quads: vec![],
@@ -401,6 +442,7 @@ fn shared_text_atlas_survives_alternating_window_renders() {
             dirty: true,
             dirty_rows: None,
             ghost: None,
+            text_occlusion: None,
         }],
         labels: vec![],
         quads: vec![],
@@ -413,6 +455,7 @@ fn shared_text_atlas_survives_alternating_window_renders() {
             dirty: true,
             dirty_rows: None,
             ghost: None,
+            text_occlusion: None,
         }],
         labels: vec![],
         quads: vec![],

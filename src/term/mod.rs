@@ -99,6 +99,107 @@ pub struct Terminal {
     scrollback_limit: usize,
 }
 
+pub struct SearchQuery {
+    regex: RegexSearch,
+    ascii_literal: Option<Box<str>>,
+}
+
+impl SearchQuery {
+    /// Search literally, ignoring case until the query contains an uppercase character.
+    pub fn new(query: &str) -> Option<Self> {
+        if query.is_empty() {
+            return None;
+        }
+        let regex = RegexSearch::new(&search_pattern(query)).ok()?;
+        Some(Self {
+            regex,
+            ascii_literal: query.is_ascii().then(|| query.into()),
+        })
+    }
+
+    fn matches<T>(
+        &mut self,
+        term: &Term<T>,
+        max_matches: usize,
+    ) -> Vec<std::ops::RangeInclusive<Point>> {
+        if max_matches == 0 {
+            return Vec::new();
+        }
+
+        // Alacritty can treat adjacent cells as a line break on two-column grids.
+        if term.columns() > 2
+            && let Some(needle) = self.ascii_literal.as_deref()
+            && let Some(matches) = Self::ascii_matches(term, needle, max_matches)
+        {
+            return matches;
+        }
+
+        let start = Point::new(term.topmost_line(), Column(0));
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        RegexIter::new(start, end, Direction::Right, term, &mut self.regex)
+            .take(max_matches)
+            .collect()
+    }
+
+    fn ascii_matches<T>(
+        term: &Term<T>,
+        needle: &str,
+        max_matches: usize,
+    ) -> Option<Vec<std::ops::RangeInclusive<Point>>> {
+        let fold_case = !needle.bytes().any(|byte| byte.is_ascii_uppercase());
+        let incompatible_flags = Flags::WRAPLINE
+            | Flags::WIDE_CHAR
+            | Flags::WIDE_CHAR_SPACER
+            | Flags::LEADING_WIDE_CHAR_SPACER;
+        let is_complex =
+            |cell: &Cell| !cell.c.is_ascii() || cell.flags.intersects(incompatible_flags);
+        let grid = term.grid();
+        let mut matches = Vec::new();
+        let mut row_text = String::with_capacity(term.columns());
+        let mut line = term.topmost_line();
+        while line <= term.bottommost_line() {
+            row_text.clear();
+            for cell in &grid[line] {
+                if is_complex(cell) {
+                    // A bounded RegexIter can report different ranges from the whole-grid matcher.
+                    return None;
+                }
+                row_text.push(cell.c);
+            }
+
+            // A match ending at the previous row's last cell needs a plain next row
+            // so the regex iterator can see the hard line break without skipping cells.
+            if matches.len() == max_matches {
+                break;
+            }
+
+            // Every byte maps to one column, including cells filled with spaces.
+            if fold_case {
+                row_text.make_ascii_lowercase();
+            }
+            matches.extend(
+                row_text
+                    .match_indices(needle)
+                    .take(max_matches - matches.len())
+                    .map(|(column, matched)| {
+                        let first = Point::new(line, Column(column));
+                        let last = Point::new(line, Column(column + matched.len() - 1));
+                        first..=last
+                    }),
+            );
+            if matches.len() == max_matches
+                && matches
+                    .last()
+                    .is_some_and(|range| range.end().column < term.last_column())
+            {
+                break;
+            }
+            line += 1;
+        }
+        Some(matches)
+    }
+}
+
 impl Terminal {
     pub fn new(size: GridSize, proxy: EventProxy, scrollback_lines: usize) -> Self {
         let scrollback_limit = scrollback_lines.max(1);
@@ -212,8 +313,10 @@ impl Terminal {
         self.term.scroll_display(scroll);
     }
 
-    pub fn scroll_to_point(&mut self, point: Point) {
+    pub fn scroll_to_point(&mut self, point: Point) -> bool {
+        let previous = self.display_offset();
         self.term.scroll_to_point(point);
+        self.display_offset() != previous
     }
 
     /// Find an OSC 8 hyperlink or a plain URL under a terminal cell.
@@ -221,27 +324,13 @@ impl Terminal {
         link_at_in_term(&self.term, point)
     }
 
-    /// Search the scrollback and visible screen for a literal, smart-case
-    /// query. Results are capped so a broad query cannot allocate forever.
+    /// Search the scrollback and visible screen, capping the result count.
     pub fn search_matches(
         &self,
-        query: &str,
+        query: &mut SearchQuery,
         max_matches: usize,
     ) -> Vec<std::ops::RangeInclusive<Point>> {
-        if query.is_empty() || max_matches == 0 {
-            return Vec::new();
-        }
-        // Smart case: an all-lowercase query ignores case, any uppercase
-        // character makes the search case-sensitive.
-        let pattern = search_pattern(query);
-        let Ok(mut regex) = RegexSearch::new(&pattern) else {
-            return Vec::new();
-        };
-        let start = Point::new(self.term.topmost_line(), Column(0));
-        let end = Point::new(self.term.bottommost_line(), self.term.last_column());
-        RegexIter::new(start, end, Direction::Right, &self.term, &mut regex)
-            .take(max_matches)
-            .collect()
+        query.matches(&self.term, max_matches)
     }
 
     pub fn frame(&self, theme: &Theme) -> Frame {

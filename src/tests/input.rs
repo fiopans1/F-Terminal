@@ -1,6 +1,66 @@
 use super::*;
 
 #[test]
+fn mouse_motion_and_release_use_sgr_button_codes() {
+    let mode = TermMode::SGR_MOUSE | TermMode::MOUSE_DRAG;
+    let modifiers = ModifiersState::CONTROL;
+    assert_eq!(
+        encode_mouse(
+            MouseReport::Motion(Some(MouseButton::Left)),
+            4,
+            7,
+            modifiers,
+            mode
+        )
+        .as_deref(),
+        Some(b"\x1b[<48;5;8M".as_slice())
+    );
+    assert_eq!(
+        encode_mouse(
+            MouseReport::Release(MouseButton::Left),
+            4,
+            7,
+            modifiers,
+            mode
+        )
+        .as_deref(),
+        Some(b"\x1b[<16;5;8m".as_slice())
+    );
+}
+
+#[test]
+fn extended_mouse_buttons_keep_their_sgr_codes() {
+    let mode = TermMode::SGR_MOUSE | TermMode::MOUSE_REPORT_CLICK;
+    assert_eq!(
+        encode_mouse(
+            MouseReport::Press(MouseButton::Other(1)),
+            0,
+            0,
+            ModifiersState::empty(),
+            mode
+        )
+        .as_deref(),
+        Some(b"\x1b[<9;1;1M".as_slice())
+    );
+}
+
+#[test]
+fn legacy_mouse_reports_respect_coordinate_encoding_limits() {
+    let modifiers = ModifiersState::empty();
+    let mode = TermMode::MOUSE_REPORT_CLICK;
+    let release = MouseReport::Release(MouseButton::Right);
+    assert_eq!(
+        encode_mouse(release, 222, 0, modifiers, mode).as_deref(),
+        Some(b"\x1b[M#\xff!".as_slice())
+    );
+    assert_eq!(encode_mouse(release, 223, 0, modifiers, mode), None);
+    assert_eq!(
+        encode_mouse(release, 223, 0, modifiers, mode | TermMode::UTF8_MOUSE).as_deref(),
+        Some(b"\x1b[M#\xc4\x80!".as_slice())
+    );
+}
+
+#[test]
 fn control_letters_map_to_c0_codes() {
     assert_eq!(ctrl_byte('a'), Some(0x01));
     assert_eq!(ctrl_byte('C'), Some(0x03));
