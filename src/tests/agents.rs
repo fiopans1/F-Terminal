@@ -233,3 +233,27 @@ fn aggregates_snapshot_telemetry_and_deduplicates_git_diff() {
     assert_eq!(snapshot.total_cpu_tenths(), 50);
     assert_eq!(snapshot.total_git_diff(), (13, 5));
 }
+
+#[test]
+fn recognizes_antigravity_and_discovers_custom_presets() {
+    assert_eq!(AgentKind::from_app("agy"), AgentKind::Antigravity);
+    assert_eq!(AgentKind::from_app("antigravity"), AgentKind::Antigravity);
+    assert_eq!(AgentKind::Antigravity.label(), "Antigravity");
+    assert_eq!(AgentKind::Antigravity.command_name(), Some("agy"));
+    assert_eq!(kind_from_binary("agy"), Some(AgentKind::Antigravity));
+
+    let mut presets = HashMap::new();
+    presets.insert(
+        "my-custom-agent".to_owned(),
+        crate::config::AgentPresetConfig {
+            command: "my-custom-agent-bin".to_owned(),
+            args: vec!["--fast".to_owned()],
+        },
+    );
+    let discovered = discover_installed_agents(&presets);
+    assert!(
+        discovered
+            .iter()
+            .any(|agent| agent.command == "my-custom-agent-bin")
+    );
+}

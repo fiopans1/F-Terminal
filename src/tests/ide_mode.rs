@@ -42,7 +42,7 @@ fn diff_comment_formats_with_and_without_line_number() {
 }
 
 #[test]
-fn compute_layout_places_sidebar_topbar_right_panel_and_task_rows() {
+fn compute_layout_places_sidebar_right_panel_and_task_rows() {
     let mut state = empty_state();
     state.store.insert(AgentTask {
         id: "task-1".into(),
@@ -55,20 +55,17 @@ fn compute_layout_places_sidebar_topbar_right_panel_and_task_rows() {
     });
 
     let layout = compute_layout(
-        Rect::new(0.0, 32.0, 260.0, 700.0),
-        Rect::new(260.0, 32.0, 1020.0, 40.0),
-        Some(Rect::new(900.0, 72.0, 380.0, 660.0)),
-        Rect::new(0.0, 0.0, 1280.0, 732.0),
+        Rect::new(0.0, 38.0, 240.0, 700.0),
+        Some(Rect::new(1000.0, 38.0, 280.0, 700.0)),
+        Rect::new(0.0, 0.0, 1280.0, 764.0),
         &state,
-        &AgentSnapshot::default(),
+        &HashMap::new(),
         &[],
         1.0,
     );
 
     assert_eq!(layout.task_rows.len(), 1);
     assert_eq!(layout.task_rows[0].task_id, "task-1");
-    assert!(layout.btn_exit.right() <= layout.topbar.right());
-    assert!(layout.btn_yes.x >= layout.topbar.x);
     assert!(layout.right_panel.is_some());
     assert!(layout.right_body.height > 100.0);
 }
@@ -90,12 +87,11 @@ fn modal_defaults_to_direct_folder_and_cycles_all_three_fields() {
     ];
     state.new_task.open_for(
         PathBuf::from("/tmp/repo"),
-        Some((PathBuf::from("/tmp/repo"), "main".into())),
+        Some("main".into()),
         agents,
         "codex",
     );
     assert_eq!(state.new_task.agent_kind(), AgentKind::Codex);
-    // Worktree is strictly optional (defaults to Folder direct mode).
     assert!(!state.new_task.use_worktree);
     assert!(state.new_task.is_git_repo);
 

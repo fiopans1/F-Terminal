@@ -1,5 +1,4 @@
 use super::*;
-use crate::agents::{AgentId, AgentSource, AgentState};
 
 fn sample_task(id: &str, wt: PathBuf, pane: Option<PaneId>) -> AgentTask {
     AgentTask {
@@ -17,7 +16,6 @@ fn sample_task(id: &str, wt: PathBuf, pane: Option<PaneId>) -> AgentTask {
         created_at: 1_700_000_000,
         updated_at: 1_700_000_000,
         pane_id: pane,
-        aux_pane_id: None,
     }
 }
 
@@ -48,48 +46,4 @@ fn save_and_load_round_trip_and_reconciles_missing_worktrees() {
     assert_eq!(loaded.active_task_id.as_deref(), Some("t-ok"));
 
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn matches_agent_row_by_pane_then_worktree_cwd() {
-    let wt = PathBuf::from("/tmp/worktrees/repo/fix-login");
-    let task_with_pane = sample_task("t1", wt.clone(), Some(PaneId(42)));
-    let task_without_pane = sample_task("t2", wt.clone(), None);
-
-    let row = AgentRow {
-        id: AgentId::Terminal {
-            pane: PaneId(42),
-            record: String::new(),
-        },
-        kind: AgentKind::ClaudeCode,
-        state: AgentState::Working,
-        message: Some("Editing auth.rs".into()),
-        title: None,
-        cwd: Some(wt.join("src")),
-        pane: Some(PaneId(42)),
-        tab_title: None,
-        pane_label: None,
-        pid: Some(1234),
-        started: 0,
-        progress: None,
-        source: AgentSource::Protocol,
-        subagents: Vec::new(),
-        seen: false,
-        memory_bytes: None,
-        cpu_tenths: None,
-        child_processes: 0,
-        command: None,
-        git_branch: Some("agent/fix-login".into()),
-        git_diff: Some((10, 2)),
-        last_output: None,
-        preview_lines: Vec::new(),
-    };
-
-    let snapshot = AgentSnapshot {
-        rows: vec![row],
-        generated: None,
-    };
-
-    assert!(match_agent_row(&task_with_pane, &snapshot).is_some());
-    assert!(match_agent_row(&task_without_pane, &snapshot).is_some());
 }

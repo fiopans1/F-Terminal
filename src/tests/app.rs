@@ -1,5 +1,6 @@
 use super::*;
 use crate::review::{DiffLineKind, FileStatus};
+use crate::term::frame::Cursor;
 
 #[test]
 fn title_bar_controls_fit_without_overlaps() {

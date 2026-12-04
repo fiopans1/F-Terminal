@@ -67,6 +67,44 @@ pub fn spawn_worker(proxy: EventLoopProxy<UserEvent>) -> Option<Sender<Highlight
         .map(|_| sender)
 }
 
+/// Request sent by `IdeWindow` to syntax-highlight an editor tab off the UI thread.
+pub struct IdeHighlightRequest {
+    pub path: PathBuf,
+    pub revision: u64,
+    pub lines: Vec<String>,
+}
+
+/// Spawn a dedicated syntax highlighting worker for `IdeWindow`.
+pub fn spawn_ide_worker(proxy: EventLoopProxy<UserEvent>) -> Option<Sender<IdeHighlightRequest>> {
+    let (sender, receiver) = mpsc::channel::<IdeHighlightRequest>();
+
+    thread::Builder::new()
+        .name("ide-syntax-highlighter".into())
+        .spawn(move || {
+            let mut highlighter: Option<Highlighter> = None;
+
+            while let Ok(mut request) = receiver.recv() {
+                while let Ok(newer) = receiver.try_recv() {
+                    request = newer;
+                }
+                let highlighter = highlighter.get_or_insert_with(Highlighter::new);
+                let spans = highlighter.highlight(&request.path, &request.lines);
+                if proxy
+                    .send_event(UserEvent::IdeHighlight {
+                        path: request.path,
+                        revision: request.revision,
+                        spans,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .ok()
+        .map(|_| sender)
+}
+
 /// TextMate grammars via syntect, the same family of grammars VS Code uses.
 pub struct Highlighter {
     syntax_set: SyntaxSet,

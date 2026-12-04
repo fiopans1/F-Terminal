@@ -7,6 +7,11 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 
 use crate::highlight::StyledSpan;
+use crate::layout::Rect;
+use crate::render::CellMetrics;
+use crate::render::quads::Quad;
+use crate::term::color::{Theme, to_linear};
+use crate::term::frame::{Cursor, CursorShapeKind, Frame, Row, Run};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UNDO_OPS: usize = 512;
@@ -1110,6 +1115,210 @@ impl Editor {
             }
         }
         Pos::new(pos.row, (pos.col + moved).min(len))
+    }
+
+    /// Number of digits needed for the line-number gutter (minimum 3).
+    pub fn gutter_digits(&self) -> usize {
+        self.lines.len().max(1).to_string().len().max(3)
+    }
+
+    /// Build the line-number gutter frame for this editor.
+    pub fn build_gutter_frame(
+        &self,
+        gutter: Rect,
+        digits: usize,
+        metrics: CellMetrics,
+        theme: &Theme,
+    ) -> Frame {
+        let rows = (gutter.height / metrics.height).floor().max(1.0) as usize;
+        let total_lines = self.lines.len();
+        let mut frame_rows = Vec::with_capacity(rows);
+
+        for index in 0..rows {
+            let mut row = Row::default();
+            let line_index = self.scroll_row + index;
+            if line_index < total_lines {
+                let text = format!("{:>width$}", line_index + 1, width = digits);
+                let color = if line_index == self.cursor_row {
+                    theme.foreground
+                } else {
+                    theme.sidebar_text_dim
+                };
+                row.runs.push(Run::plain(0..text.len(), color));
+                row.text = text;
+            }
+            frame_rows.push(row);
+        }
+
+        Frame {
+            rows: frame_rows,
+            cols: digits,
+            cursor: None,
+            background: theme.background,
+        }
+    }
+
+    /// Beam cursor position relative to the visible viewport, if inside bounds.
+    pub fn cursor_in_viewport(&self, rows: usize, cols: usize) -> Option<Cursor> {
+        if self.cursor_row >= self.scroll_row
+            && self.cursor_row < self.scroll_row + rows
+            && self.cursor_col >= self.scroll_col
+            && self.cursor_col < self.scroll_col + cols
+        {
+            Some(Cursor {
+                row: self.cursor_row - self.scroll_row,
+                col: self.cursor_col - self.scroll_col,
+                shape: CursorShapeKind::Beam,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Build the syntax-highlighted editor text frame for `text` area.
+    pub fn build_frame(
+        &self,
+        text_rect: Rect,
+        metrics: CellMetrics,
+        theme: &Theme,
+        show_cursor: bool,
+    ) -> Frame {
+        let cols = (text_rect.width / metrics.width).floor().max(1.0) as usize;
+        let rows = (text_rect.height / metrics.height).floor().max(1.0) as usize;
+
+        let mut frame_rows = Vec::with_capacity(rows);
+        for index in 0..rows {
+            let mut row = Row::default();
+            let line_index = self.scroll_row + index;
+            if let Some(line) = self.lines.get(line_index) {
+                let start_byte = Self::char_to_byte(line, self.scroll_col);
+                let visible = &line[start_byte..];
+                let text: String = visible.chars().take(cols).collect();
+                let end_byte = start_byte + text.len();
+
+                if !text.is_empty() {
+                    let mut covered = 0usize;
+                    if let Some(spans) = self.highlight.get(line_index) {
+                        for span in spans {
+                            let start = span.range.start.max(start_byte);
+                            let end = span.range.end.min(end_byte);
+                            if start >= end {
+                                continue;
+                            }
+                            let local_start = start - start_byte;
+                            let local_end = end - start_byte;
+                            if local_start < covered
+                                || !text.is_char_boundary(local_start)
+                                || !text.is_char_boundary(local_end)
+                            {
+                                continue;
+                            }
+                            if local_start > covered {
+                                row.runs
+                                    .push(Run::plain(covered..local_start, theme.foreground));
+                            }
+                            row.runs
+                                .push(Run::plain(local_start..local_end, span.color));
+                            covered = local_end;
+                        }
+                    }
+
+                    if covered < text.len() {
+                        row.runs
+                            .push(Run::plain(covered..text.len(), theme.foreground));
+                    }
+
+                    row.text = text;
+                }
+            }
+            frame_rows.push(row);
+        }
+
+        let cursor = if show_cursor
+            && self.cursor_row >= self.scroll_row
+            && self.cursor_row < self.scroll_row + rows
+            && self.cursor_col >= self.scroll_col
+            && self.cursor_col < self.scroll_col + cols
+        {
+            Some(Cursor {
+                row: self.cursor_row - self.scroll_row,
+                col: self.cursor_col - self.scroll_col,
+                shape: CursorShapeKind::Beam,
+            })
+        } else {
+            None
+        };
+
+        Frame {
+            rows: frame_rows,
+            cols,
+            cursor,
+            background: theme.background,
+        }
+    }
+
+    /// Push selection highlight and subtle active-line quads for the visible editor viewport.
+    pub fn push_overlay_quads(
+        &self,
+        content: Rect,
+        row_band: Rect,
+        frame: &Frame,
+        metrics: CellMetrics,
+        theme: &Theme,
+        quads: &mut Vec<Quad>,
+    ) {
+        let visible_rows = frame.rows.len();
+        let visible_cols = frame.cols;
+        if self.cursor_row >= self.scroll_row && self.cursor_row < self.scroll_row + visible_rows {
+            let y = content.y + (self.cursor_row - self.scroll_row) as f32 * metrics.height;
+            quads.push(Quad::new(
+                row_band.x,
+                y,
+                row_band.width,
+                metrics.height,
+                to_linear(theme.sidebar_hover, 0.35),
+            ));
+        }
+
+        let Some((start, end)) = self.selection_range() else {
+            return;
+        };
+        let selection_color = to_linear(theme.selection, 1.0);
+        for row_index in 0..visible_rows {
+            let line_index = self.scroll_row + row_index;
+            if line_index < start.row || line_index > end.row {
+                continue;
+            }
+            let line_len = self
+                .lines
+                .get(line_index)
+                .map_or(0, |line| line.chars().count());
+            let sel_start = if line_index == start.row {
+                start.col
+            } else {
+                0
+            };
+            let sel_end = if line_index == end.row {
+                end.col
+            } else {
+                line_len + 1
+            };
+            if sel_end <= self.scroll_col {
+                continue;
+            }
+            let vis_start = sel_start.saturating_sub(self.scroll_col);
+            let vis_end = sel_end.saturating_sub(self.scroll_col).min(visible_cols);
+            if vis_end <= vis_start {
+                continue;
+            }
+            quads.push(Quad::new(
+                content.x + vis_start as f32 * metrics.width,
+                content.y + row_index as f32 * metrics.height,
+                (vis_end - vis_start) as f32 * metrics.width,
+                metrics.height,
+                selection_color,
+            ));
+        }
     }
 }
 

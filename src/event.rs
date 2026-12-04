@@ -72,6 +72,12 @@ pub enum UserEvent {
         generation: u64,
         result: Result<ReviewDetail, String>,
     },
+    /// Syntax highlighting result for an editor tab in the Agent IDE window.
+    IdeHighlight {
+        path: PathBuf,
+        revision: u64,
+        spans: Vec<Vec<StyledSpan>>,
+    },
     /// Result of creating an isolated worktree task in the background.
     AgentTaskCreated { result: Result<AgentTask, String> },
     /// Result of deleting a task worktree in the background.

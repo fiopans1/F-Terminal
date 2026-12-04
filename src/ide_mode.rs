@@ -1,21 +1,18 @@
-//! Agent IDE Mode: Orca-style workspace integrated directly into F-Terminal's
-//! main window.
-//!
-//! Layout:
-//! `[ Left: Tasks Sidebar ] | [ Center: Live Agent PTY (+ Aux Shell) ] | [ Right: IDE Panel (Files / Changes / Git) ]`
+//! Agent IDE state, sidebars, modals, and hit-testing used by `IdeWindow`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
-use crate::agents::{AgentKind, AgentRow, AgentSnapshot, AgentState, InstalledAgent};
+use crate::agents::{AgentKind, AgentState, InstalledAgent};
 use crate::explorer::FileRow;
 use crate::git::worktree::MergeStrategy;
 use crate::layout::Rect;
 use crate::render::quads::Quad;
 use crate::render::scene::Label;
-use crate::tasks::{AgentTask, TaskStatus, TaskStore, match_agent_row};
+use crate::tasks::{AgentTask, TaskStatus, TaskStore};
 use crate::term::color::{Rgb, Theme, to_linear};
 use crate::ui::{self, ButtonKind, ButtonSpec, Tokens};
 
@@ -56,20 +53,20 @@ impl TaskFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Attention => "Attention",
+            Self::Attention => "Attn",
             Self::Active => "Active",
             Self::Done => "Done",
         }
     }
 
-    pub fn matches(self, task: &AgentTask, row: Option<&AgentRow>) -> bool {
+    pub fn matches(self, task: &AgentTask, live_state: Option<&AgentState>) -> bool {
         match self {
             Self::All => true,
-            Self::Attention => row.is_some_and(|r| r.state.needs_attention() && !r.seen),
+            Self::Attention => live_state.is_some_and(AgentState::needs_attention),
             Self::Active => task.status == TaskStatus::Active,
             Self::Done => {
                 matches!(task.status, TaskStatus::ReadyForReview | TaskStatus::Merged)
-                    || row.is_some_and(|r| r.state.is_finished())
+                    || live_state.is_some_and(AgentState::is_finished)
             }
         }
     }
@@ -87,7 +84,6 @@ pub struct NewTaskModal {
     pub open: bool,
     pub directory: String,
     pub is_git_repo: bool,
-    pub repo_root: PathBuf,
     pub base_branch: String,
     pub title: String,
     pub prompt: String,
@@ -104,7 +100,6 @@ impl Default for NewTaskModal {
             open: false,
             directory: String::new(),
             is_git_repo: false,
-            repo_root: PathBuf::new(),
             base_branch: "main".to_owned(),
             title: String::new(),
             prompt: String::new(),
@@ -124,31 +119,28 @@ impl NewTaskModal {
 
     pub fn agent_kind(&self) -> AgentKind {
         self.selected_agent()
-            .map(|a| a.kind.clone())
+            .map(|agent| agent.kind.clone())
             .unwrap_or(AgentKind::ClaudeCode)
     }
 
     pub fn open_for(
         &mut self,
         cwd: PathBuf,
-        git_repo: Option<(PathBuf, String)>,
+        git_branch: Option<String>,
         available_agents: Vec<InstalledAgent>,
         default_agent: &str,
     ) {
         self.open = true;
         self.directory = cwd.to_string_lossy().into_owned();
-        if let Some((root, branch)) = git_repo {
+        if let Some(branch) = git_branch {
             self.is_git_repo = true;
-            self.repo_root = root;
             self.base_branch = branch;
         } else {
             self.is_git_repo = false;
-            self.repo_root = cwd;
-            self.base_branch = String::new();
+            self.base_branch.clear();
         }
         self.title.clear();
         self.prompt.clear();
-        // Worktrees are strictly opt-in so users can also run an agent directly in a folder.
         self.use_worktree = false;
         self.active_field = NewTaskField::Title;
         self.agent_dropdown_open = false;
@@ -214,7 +206,7 @@ pub struct IdeNotice {
     pub at: Instant,
 }
 
-/// All UI state for the integrated Agent IDE perspective.
+/// UI state shared by `IdeWindow`'s sidebars and modals.
 pub struct AgentIdeState {
     pub store: TaskStore,
     pub filter: TaskFilter,
@@ -255,14 +247,14 @@ impl AgentIdeState {
         self.store.get(id)
     }
 
-    pub fn filtered_tasks<'a>(&'a self, snapshot: &AgentSnapshot) -> Vec<&'a AgentTask> {
+    pub fn filtered_tasks<'a>(
+        &'a self,
+        live_states: &HashMap<String, AgentState>,
+    ) -> Vec<&'a AgentTask> {
         self.store
             .tasks
             .iter()
-            .filter(|task| {
-                let row = match_agent_row(task, snapshot);
-                self.filter.matches(task, row)
-            })
+            .filter(|task| self.filter.matches(task, live_states.get(&task.id)))
             .collect()
     }
 
@@ -304,13 +296,6 @@ pub struct IdeLayout {
     pub new_task_btn: Rect,
     pub filter_tabs: [Rect; 4],
     pub task_rows: Vec<IdeTaskRowHit>,
-    pub topbar: Rect,
-    pub btn_yes: Rect,
-    pub btn_enter: Rect,
-    pub btn_ctrl_c: Rect,
-    pub btn_aux_shell: Rect,
-    pub btn_inspector: Rect,
-    pub btn_exit: Rect,
     // Right IDE Inspector Panel
     pub right_panel: Option<Rect>,
     pub right_tab_bar: Rect,
@@ -320,7 +305,6 @@ pub struct IdeLayout {
     pub right_file_rows: Vec<IdeFileRowHit>,
     pub right_btn_ask_diff: Rect,
     pub right_btn_refresh_diff: Rect,
-    pub right_btn_back_files: Rect,
     pub right_btn_commit: Rect,
     pub right_btn_pr: Rect,
     pub right_btn_merge: Rect,
@@ -351,14 +335,8 @@ pub enum IdeAction {
     SubmitNewTask,
     CloseModals,
     SetFilter(TaskFilter),
-    QuickYes,
-    QuickEnter,
-    QuickCtrlC,
-    ToggleAuxShell,
-    ToggleRightPanel,
     SetRightTab(IdeRightTab),
     ClickExplorerRow(usize),
-    CloseIdeEditor,
     RefreshDiff,
     OpenDiffComment,
     SubmitDiffComment(String),
@@ -368,24 +346,21 @@ pub enum IdeAction {
     SubmitMerge(MergeStrategy),
     OpenCodeReviewWindow,
     OpenGitManagerWindow,
-    ExitIdeMode,
 }
 
-/// Compute geometry for the IDE sidebar, topbar, right inspector panel, and active modal.
+/// Compute geometry for the left task sidebar, right inspector panel, and active modal.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_layout(
     sidebar_area: Rect,
-    topbar_area: Rect,
     right_panel_area: Option<Rect>,
     window_rect: Rect,
     state: &AgentIdeState,
-    snapshot: &AgentSnapshot,
+    live_states: &HashMap<String, AgentState>,
     explorer_rows: &[FileRow],
     scale: f32,
 ) -> IdeLayout {
     let mut layout = IdeLayout {
         sidebar: sidebar_area,
-        topbar: topbar_area,
         right_panel: right_panel_area,
         ..IdeLayout::default()
     };
@@ -394,7 +369,7 @@ pub fn compute_layout(
     let btn_h = ui::px(30.0, scale);
     let mut y = sidebar_area.y + pad;
 
-    // "+ New Task" button
+    // "+ New Agent" button
     layout.new_task_btn = Rect::new(
         sidebar_area.x + pad,
         y,
@@ -421,7 +396,7 @@ pub fn compute_layout(
     let row_h = ui::px(58.0, scale);
     let row_gap = ui::px(6.0, scale);
     let del_size = ui::px(20.0, scale);
-    let tasks = state.filtered_tasks(snapshot);
+    let tasks = state.filtered_tasks(live_states);
     for task in tasks.into_iter().skip(state.scroll) {
         if y + row_h > sidebar_area.bottom() - pad {
             break;
@@ -445,27 +420,6 @@ pub fn compute_layout(
         });
         y += row_h + row_gap;
     }
-
-    // Topbar buttons (clean, uncluttered)
-    let gap = ui::px(6.0, scale);
-    let th = ui::px(26.0, scale);
-    let ty = topbar_area.y + ((topbar_area.height - th) / 2.0).max(0.0);
-    let mut rx = topbar_area.right() - pad;
-
-    let mut place_right = |w_logical: f32| -> Rect {
-        let w = ui::px(w_logical, scale);
-        rx -= w;
-        let rect = Rect::new(rx.max(topbar_area.x), ty, w, th);
-        rx -= gap;
-        rect
-    };
-
-    layout.btn_exit = place_right(78.0);
-    layout.btn_inspector = place_right(82.0);
-    layout.btn_aux_shell = place_right(76.0);
-    layout.btn_ctrl_c = place_right(58.0);
-    layout.btn_enter = place_right(54.0);
-    layout.btn_yes = place_right(44.0);
 
     // Right IDE Inspector Panel layout
     if let Some(rp) = right_panel_area {
@@ -493,8 +447,6 @@ pub fn compute_layout(
         let sub_btn_y = layout.right_subbar.y + ((subbar_h - sub_btn_h) / 2.0).max(0.0);
         match state.right_tab {
             IdeRightTab::Files => {
-                layout.right_btn_back_files =
-                    Rect::new(rp.x + rpad, sub_btn_y, ui::px(94.0, scale), sub_btn_h);
                 let file_row_h = ui::px(24.0, scale);
                 let mut fy = layout.right_body.y + ui::px(6.0, scale);
                 for (idx, _) in explorer_rows.iter().enumerate().skip(state.files_scroll) {
@@ -610,7 +562,6 @@ pub fn compute_layout(
         }
         my = layout.modal_agent_dropdown.bottom() + ui::px(16.0, scale);
 
-        // Two explicit workspace mode buttons: Folder (direct) vs Git Worktree (isolated)
         let mode_w = ((inner_w - chip_gap) / 2.0).max(1.0);
         layout.modal_mode_folder = Rect::new(
             card.x + mpad,
@@ -732,26 +683,24 @@ fn quad_rounded(rect: Rect, color: [f32; 4], radius: f32) -> Quad {
     Quad::rounded(rect.x, rect.y, rect.width, rect.height, radius, color)
 }
 
-/// Draw the Agent IDE sidebar, topbar, and right-side IDE inspector panel.
+/// Draw the left task sidebar and right-side IDE inspector panel.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_chrome(
+pub fn draw_sidebars(
     quads: &mut Vec<Quad>,
     labels: &mut Vec<Label>,
     layout: &IdeLayout,
     state: &AgentIdeState,
-    snapshot: &AgentSnapshot,
+    live_states: &HashMap<String, AgentState>,
     explorer_rows: &[FileRow],
-    editor_open: bool,
     theme: &Theme,
     ui_font: f32,
     scale: f32,
     cursor: (f32, f32),
-    aux_open: bool,
 ) {
     let tokens = Tokens::new(ui_font, scale);
     let (cx, cy) = cursor;
 
-    // Sidebar background & right border
+    // Left sidebar background & right border
     quads.push(quad_solid(
         layout.sidebar,
         to_linear(theme.sidebar_background, 1.0),
@@ -766,7 +715,7 @@ pub fn draw_chrome(
         to_linear(theme.border, 1.0),
     ));
 
-    // "+ New Task" button
+    // "+ New Agent" button
     ui::button(
         quads,
         labels,
@@ -828,7 +777,7 @@ pub fn draw_chrome(
         let Some(task) = state.store.get(&hit.task_id) else {
             continue;
         };
-        let row = match_agent_row(task, snapshot);
+        let live_state = live_states.get(&task.id);
         let selected = state.store.active_task_id.as_deref() == Some(task.id.as_str());
         let hovered = hit.rect.contains(cx, cy);
         let bg = if selected {
@@ -855,8 +804,7 @@ pub fn draw_chrome(
             ));
         }
 
-        // Status indicator dot
-        let dot_color = state_color(row.map(|r| &r.state), theme);
+        let dot_color = state_color(live_state, theme);
         let dot_size = ui::px(8.0, scale);
         quads.push(quad_rounded(
             Rect::new(
@@ -880,20 +828,16 @@ pub fn draw_chrome(
             bold: selected,
         });
 
-        let state_label = row
-            .map(|r| r.state.label())
+        let state_label = live_state
+            .map(AgentState::label)
             .unwrap_or_else(|| task.status.label());
-        let diff_str = row
-            .and_then(|r| r.git_diff)
-            .map(|(a, d)| format!(" · +{a} -{d}"))
-            .unwrap_or_default();
         let loc_tag = if task.uses_worktree {
             format!("wt:{}", task.branch)
         } else {
             format!("dir:{}", task.repo_name())
         };
         labels.push(Label {
-            text: format!("{loc_tag} · {state_label}{diff_str}"),
+            text: format!("{loc_tag} · {state_label}"),
             x: hit.rect.x + ui::px(10.0, scale),
             y: hit.rect.y + ui::px(32.0, scale),
             width: (hit.rect.width - ui::px(20.0, scale)).max(1.0),
@@ -902,7 +846,6 @@ pub fn draw_chrome(
             bold: false,
         });
 
-        // Delete button
         let del_armed = state
             .delete_armed
             .as_ref()
@@ -939,114 +882,6 @@ pub fn draw_chrome(
         }
     }
 
-    // Topbar background & bottom border (only when a topbar area is provided)
-    if layout.topbar.width > 1.0 && layout.topbar.height > 1.0 {
-        quads.push(quad_solid(
-            layout.topbar,
-            to_linear(theme.sidebar_background, 1.0),
-        ));
-        quads.push(quad_solid(
-            Rect::new(
-                layout.topbar.x,
-                layout.topbar.bottom() - 1.0,
-                layout.topbar.width,
-                1.0,
-            ),
-            to_linear(theme.border, 1.0),
-        ));
-
-        let has_task = state.active_task().is_some();
-        let left_text = if let Some(notice) = state.active_notice() {
-            (
-                notice.text.clone(),
-                if notice.error {
-                    theme.ansi[1]
-                } else {
-                    theme.accent
-                },
-            )
-        } else if let Some(task) = state.active_task() {
-            let row = match_agent_row(task, snapshot);
-            let status = row
-                .map(|r| r.state.label())
-                .unwrap_or_else(|| task.status.label());
-            let mode_label = if task.uses_worktree {
-                format!("worktree {} → {}", task.branch, task.base_branch)
-            } else {
-                format!("folder {}", task.repo_name())
-            };
-            (
-                format!("{}  ·  {mode_label}  ·  {status}", task.title),
-                theme.foreground,
-            )
-        } else {
-            (
-                "Agent IDE — launch an agent in any folder or isolated Git worktree".to_owned(),
-                theme.sidebar_text_dim,
-            )
-        };
-
-        let left_max_w = (layout.btn_yes.x - layout.topbar.x - ui::px(18.0, scale)).max(40.0);
-        labels.push(Label {
-            text: left_text.0,
-            x: layout.topbar.x + ui::px(12.0, scale),
-            y: layout.topbar.y + ((layout.topbar.height - tokens.body) / 2.0).max(0.0),
-            width: left_max_w,
-            font_size: tokens.body,
-            color: left_text.1,
-            bold: true,
-        });
-
-        let buttons = [
-            (layout.btn_yes, "Yes", ButtonKind::Secondary, has_task),
-            (layout.btn_enter, "Enter", ButtonKind::Secondary, has_task),
-            (layout.btn_ctrl_c, "Ctrl+C", ButtonKind::Danger, has_task),
-            (
-                layout.btn_aux_shell,
-                if aux_open { "Hide Sh" } else { "Aux Sh" },
-                if aux_open {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                },
-                has_task,
-            ),
-            (
-                layout.btn_inspector,
-                if state.right_panel_open {
-                    "Panel ✓"
-                } else {
-                    "Panel"
-                },
-                if state.right_panel_open {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                },
-                true,
-            ),
-            (layout.btn_exit, "Terminal", ButtonKind::Ghost, true),
-        ];
-
-        for (rect, label, kind, enabled) in buttons {
-            ui::button(
-                quads,
-                labels,
-                ButtonSpec {
-                    rect,
-                    label,
-                    kind,
-                    enabled,
-                    hovered: rect.contains(cx, cy),
-                    focused: false,
-                },
-                theme,
-                tokens,
-            );
-        }
-    }
-
-    // Draw Right IDE Inspector Panel if open
     if let Some(rp) = layout.right_panel {
         draw_right_panel(
             quads,
@@ -1055,7 +890,6 @@ pub fn draw_chrome(
             layout,
             state,
             explorer_rows,
-            editor_open,
             theme,
             tokens,
             scale,
@@ -1072,7 +906,6 @@ fn draw_right_panel(
     layout: &IdeLayout,
     state: &AgentIdeState,
     explorer_rows: &[FileRow],
-    editor_open: bool,
     theme: &Theme,
     tokens: Tokens,
     scale: f32,
@@ -1081,14 +914,12 @@ fn draw_right_panel(
     let (cx, cy) = cursor;
     let rpad = ui::px(10.0, scale);
 
-    // Panel background & left border
     quads.push(quad_solid(rp, to_linear(theme.sidebar_background, 1.0)));
     quads.push(quad_solid(
         Rect::new(rp.x, rp.y, 1.0, rp.height),
         to_linear(theme.border, 1.0),
     ));
 
-    // Tab bar
     quads.push(quad_solid(
         Rect::new(
             layout.right_tab_bar.x,
@@ -1121,7 +952,6 @@ fn draw_right_panel(
         );
     }
 
-    // Subbar divider
     quads.push(quad_solid(
         Rect::new(
             layout.right_subbar.x,
@@ -1136,79 +966,62 @@ fn draw_right_panel(
 
     match state.right_tab {
         IdeRightTab::Files => {
-            if editor_open {
-                ui::button(
-                    quads,
-                    labels,
-                    ButtonSpec {
-                        rect: layout.right_btn_back_files,
-                        label: "← Files",
-                        kind: ButtonKind::Secondary,
-                        enabled: true,
-                        hovered: layout.right_btn_back_files.contains(cx, cy),
-                        focused: false,
-                    },
-                    theme,
-                    tokens,
-                );
-            } else {
-                let root_label = state
-                    .active_task()
-                    .map(|t| t.worktree_path.display().to_string())
-                    .unwrap_or_else(|| "Workspace files".to_owned());
+            let root_label = state
+                .active_task()
+                .map(|t| t.worktree_path.display().to_string())
+                .unwrap_or_else(|| "Workspace files".to_owned());
+            labels.push(Label {
+                text: root_label,
+                x: layout.right_subbar.x + rpad,
+                y: layout.right_subbar.y
+                    + ((layout.right_subbar.height - tokens.caption) / 2.0).max(0.0),
+                width: (layout.right_subbar.width - rpad * 2.0).max(1.0),
+                font_size: tokens.caption,
+                color: theme.sidebar_text_dim,
+                bold: false,
+            });
+
+            if layout.right_file_rows.is_empty() {
                 labels.push(Label {
-                    text: root_label,
-                    x: layout.right_subbar.x + rpad,
-                    y: layout.right_subbar.y
-                        + ((layout.right_subbar.height - tokens.caption) / 2.0).max(0.0),
-                    width: (layout.right_subbar.width - rpad * 2.0).max(1.0),
-                    font_size: tokens.caption,
+                    text: "No files loaded for this folder.".to_owned(),
+                    x: layout.right_body.x + rpad,
+                    y: layout.right_body.y + ui::px(14.0, scale),
+                    width: (layout.right_body.width - rpad * 2.0).max(1.0),
+                    font_size: tokens.small,
                     color: theme.sidebar_text_dim,
                     bold: false,
                 });
-
-                if layout.right_file_rows.is_empty() {
-                    labels.push(Label {
-                        text: "No files loaded for this folder.".to_owned(),
-                        x: layout.right_body.x + rpad,
-                        y: layout.right_body.y + ui::px(14.0, scale),
-                        width: (layout.right_body.width - rpad * 2.0).max(1.0),
-                        font_size: tokens.small,
-                        color: theme.sidebar_text_dim,
-                        bold: false,
-                    });
-                } else {
-                    for hit in &layout.right_file_rows {
-                        let Some(row) = explorer_rows.get(hit.index) else {
-                            continue;
-                        };
-                        if hit.rect.contains(cx, cy) {
-                            quads.push(quad_rounded(
-                                hit.rect,
-                                to_linear(theme.sidebar_hover, 1.0),
-                                ui::px(4.0, scale),
-                            ));
-                        }
-                        let indent = (row.depth as f32) * ui::px(14.0, scale);
-                        let prefix = if row.is_dir {
-                            if row.expanded { "▾ " } else { "▸ " }
-                        } else {
-                            "  "
-                        };
-                        labels.push(Label {
-                            text: format!("{prefix}{}", row.name),
-                            x: hit.rect.x + ui::px(6.0, scale) + indent,
-                            y: hit.rect.y + ((hit.rect.height - tokens.small) / 2.0).max(0.0),
-                            width: (hit.rect.width - indent - ui::px(12.0, scale)).max(1.0),
-                            font_size: tokens.small,
-                            color: if row.is_dir {
-                                theme.foreground
-                            } else {
-                                theme.sidebar_text
-                            },
-                            bold: row.is_dir,
-                        });
+            } else {
+                for hit in &layout.right_file_rows {
+                    let Some(row) = explorer_rows.get(hit.index) else {
+                        continue;
+                    };
+                    if hit.rect.contains(cx, cy) {
+                        quads.push(quad_rounded(
+                            hit.rect,
+                            to_linear(theme.sidebar_hover, 1.0),
+                            ui::px(4.0, scale),
+                        ));
                     }
+                    let indent = (row.depth as f32) * ui::px(14.0, scale);
+                    let prefix = if row.is_dir {
+                        if row.expanded { "▾ " } else { "▸ " }
+                    } else {
+                        "  "
+                    };
+                    labels.push(Label {
+                        text: format!("{prefix}{}", row.name),
+                        x: hit.rect.x + ui::px(6.0, scale) + indent,
+                        y: hit.rect.y + ((hit.rect.height - tokens.small) / 2.0).max(0.0),
+                        width: (hit.rect.width - indent - ui::px(12.0, scale)).max(1.0),
+                        font_size: tokens.small,
+                        color: if row.is_dir {
+                            theme.foreground
+                        } else {
+                            theme.sidebar_text
+                        },
+                        bold: row.is_dir,
+                    });
                 }
             }
         }
@@ -1220,7 +1033,7 @@ fn draw_right_panel(
                     rect: layout.right_btn_refresh_diff,
                     label: "Refresh",
                     kind: ButtonKind::Secondary,
-                    enabled: has_task,
+                    enabled: true,
                     hovered: layout.right_btn_refresh_diff.contains(cx, cy),
                     focused: false,
                 },
@@ -1365,9 +1178,6 @@ fn draw_right_panel(
 }
 
 /// Draw any open modal overlay (`NewTaskModal`, `GitPrModal`, or `DiffCommentPopover`).
-///
-/// NOTE: The caller MUST also occlude underlying `PaneLayer`s and filter background
-/// labels intersecting `layout.modal_card` so terminal text never bleeds through.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_modals(
     quads: &mut Vec<Quad>,
@@ -1387,7 +1197,6 @@ pub fn draw_modals(
     let tokens = Tokens::new(ui_font, scale);
     let (cx, cy) = cursor;
 
-    // Translucent backdrop + high-contrast opaque modal card with border
     quads.push(quad_solid(window_rect, [0.0, 0.0, 0.0, 0.62]));
     let border = ui::px(1.5, scale).max(1.0);
     let outer = Rect::new(
@@ -1584,7 +1393,6 @@ pub fn draw_modals(
 
         draw_modal_actions(quads, labels, layout, "Launch Agent", theme, tokens, cursor);
 
-        // Draw open dropdown menu on top of lower modal controls (and strip overlapped labels).
         if state.new_task.agent_dropdown_open && !layout.modal_agent_options.is_empty() {
             let menu = layout.modal_agent_menu;
             labels.retain(|label| {
@@ -1898,13 +1706,11 @@ fn state_color(state: Option<&AgentState>, theme: &Theme) -> Rgb {
     }
 }
 
-/// Handle a left mouse click inside Agent IDE chrome, right panel, or active modals.
-pub fn handle_click(state: &mut AgentIdeState, x: f32, y: f32, editor_open: bool) -> IdeAction {
+/// Handle a left mouse click inside the sidebars or active modals.
+pub fn handle_click(state: &mut AgentIdeState, x: f32, y: f32) -> IdeAction {
     let layout = state.last_layout.clone();
 
-    // Modals capture clicks first
     if state.new_task.open {
-        // Open agent dropdown captures clicks first
         if state.new_task.agent_dropdown_open {
             for (i, opt_rect) in layout.modal_agent_options.iter().enumerate() {
                 if opt_rect.contains(x, y) {
@@ -1912,10 +1718,6 @@ pub fn handle_click(state: &mut AgentIdeState, x: f32, y: f32, editor_open: bool
                     state.new_task.agent_dropdown_open = false;
                     return IdeAction::None;
                 }
-            }
-            if layout.modal_agent_dropdown.contains(x, y) {
-                state.new_task.agent_dropdown_open = false;
-                return IdeAction::None;
             }
             state.new_task.agent_dropdown_open = false;
             return IdeAction::None;
@@ -1995,7 +1797,7 @@ pub fn handle_click(state: &mut AgentIdeState, x: f32, y: f32, editor_open: bool
         return IdeAction::None;
     }
 
-    // Sidebar clicks
+    // Left sidebar clicks
     if layout.new_task_btn.contains(x, y) {
         return IdeAction::OpenNewTask;
     }
@@ -2026,27 +1828,7 @@ pub fn handle_click(state: &mut AgentIdeState, x: f32, y: f32, editor_open: bool
         }
     }
 
-    // Topbar clicks
-    if layout.btn_yes.contains(x, y) {
-        return IdeAction::QuickYes;
-    }
-    if layout.btn_enter.contains(x, y) {
-        return IdeAction::QuickEnter;
-    }
-    if layout.btn_ctrl_c.contains(x, y) {
-        return IdeAction::QuickCtrlC;
-    }
-    if layout.btn_aux_shell.contains(x, y) {
-        return IdeAction::ToggleAuxShell;
-    }
-    if layout.btn_inspector.contains(x, y) {
-        return IdeAction::ToggleRightPanel;
-    }
-    if layout.btn_exit.contains(x, y) {
-        return IdeAction::ExitIdeMode;
-    }
-
-    // Right IDE Inspector Panel clicks
+    // Right inspector panel clicks
     if let Some(rp) = layout.right_panel
         && rp.contains(x, y)
     {
@@ -2057,14 +1839,9 @@ pub fn handle_click(state: &mut AgentIdeState, x: f32, y: f32, editor_open: bool
         }
         match state.right_tab {
             IdeRightTab::Files => {
-                if editor_open && layout.right_btn_back_files.contains(x, y) {
-                    return IdeAction::CloseIdeEditor;
-                }
-                if !editor_open {
-                    for hit in &layout.right_file_rows {
-                        if hit.rect.contains(x, y) {
-                            return IdeAction::ClickExplorerRow(hit.index);
-                        }
+                for hit in &layout.right_file_rows {
+                    if hit.rect.contains(x, y) {
+                        return IdeAction::ClickExplorerRow(hit.index);
                     }
                 }
             }

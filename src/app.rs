@@ -60,7 +60,7 @@ use crate::sidebar::{
     self, LayoutSpec, Sidebar, SidebarHit, SidebarLayout, SidebarMode, SidebarRow, TabSummary,
 };
 use crate::term::color::{Rgb, Theme, to_linear};
-use crate::term::frame::{Background, Cursor, CursorShapeKind, Frame, Row, Run};
+use crate::term::frame::{Background, CursorShapeKind, Frame, Row, Run};
 use crate::term::program_status::{BlockKind, ProgramRecord, ProgramState};
 use crate::term::{GridSize, SearchQuery};
 use crate::ui;
@@ -614,6 +614,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::IdeHighlight {
+                path,
+                revision,
+                spans,
+            } => {
+                if let Some(ide) = &mut self.ide {
+                    ide.on_highlight(path, revision, spans);
+                }
+                return;
+            }
             UserEvent::AgentTaskCreated { result } => {
                 if let Some(ide) = &mut self.ide {
                     ide.on_agent_task_created(result, &self.config);
@@ -1039,6 +1049,7 @@ impl ApplicationHandler<UserEvent> for App {
             | UserEvent::OpenAgentIde { .. }
             | UserEvent::IdeExplorerLoaded { .. }
             | UserEvent::IdeDiffLoaded { .. }
+            | UserEvent::IdeHighlight { .. }
             | UserEvent::AgentTaskCreated { .. }
             | UserEvent::AgentTaskDeleted { .. }
             | UserEvent::AgentTaskMerged { .. }
@@ -10136,7 +10147,7 @@ impl WindowState {
                         // buffers did not change (refcount is 1 -> zero clones).
                         let rows = frame.rows.len();
                         let cols = frame.cols;
-                        Arc::make_mut(&mut frame).cursor = editor_cursor(editor, rows, cols);
+                        Arc::make_mut(&mut frame).cursor = editor.cursor_in_viewport(rows, cols);
                         self.editor_frame_cache = Some(frame.clone());
                         frame
                     } else {
@@ -14060,110 +14071,11 @@ fn build_editor_gutter_frame(
     metrics: CellMetrics,
     theme: &Theme,
 ) -> Frame {
-    let rows = (gutter.height / metrics.height).floor().max(1.0) as usize;
-    let total_lines = editor.lines.len();
-    let mut frame_rows = Vec::with_capacity(rows);
-
-    for index in 0..rows {
-        let mut row = Row::default();
-        let line_index = editor.scroll_row + index;
-        if line_index < total_lines {
-            let text = format!("{:>width$}", line_index + 1, width = digits);
-            let color = if line_index == editor.cursor_row {
-                theme.foreground
-            } else {
-                theme.sidebar_text_dim
-            };
-            row.runs.push(Run::plain(0..text.len(), color));
-            row.text = text;
-        }
-        frame_rows.push(row);
-    }
-
-    Frame {
-        rows: frame_rows,
-        cols: digits,
-        cursor: None,
-        background: theme.background,
-    }
-}
-
-fn editor_cursor(editor: &Editor, rows: usize, cols: usize) -> Option<Cursor> {
-    if editor.cursor_row >= editor.scroll_row
-        && editor.cursor_row < editor.scroll_row + rows
-        && editor.cursor_col >= editor.scroll_col
-        && editor.cursor_col < editor.scroll_col + cols
-    {
-        Some(Cursor {
-            row: editor.cursor_row - editor.scroll_row,
-            col: editor.cursor_col - editor.scroll_col,
-            shape: CursorShapeKind::Beam,
-        })
-    } else {
-        None
-    }
+    editor.build_gutter_frame(gutter, digits, metrics, theme)
 }
 
 fn build_editor_frame(editor: &Editor, text: Rect, metrics: CellMetrics, theme: &Theme) -> Frame {
-    let cols = (text.width / metrics.width).floor().max(1.0) as usize;
-    let rows = (text.height / metrics.height).floor().max(1.0) as usize;
-
-    let mut frame_rows = Vec::with_capacity(rows);
-    for index in 0..rows {
-        let mut row = Row::default();
-        let line_index = editor.scroll_row + index;
-        if let Some(line) = editor.lines.get(line_index) {
-            let start_byte = Editor::char_to_byte(line, editor.scroll_col);
-            let visible = &line[start_byte..];
-            let text: String = visible.chars().take(cols).collect();
-            let end_byte = start_byte + text.len();
-
-            if !text.is_empty() {
-                let mut covered = 0usize;
-                if let Some(spans) = editor.highlight.get(line_index) {
-                    for span in spans {
-                        let start = span.range.start.max(start_byte);
-                        let end = span.range.end.min(end_byte);
-                        if start >= end {
-                            continue;
-                        }
-                        let local_start = start - start_byte;
-                        let local_end = end - start_byte;
-                        if local_start < covered
-                            || !text.is_char_boundary(local_start)
-                            || !text.is_char_boundary(local_end)
-                        {
-                            continue;
-                        }
-                        if local_start > covered {
-                            row.runs
-                                .push(Run::plain(covered..local_start, theme.foreground));
-                        }
-                        row.runs
-                            .push(Run::plain(local_start..local_end, span.color));
-                        covered = local_end;
-                    }
-                }
-
-                if covered < text.len() {
-                    row.runs
-                        .push(Run::plain(covered..text.len(), theme.foreground));
-                }
-
-                row.text = text;
-            }
-        }
-        frame_rows.push(row);
-    }
-
-    let cursor = editor_cursor(editor, rows, cols);
-
-    Frame {
-        rows: frame_rows,
-        cols,
-        cursor,
-        background: theme.background,
-    }
+    editor.build_frame(text, metrics, theme, true)
 }
 
 /// Scrollback history budget constants and planning.

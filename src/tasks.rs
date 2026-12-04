@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::agents::{AgentKind, AgentRow, AgentSnapshot};
+use crate::agents::AgentKind;
 use crate::config::config_path;
 use crate::git::worktree;
 use crate::workspace::PaneId;
@@ -58,8 +58,6 @@ pub struct AgentTask {
     pub updated_at: u64,
     #[serde(skip)]
     pub pane_id: Option<PaneId>,
-    #[serde(skip)]
-    pub aux_pane_id: Option<PaneId>,
 }
 
 impl Default for AgentTask {
@@ -79,7 +77,6 @@ impl Default for AgentTask {
             created_at: 0,
             updated_at: 0,
             pane_id: None,
-            aux_pane_id: None,
         }
     }
 }
@@ -243,23 +240,6 @@ impl TaskStore {
         }
         Some(removed)
     }
-}
-
-/// Find the live `AgentRow` corresponding to a persistent `AgentTask`.
-///
-/// Matches by `pane_id` first, then falls back to matching by `cwd` inside the
-/// task's worktree directory.
-pub fn match_agent_row<'a>(task: &AgentTask, snapshot: &'a AgentSnapshot) -> Option<&'a AgentRow> {
-    if let Some(pane) = task.pane_id
-        && let Some(row) = snapshot.rows.iter().find(|row| row.pane == Some(pane))
-    {
-        return Some(row);
-    }
-    snapshot.rows.iter().find(|row| {
-        row.cwd
-            .as_deref()
-            .is_some_and(|cwd| cwd == task.worktree_path || cwd.starts_with(&task.worktree_path))
-    })
 }
 
 #[cfg(test)]

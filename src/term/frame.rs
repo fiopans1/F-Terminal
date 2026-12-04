@@ -322,6 +322,88 @@ fn push_background(row: &mut Row, start: usize, end: usize, color: Rgb) {
     row.backgrounds.push(Background { start, end, color });
 }
 
+/// Push SGR cell backgrounds, text decorations (underline/strikethrough), and cursor quads.
+pub fn push_frame_quads(
+    quads: &mut Vec<crate::render::quads::Quad>,
+    content: crate::layout::Rect,
+    frame: &Frame,
+    metrics: crate::render::CellMetrics,
+    theme: &Theme,
+    scale: f32,
+) {
+    use crate::render::quads::Quad;
+    use crate::term::color::to_linear;
+
+    for (row_index, row) in frame.rows.iter().enumerate() {
+        let y = content.y + row_index as f32 * metrics.height;
+        for background in &row.backgrounds {
+            let x = content.x + background.start as f32 * metrics.width;
+            let width = (background.end - background.start) as f32 * metrics.width;
+            quads.push(Quad::new(
+                x,
+                y,
+                width,
+                metrics.height,
+                to_linear(background.color, 1.0),
+            ));
+        }
+        let thickness = scale.max(1.0);
+        for decoration in &row.decorations {
+            let x = content.x + decoration.columns.start as f32 * metrics.width;
+            let width = (decoration.columns.end - decoration.columns.start) as f32 * metrics.width;
+            let color = to_linear(decoration.color, 1.0);
+            match decoration.kind {
+                DecorationKind::Underline | DecorationKind::DoubleUnderline => {
+                    quads.push(Quad::new(
+                        x,
+                        y + metrics.height - thickness,
+                        width,
+                        thickness,
+                        color,
+                    ));
+                }
+                DecorationKind::Strike => {
+                    quads.push(Quad::new(
+                        x,
+                        y + (metrics.height * 0.5).round(),
+                        width,
+                        thickness,
+                        color,
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(cursor) = frame.cursor {
+        let x = content.x + cursor.col as f32 * metrics.width;
+        let y = content.y + cursor.row as f32 * metrics.height;
+        match cursor.shape {
+            CursorShapeKind::Block => quads.push(Quad::new(
+                x,
+                y,
+                metrics.width,
+                metrics.height,
+                to_linear(theme.cursor, 0.5),
+            )),
+            CursorShapeKind::Beam => quads.push(Quad::new(
+                x,
+                y,
+                2.0,
+                metrics.height,
+                to_linear(theme.cursor, 0.9),
+            )),
+            CursorShapeKind::Underline => quads.push(Quad::new(
+                x,
+                y + metrics.height - 2.0,
+                metrics.width,
+                2.0,
+                to_linear(theme.cursor, 0.9),
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/term/frame.rs"]
 mod tests;
