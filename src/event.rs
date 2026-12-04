@@ -57,6 +57,21 @@ pub enum UserEvent {
     Menu(Action),
     /// Open the Agent Mode window.
     OpenAgentMode,
+    /// Open the dedicated Agent IDE window (Orca-style).
+    OpenAgentIde { cwd: PathBuf },
+    /// Directory scan completed for the Agent IDE file explorer.
+    IdeExplorerLoaded {
+        root: PathBuf,
+        scan_id: u64,
+        rows: Vec<FileRow>,
+        error: Option<String>,
+    },
+    /// Working diff loaded for the Agent IDE window.
+    IdeDiffLoaded {
+        cwd: PathBuf,
+        generation: u64,
+        result: Result<ReviewDetail, String>,
+    },
     /// Result of creating an isolated worktree task in the background.
     AgentTaskCreated { result: Result<AgentTask, String> },
     /// Result of deleting a task worktree in the background.

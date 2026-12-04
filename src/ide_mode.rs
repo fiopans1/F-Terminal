@@ -19,16 +19,7 @@ use crate::tasks::{AgentTask, TaskStatus, TaskStore, match_agent_row};
 use crate::term::color::{Rgb, Theme, to_linear};
 use crate::ui::{self, ButtonKind, ButtonSpec, Tokens};
 
-pub const IDE_TOPBAR_HEIGHT: f32 = 40.0;
-pub const IDE_RIGHT_PANEL_DEFAULT_WIDTH: f32 = 380.0;
 const NOTICE_TTL: Duration = Duration::from_secs(6);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ViewMode {
-    #[default]
-    Terminal,
-    AgentIde,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IdeRightTab {
@@ -230,7 +221,6 @@ pub struct AgentIdeState {
     pub scroll: usize,
     pub right_panel_open: bool,
     pub right_tab: IdeRightTab,
-    pub right_panel_width: f32,
     pub files_scroll: usize,
     pub new_task: NewTaskModal,
     pub git_pr: GitPrModal,
@@ -249,7 +239,6 @@ impl AgentIdeState {
             scroll: 0,
             right_panel_open: true,
             right_tab: IdeRightTab::Files,
-            right_panel_width: IDE_RIGHT_PANEL_DEFAULT_WIDTH,
             files_scroll: 0,
             new_task: NewTaskModal::default(),
             git_pr: GitPrModal::default(),
@@ -264,11 +253,6 @@ impl AgentIdeState {
     pub fn active_task(&self) -> Option<&AgentTask> {
         let id = self.store.active_task_id.as_deref()?;
         self.store.get(id)
-    }
-
-    pub fn active_task_mut(&mut self) -> Option<&mut AgentTask> {
-        let id = self.store.active_task_id.clone()?;
-        self.store.get_mut(&id)
     }
 
     pub fn filtered_tasks<'a>(&'a self, snapshot: &AgentSnapshot) -> Vec<&'a AgentTask> {

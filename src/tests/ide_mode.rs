@@ -7,7 +7,6 @@ fn empty_state() -> AgentIdeState {
         scroll: 0,
         right_panel_open: true,
         right_tab: IdeRightTab::Files,
-        right_panel_width: IDE_RIGHT_PANEL_DEFAULT_WIDTH,
         files_scroll: 0,
         new_task: NewTaskModal::default(),
         git_pr: GitPrModal::default(),

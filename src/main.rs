@@ -15,6 +15,7 @@ mod git_status;
 mod git_window;
 mod highlight;
 mod ide_mode;
+mod ide_window;
 mod input;
 mod layout;
 mod menu;
