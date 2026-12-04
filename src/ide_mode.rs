@@ -939,109 +939,111 @@ pub fn draw_chrome(
         }
     }
 
-    // Topbar background & bottom border
-    quads.push(quad_solid(
-        layout.topbar,
-        to_linear(theme.sidebar_background, 1.0),
-    ));
-    quads.push(quad_solid(
-        Rect::new(
-            layout.topbar.x,
-            layout.topbar.bottom() - 1.0,
-            layout.topbar.width,
-            1.0,
-        ),
-        to_linear(theme.border, 1.0),
-    ));
+    // Topbar background & bottom border (only when a topbar area is provided)
+    if layout.topbar.width > 1.0 && layout.topbar.height > 1.0 {
+        quads.push(quad_solid(
+            layout.topbar,
+            to_linear(theme.sidebar_background, 1.0),
+        ));
+        quads.push(quad_solid(
+            Rect::new(
+                layout.topbar.x,
+                layout.topbar.bottom() - 1.0,
+                layout.topbar.width,
+                1.0,
+            ),
+            to_linear(theme.border, 1.0),
+        ));
 
-    let has_task = state.active_task().is_some();
-    let left_text = if let Some(notice) = state.active_notice() {
-        (
-            notice.text.clone(),
-            if notice.error {
-                theme.ansi[1]
+        let has_task = state.active_task().is_some();
+        let left_text = if let Some(notice) = state.active_notice() {
+            (
+                notice.text.clone(),
+                if notice.error {
+                    theme.ansi[1]
+                } else {
+                    theme.accent
+                },
+            )
+        } else if let Some(task) = state.active_task() {
+            let row = match_agent_row(task, snapshot);
+            let status = row
+                .map(|r| r.state.label())
+                .unwrap_or_else(|| task.status.label());
+            let mode_label = if task.uses_worktree {
+                format!("worktree {} → {}", task.branch, task.base_branch)
             } else {
-                theme.accent
-            },
-        )
-    } else if let Some(task) = state.active_task() {
-        let row = match_agent_row(task, snapshot);
-        let status = row
-            .map(|r| r.state.label())
-            .unwrap_or_else(|| task.status.label());
-        let mode_label = if task.uses_worktree {
-            format!("worktree {} → {}", task.branch, task.base_branch)
+                format!("folder {}", task.repo_name())
+            };
+            (
+                format!("{}  ·  {mode_label}  ·  {status}", task.title),
+                theme.foreground,
+            )
         } else {
-            format!("folder {}", task.repo_name())
+            (
+                "Agent IDE — launch an agent in any folder or isolated Git worktree".to_owned(),
+                theme.sidebar_text_dim,
+            )
         };
-        (
-            format!("{}  ·  {mode_label}  ·  {status}", task.title),
-            theme.foreground,
-        )
-    } else {
-        (
-            "Agent IDE — launch an agent in any folder or isolated Git worktree".to_owned(),
-            theme.sidebar_text_dim,
-        )
-    };
 
-    let left_max_w = (layout.btn_yes.x - layout.topbar.x - ui::px(18.0, scale)).max(40.0);
-    labels.push(Label {
-        text: left_text.0,
-        x: layout.topbar.x + ui::px(12.0, scale),
-        y: layout.topbar.y + ((layout.topbar.height - tokens.body) / 2.0).max(0.0),
-        width: left_max_w,
-        font_size: tokens.body,
-        color: left_text.1,
-        bold: true,
-    });
+        let left_max_w = (layout.btn_yes.x - layout.topbar.x - ui::px(18.0, scale)).max(40.0);
+        labels.push(Label {
+            text: left_text.0,
+            x: layout.topbar.x + ui::px(12.0, scale),
+            y: layout.topbar.y + ((layout.topbar.height - tokens.body) / 2.0).max(0.0),
+            width: left_max_w,
+            font_size: tokens.body,
+            color: left_text.1,
+            bold: true,
+        });
 
-    let buttons = [
-        (layout.btn_yes, "Yes", ButtonKind::Secondary, has_task),
-        (layout.btn_enter, "Enter", ButtonKind::Secondary, has_task),
-        (layout.btn_ctrl_c, "Ctrl+C", ButtonKind::Danger, has_task),
-        (
-            layout.btn_aux_shell,
-            if aux_open { "Hide Sh" } else { "Aux Sh" },
-            if aux_open {
-                ButtonKind::Primary
-            } else {
-                ButtonKind::Secondary
-            },
-            has_task,
-        ),
-        (
-            layout.btn_inspector,
-            if state.right_panel_open {
-                "Panel ✓"
-            } else {
-                "Panel"
-            },
-            if state.right_panel_open {
-                ButtonKind::Primary
-            } else {
-                ButtonKind::Secondary
-            },
-            true,
-        ),
-        (layout.btn_exit, "Terminal", ButtonKind::Ghost, true),
-    ];
+        let buttons = [
+            (layout.btn_yes, "Yes", ButtonKind::Secondary, has_task),
+            (layout.btn_enter, "Enter", ButtonKind::Secondary, has_task),
+            (layout.btn_ctrl_c, "Ctrl+C", ButtonKind::Danger, has_task),
+            (
+                layout.btn_aux_shell,
+                if aux_open { "Hide Sh" } else { "Aux Sh" },
+                if aux_open {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                has_task,
+            ),
+            (
+                layout.btn_inspector,
+                if state.right_panel_open {
+                    "Panel ✓"
+                } else {
+                    "Panel"
+                },
+                if state.right_panel_open {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                true,
+            ),
+            (layout.btn_exit, "Terminal", ButtonKind::Ghost, true),
+        ];
 
-    for (rect, label, kind, enabled) in buttons {
-        ui::button(
-            quads,
-            labels,
-            ButtonSpec {
-                rect,
-                label,
-                kind,
-                enabled,
-                hovered: rect.contains(cx, cy),
-                focused: false,
-            },
-            theme,
-            tokens,
-        );
+        for (rect, label, kind, enabled) in buttons {
+            ui::button(
+                quads,
+                labels,
+                ButtonSpec {
+                    rect,
+                    label,
+                    kind,
+                    enabled,
+                    hovered: rect.contains(cx, cy),
+                    focused: false,
+                },
+                theme,
+                tokens,
+            );
+        }
     }
 
     // Draw Right IDE Inspector Panel if open

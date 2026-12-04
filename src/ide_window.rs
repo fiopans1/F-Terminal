@@ -214,6 +214,7 @@ impl IdeWindow {
             pty_scratch: Vec::new(),
         };
 
+        this.relayout(config);
         this.load_explorer_root(explorer_root.clone());
         this.request_diff(explorer_root);
         if let Some(active_id) = this.ide.store.active_task_id.clone() {
@@ -254,20 +255,13 @@ impl IdeWindow {
         let Some(term) = self.terminals.get_mut(&pane) else {
             return;
         };
-        let mut got_data = false;
-        while let Some(eof) = term.session.take_output(&mut self.pty_scratch) {
-            if !self.pty_scratch.is_empty() {
-                term.terminal.feed(&self.pty_scratch);
-                for reply in term.terminal.take_program_status_replies() {
-                    term.session.write(reply.as_bytes());
-                }
-                got_data = true;
+        if let Some(_eof) = term.session.take_output(&mut self.pty_scratch)
+            && !self.pty_scratch.is_empty()
+        {
+            term.terminal.feed(&self.pty_scratch);
+            for reply in term.terminal.take_program_status_replies() {
+                term.session.write(reply.as_bytes());
             }
-            if eof {
-                break;
-            }
-        }
-        if got_data {
             term.dirty = true;
             term.frame = None;
             self.window.request_redraw();
