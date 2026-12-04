@@ -169,6 +169,19 @@ enum TerminalRowSpec {
     },
 }
 
+pub const MIN_WIDTH_LOGICAL: f32 = 120.0;
+pub const MAX_WIDTH_RATIO: f32 = 0.45;
+
+/// Clamp a logical sidebar width so it stays within valid bounds for the
+/// current window size and DPI scale.
+pub fn clamp_width_logical(width_logical: f32, window_width: f32, scale: f32) -> f32 {
+    let scale = scale.max(0.5);
+    let max_px = (window_width * MAX_WIDTH_RATIO).max(1.0);
+    let min_px = (MIN_WIDTH_LOGICAL * scale).min(window_width);
+    let clamped_px = (width_logical * scale).round().clamp(min_px, max_px);
+    (clamped_px / scale).round()
+}
+
 /// Lay out the sidebar and its clickable regions. All inputs and outputs are
 /// in physical pixels.
 pub fn layout(
@@ -207,8 +220,8 @@ pub fn layout(
 
     let width = (width_logical * scale)
         .round()
-        .min((window_width * 0.45).max(1.0))
-        .max((120.0 * scale).min(window_width));
+        .min((window_width * MAX_WIDTH_RATIO).max(1.0))
+        .max((MIN_WIDTH_LOGICAL * scale).min(window_width));
     let padding = (8.0 * scale).round();
     let header_height = (36.0 * scale).round();
     let item_height = if state.mode == SidebarMode::Files {

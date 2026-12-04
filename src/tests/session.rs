@@ -143,6 +143,7 @@ fn writes_session_metadata_and_scrollback() {
             }],
         }],
         collapsed_tabs: Vec::new(),
+        sidebar_width: None,
     };
     let job = SaveJob {
         state: state.clone(),
@@ -210,6 +211,7 @@ fn serializes_and_deserializes_a_split_layout() {
             ],
         }],
         collapsed_tabs: vec![0],
+        sidebar_width: Some(280.0),
     };
 
     let json = serde_json::to_string(&state).unwrap();

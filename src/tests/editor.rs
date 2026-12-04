@@ -84,3 +84,210 @@ fn detects_external_changes_but_not_its_own_saves() {
     assert!(!editor.disk_changed());
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn selection_copy_cut_replace_and_select_all() {
+    let path = scratch_file("alpha beta\ngamma delta");
+    let mut editor = Editor::open(&path).unwrap();
+
+    editor.select_all();
+    assert_eq!(
+        editor.selected_text().as_deref(),
+        Some("alpha beta\ngamma delta")
+    );
+
+    // Typing replaces the active selection in one step.
+    editor.insert_str("hello world");
+    assert_eq!(editor.lines, ["hello world"]);
+    assert!(!editor.has_selection());
+
+    // Shift+Left selects backwards; cut removes and returns it.
+    for _ in 0..5 {
+        editor.move_left_selecting(true);
+    }
+    assert_eq!(editor.selected_text().as_deref(), Some("world"));
+    assert_eq!(editor.cut_selection().as_deref(), Some("world"));
+    assert_eq!(editor.lines, ["hello "]);
+    assert!(!editor.has_selection());
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn select_word_and_select_line() {
+    let path = scratch_file("fn foo_bar(x: i32) {\n    x + 1\n}");
+    let mut editor = Editor::open(&path).unwrap();
+
+    editor.select_word_at(0, 5);
+    assert_eq!(editor.selected_text().as_deref(), Some("foo_bar"));
+
+    editor.select_line(0);
+    assert_eq!(
+        editor.selected_text().as_deref(),
+        Some("fn foo_bar(x: i32) {\n")
+    );
+
+    editor.select_line(2);
+    assert_eq!(editor.selected_text().as_deref(), Some("}"));
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn undo_and_redo_coalesce_typing_and_restore_clean_state() {
+    let path = scratch_file("hello");
+    let mut editor = Editor::open(&path).unwrap();
+    editor.move_end();
+
+    for ch in " world".chars() {
+        editor.insert_char(ch);
+    }
+    assert_eq!(editor.lines, ["hello world"]);
+    assert!(editor.dirty);
+    assert!(editor.can_undo());
+
+    // First undo reverts the word typed after the space (coalesced).
+    assert!(editor.undo());
+    assert_eq!(editor.lines, ["hello"]);
+    assert!(!editor.dirty);
+    assert!(!editor.can_undo());
+    assert!(editor.can_redo());
+
+    assert!(editor.redo());
+    assert_eq!(editor.lines, ["hello world"]);
+    assert!(editor.dirty);
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn undo_and_redo_handle_multiline_selection_replacement() {
+    let path = scratch_file("one\ntwo\nthree\nfour");
+    let mut editor = Editor::open(&path).unwrap();
+    editor.set_cursor(0, 2);
+    editor.extend_selection_to(2, 3);
+    assert_eq!(editor.selected_text().as_deref(), Some("e\ntwo\nthr"));
+
+    editor.insert_str("X\nY");
+    assert_eq!(editor.lines, ["onX", "Yee", "four"]);
+    assert!(editor.last_edit_multiline);
+
+    assert!(editor.undo());
+    assert_eq!(editor.lines, ["one", "two", "three", "four"]);
+    assert_eq!(
+        editor.selection_range(),
+        Some((Pos::new(0, 2), Pos::new(2, 3)))
+    );
+
+    assert!(editor.redo());
+    assert_eq!(editor.lines, ["onX", "Yee", "four"]);
+    assert!(!editor.has_selection());
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn word_navigation_and_deletion() {
+    let path = scratch_file("foo_bar   baz(123)");
+    let mut editor = Editor::open(&path).unwrap();
+
+    editor.move_word_right_selecting(false);
+    assert_eq!(editor.cursor(), Pos::new(0, 7));
+    editor.move_word_right_selecting(false);
+    assert_eq!(editor.cursor(), Pos::new(0, 13));
+    editor.move_word_left_selecting(true);
+    assert_eq!(editor.selected_text().as_deref(), Some("baz"));
+
+    editor.clear_selection();
+    editor.move_end();
+    editor.delete_word_backward();
+    assert_eq!(editor.lines, ["foo_bar   baz(123"]);
+    editor.delete_word_backward();
+    assert_eq!(editor.lines, ["foo_bar   baz("]);
+
+    editor.undo();
+    editor.undo();
+    assert_eq!(editor.lines, ["foo_bar   baz(123)"]);
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn indent_unindent_and_auto_indent_on_enter() {
+    let path = scratch_file("fn main() {\n    let x = 1;\n    let y = 2;\n}");
+    let mut editor = Editor::open(&path).unwrap();
+
+    // Multi-line indent
+    editor.set_cursor(1, 0);
+    editor.extend_selection_to(2, 10);
+    editor.indent();
+    assert_eq!(editor.lines[1], "        let x = 1;");
+    assert_eq!(editor.lines[2], "        let y = 2;");
+
+    // Multi-line unindent
+    editor.unindent();
+    assert_eq!(editor.lines[1], "    let x = 1;");
+    assert_eq!(editor.lines[2], "    let y = 2;");
+
+    // Auto-indent on Enter
+    editor.set_cursor(1, 14);
+    editor.insert_newline();
+    assert_eq!(editor.lines[2], "    ");
+    assert_eq!(editor.cursor(), Pos::new(2, 4));
+
+    // Undo reverts Enter cleanly
+    editor.undo();
+    assert_eq!(editor.lines.len(), 4);
+    assert_eq!(editor.cursor(), Pos::new(1, 14));
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn undo_history_respects_memory_and_count_bounds() {
+    let path = scratch_file("");
+    let mut editor = Editor::open(&path).unwrap();
+
+    for i in 0..(MAX_UNDO_OPS + 50) {
+        editor.insert_str(&format!("line {i}\n"));
+    }
+    assert!(editor.undo_stack.len() <= MAX_UNDO_OPS);
+    assert!(editor.undo_bytes <= MAX_UNDO_BYTES);
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn editing_clears_stale_highlight_on_edited_line_and_shifts_following_lines() {
+    use crate::term::color::Rgb;
+
+    let path = scratch_file("first\nsecond\nthird");
+    let mut editor = Editor::open(&path).unwrap();
+    let color = Rgb {
+        r: 100,
+        g: 150,
+        b: 200,
+    };
+    editor.highlight = vec![
+        vec![StyledSpan { range: 0..5, color }],
+        vec![StyledSpan { range: 0..6, color }],
+        vec![StyledSpan { range: 0..5, color }],
+    ];
+
+    // Typing at the end of line 0 clears its stale spans while keeping lines 1..2 intact.
+    editor.move_end();
+    editor.insert_str("!!!");
+    assert!(editor.highlight[0].is_empty());
+    assert_eq!(editor.highlight[1].len(), 1);
+    assert_eq!(editor.highlight[2].len(), 1);
+
+    // Inserting a newline shifts lines 1..2 down so their highlight stays aligned.
+    editor.insert_newline();
+    assert_eq!(editor.highlight.len(), 4);
+    assert!(editor.highlight[0].is_empty());
+    assert!(editor.highlight[1].is_empty());
+    assert_eq!(editor.highlight[2], vec![StyledSpan { range: 0..6, color }]);
+    assert_eq!(editor.highlight[3], vec![StyledSpan { range: 0..5, color }]);
+
+    fs::remove_file(path).unwrap();
+}

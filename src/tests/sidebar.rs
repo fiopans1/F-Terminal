@@ -236,3 +236,16 @@ fn files_mode_builds_file_rows() {
         Some(SidebarHit::ExplorerUp)
     );
 }
+
+#[test]
+fn clamp_width_logical_enforces_min_and_max_bounds() {
+    // 1000px window at 1x scale -> min 120, max 450
+    assert_eq!(clamp_width_logical(50.0, 1000.0, 1.0), MIN_WIDTH_LOGICAL);
+    assert_eq!(clamp_width_logical(300.0, 1000.0, 1.0), 300.0);
+    assert_eq!(clamp_width_logical(800.0, 1000.0, 1.0), 450.0);
+
+    // 2000px physical window at 2x scale -> logical width 1000, min 120, max 450
+    assert_eq!(clamp_width_logical(80.0, 2000.0, 2.0), MIN_WIDTH_LOGICAL);
+    assert_eq!(clamp_width_logical(320.0, 2000.0, 2.0), 320.0);
+    assert_eq!(clamp_width_logical(700.0, 2000.0, 2.0), 450.0);
+}

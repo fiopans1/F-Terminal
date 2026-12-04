@@ -81,6 +81,23 @@ OpenCode, Claude Code and Codex use to insert a line break in the prompt.
 needs the app modifier: `Cmd+Shift+Enter` on macOS and `Ctrl+Shift+Enter` on
 Linux/Windows.
 
+## Built-in editor
+
+| Action | macOS | Linux / Windows |
+|---|---|---|
+| Select text | Drag, double-click (word), triple-click (line), `Shift+arrows`/`Home`/`End`/`PgUp`/`PgDn`, `Shift+Click` | Same |
+| Select all | `Cmd+A` | `Ctrl+A` |
+| Cut / copy / paste | `Cmd+X` / `Cmd+C` / `Cmd+V` | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
+| Undo / redo | `Cmd+Z` / `Cmd+Shift+Z` | `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`) |
+| Move by word (add `Shift` to select) | `Alt+←` / `Alt+→` | `Ctrl+←` / `Ctrl+→`, `Alt+←` / `Alt+→` |
+| Delete word backward / forward | `Alt+Backspace` / `Alt+Del` | `Ctrl+Backspace` / `Ctrl+Del` |
+| Start / end of line | `Cmd+←` / `Cmd+→`, `Home` / `End` | `Home` / `End` |
+| Start / end of file | `Cmd+↑` / `Cmd+↓` | `Ctrl+Home` / `Ctrl+End` |
+| Delete to start of line | `Cmd+Backspace` | — |
+| Indent / unindent selection or line | `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` |
+| Save | `Cmd+S` | `Ctrl+S` |
+| Clear selection / close editor | `Esc` (or `Cmd+W`) | `Esc` (or `Ctrl+W`) |
+
 ## Shell selector
 
 | Action | Key |

@@ -81,6 +81,23 @@ usan OpenCode, Claude Code y Codex para insertar un salto de línea en el prompt
 maximizar el pane necesita el modificador de la aplicación:
 `Cmd+Shift+Enter` en macOS y `Ctrl+Shift+Enter` en Linux/Windows.
 
+## Editor integrado
+
+| Acción | macOS | Linux / Windows |
+|---|---|---|
+| Seleccionar texto | Arrastre, doble clic (palabra), triple clic (línea), `Shift+flechas`/`Home`/`End`/`PgUp`/`PgDn`, `Shift+Click` | Igual |
+| Seleccionar todo | `Cmd+A` | `Ctrl+A` |
+| Cortar / copiar / pegar | `Cmd+X` / `Cmd+C` / `Cmd+V` | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
+| Deshacer / rehacer | `Cmd+Z` / `Cmd+Shift+Z` | `Ctrl+Z` / `Ctrl+Shift+Z` (o `Ctrl+Y`) |
+| Navegar por palabras (con `Shift` para seleccionar) | `Alt+←` / `Alt+→` | `Ctrl+←` / `Ctrl+→`, `Alt+←` / `Alt+→` |
+| Borrar palabra atrás / adelante | `Alt+Backspace` / `Alt+Supr` | `Ctrl+Backspace` / `Ctrl+Supr` |
+| Inicio / fin de línea | `Cmd+←` / `Cmd+→`, `Home` / `End` | `Home` / `End` |
+| Inicio / fin de archivo | `Cmd+↑` / `Cmd+↓` | `Ctrl+Home` / `Ctrl+End` |
+| Borrar hasta inicio de línea | `Cmd+Backspace` | — |
+| Indentar / desindentar selección o línea | `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` |
+| Guardar | `Cmd+S` | `Ctrl+S` |
+| Limpiar selección / cerrar editor | `Esc` (o `Cmd+W`) | `Esc` (o `Ctrl+W`) |
+
 ## Selector de shell
 
 | Acción | Tecla |

@@ -29,7 +29,7 @@ use crate::complete;
 use crate::complete::history::History;
 use crate::config::{Config, RenderMode, config_path, save_font_size};
 use crate::diff_view::{DiffRow, DiffRowKind, build_diff_rows};
-use crate::editor::Editor;
+use crate::editor::{Editor, Pos as EditorPos};
 use crate::event::UserEvent;
 use crate::explorer::{FileExplorer, FileRow};
 use crate::git::ops::{self as git_ops, Action as GitOpsAction};
@@ -1122,11 +1122,16 @@ impl TitleBarLayout {
     }
 }
 
+/// Reserved `PaneLayer::id` for the editor line-number gutter.
+const EDITOR_GUTTER_LAYER_ID: u64 = u64::MAX - 2;
+
 /// Layout shared by the editor and the embedded working-diff panel.
 #[derive(Clone, Copy, Debug)]
 struct EditorLayout {
     panel: Rect,
     header: Rect,
+    gutter: Rect,
+    gutter_digits: usize,
     text: Rect,
     close: Rect,
     divider: Rect,
@@ -1172,7 +1177,20 @@ enum FocusDirection {
 enum DragState {
     Split(u64),
     Editor,
+    EditorSelection,
+    Sidebar,
     Pane(PaneDrag),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EditorSnapshot {
+    revision: u64,
+    lines: usize,
+    scroll_row: usize,
+    scroll_col: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+    selection_anchor: Option<EditorPos>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1284,6 +1302,8 @@ struct WindowState {
     proxy: EventLoopProxy<UserEvent>,
     clipboard: Option<arboard::Clipboard>,
     sidebar: Sidebar,
+    sidebar_width: f32,
+    sidebar_divider_hovered: bool,
     sidebar_drag: Option<SidebarDrag>,
     manual_resize: Option<ManualResize>,
     last_sidebar_click: Option<(Instant, TabId)>,
@@ -1332,6 +1352,7 @@ struct WindowState {
     explorer_pane: Option<PaneId>,
     editor: Option<Editor>,
     editor_switch: Option<EditorSwitch>,
+    last_editor_click: Option<(Instant, usize, usize, u8)>,
     highlight_tx: Option<Sender<HighlightRequest>>,
     highlight_generation: u64,
     highlight_sent_generation: u64,
@@ -1346,6 +1367,14 @@ struct WindowState {
     editor_frame_cache: Option<Arc<Frame>>,
     /// Rows that need reshaping for the editor. `None` means all rows.
     editor_dirty_rows: Option<Vec<usize>>,
+    /// Vertical scroll shift in rows since the last rendered editor frame.
+    editor_scroll_shift: i32,
+    editor_gutter_cache: Option<Arc<Frame>>,
+    editor_gutter_dirty: bool,
+    editor_gutter_dirty_rows: Option<Vec<usize>>,
+    editor_gutter_scroll_shift: i32,
+    editor_scroll_accum_y: f32,
+    editor_scroll_accum_x: f32,
     diff_frame_cache: Option<Arc<Frame>>,
     quad_scratch: Vec<Quad>,
     label_scratch: Vec<Label>,
@@ -2082,6 +2111,12 @@ impl WindowState {
         let window_focused = window.has_focus();
 
         let now = Instant::now();
+        let sidebar_width = saved_session
+            .as_ref()
+            .and_then(|session| session.sidebar_width)
+            .filter(|width| width.is_finite() && *width > 0.0)
+            .unwrap_or(config.sidebar_width);
+
         let mut state = Self {
             window,
             renderer,
@@ -2089,6 +2124,8 @@ impl WindowState {
             proxy,
             clipboard: None,
             sidebar: Sidebar::default(),
+            sidebar_width,
+            sidebar_divider_hovered: false,
             sidebar_drag: None,
             manual_resize: None,
             last_sidebar_click: None,
@@ -2139,6 +2176,7 @@ impl WindowState {
             explorer_pane: None,
             editor: None,
             editor_switch: None,
+            last_editor_click: None,
             highlight_tx,
             highlight_generation: 0,
             highlight_sent_generation: 0,
@@ -2152,6 +2190,13 @@ impl WindowState {
             frame_dominant: HashMap::new(),
             editor_frame_cache: None,
             editor_dirty_rows: None,
+            editor_scroll_shift: 0,
+            editor_gutter_cache: None,
+            editor_gutter_dirty: false,
+            editor_gutter_dirty_rows: None,
+            editor_gutter_scroll_shift: 0,
+            editor_scroll_accum_y: 0.0,
+            editor_scroll_accum_x: 0.0,
             diff_frame_cache: None,
             quad_scratch: Vec::new(),
             label_scratch: Vec::new(),
@@ -2513,7 +2558,7 @@ impl WindowState {
                 window_width: width,
                 window_height: height,
                 scale,
-                width_logical: config.sidebar_width,
+                width_logical: self.sidebar_width,
                 file_count: self.explorer.rows.len(),
                 profile_count: self.shells.profiles.len(),
                 top_offset: sidebar_top,
@@ -2621,12 +2666,32 @@ impl WindowState {
                 close_size,
                 close_size,
             );
-            let text = Rect::new(
-                panel.x + editor_padding,
-                header.bottom() + editor_padding,
-                (panel.width - editor_padding * 2.0).max(1.0),
-                (panel.height - header_height - editor_padding * 2.0).max(1.0),
-            );
+            let body_y = header.bottom() + editor_padding;
+            let body_height = (panel.height - header_height - editor_padding * 2.0).max(1.0);
+            let (gutter, gutter_digits, text) = if self.diff_view.is_none()
+                && let Some(editor) = &self.editor
+            {
+                let digits = editor_gutter_digits(editor.lines.len());
+                let gutter_width = (digits as f32 * metrics.width).ceil();
+                let gutter_gap = (10.0 * scale).round().max(4.0);
+                let gutter = Rect::new(panel.x + editor_padding, body_y, gutter_width, body_height);
+                let text_x = gutter.right() + gutter_gap;
+                let text = Rect::new(
+                    text_x,
+                    body_y,
+                    (panel.right() - editor_padding - text_x).max(1.0),
+                    body_height,
+                );
+                (gutter, digits, text)
+            } else {
+                let text = Rect::new(
+                    panel.x + editor_padding,
+                    body_y,
+                    (panel.width - editor_padding * 2.0).max(1.0),
+                    body_height,
+                );
+                (Rect::default(), 0, text)
+            };
 
             if let Some(editor) = &mut self.editor {
                 let rows = (text.height / metrics.height).floor().max(1.0) as usize;
@@ -2635,10 +2700,16 @@ impl WindowState {
             }
             self.editor_dirty = true;
             self.editor_dirty_rows = None;
+            self.editor_scroll_shift = 0;
+            self.editor_gutter_dirty = true;
+            self.editor_gutter_dirty_rows = None;
+            self.editor_gutter_scroll_shift = 0;
 
             editor_layout = Some(EditorLayout {
                 panel,
                 header,
+                gutter,
+                gutter_digits,
                 text,
                 close,
                 divider,
@@ -3086,6 +3157,7 @@ impl WindowState {
         self.topbar_hover = None;
         self.pane_drag_target = None;
         self.editor_frame_cache = None;
+        self.editor_gutter_cache = None;
         self.diff_frame_cache = None;
         if self
             .diff_view
@@ -4928,11 +5000,13 @@ impl WindowState {
                 log::info!("editing {}", path.display());
                 self.highlight_revision_seen = editor.revision;
                 self.highlight_generation = self.highlight_generation.wrapping_add(1);
-                self.highlight_due = Some(Instant::now() + Duration::from_millis(400));
+                self.highlight_due = Some(Instant::now() + Duration::from_millis(120));
                 self.highlight_in_flight = false;
                 self.highlight_in_flight_since = None;
                 self.highlight_in_flight_generation = 0;
                 self.mark_editor_changed(true, None);
+                self.editor_scroll_accum_y = 0.0;
+                self.editor_scroll_accum_x = 0.0;
                 self.diff_view = None;
                 self.editor = Some(editor);
                 self.focus = Focus::Editor;
@@ -5585,7 +5659,7 @@ impl WindowState {
         {
             self.highlight_revision_seen = editor.revision;
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
-            self.highlight_due = Some(now + Duration::from_millis(400));
+            self.highlight_due = Some(now + Duration::from_millis(120));
         }
 
         if self.highlight_in_flight {
@@ -5679,6 +5753,7 @@ impl WindowState {
             }
             self.editor_dirty = true;
             self.editor_dirty_rows = None;
+            self.editor_scroll_shift = 0;
         }
     }
 
@@ -5738,6 +5813,7 @@ impl WindowState {
         editor.highlight_dirty = false;
         self.editor_dirty = true;
         self.editor_dirty_rows = None;
+        self.editor_scroll_shift = 0;
         log::debug!(
             "applied syntax highlighting for {} lines",
             editor.highlight.len()
@@ -5754,6 +5830,14 @@ impl WindowState {
             self.highlight_in_flight_since = None;
             self.highlight_in_flight_generation = 0;
             self.editor_dirty = false;
+            self.editor_dirty_rows = None;
+            self.editor_scroll_shift = 0;
+            self.editor_gutter_dirty = false;
+            self.editor_gutter_dirty_rows = None;
+            self.editor_gutter_scroll_shift = 0;
+            self.editor_gutter_cache = None;
+            self.editor_scroll_accum_y = 0.0;
+            self.editor_scroll_accum_x = 0.0;
             self.focus = Focus::Terminal;
             self.relayout(config);
         }
@@ -5838,16 +5922,15 @@ impl WindowState {
         }
     }
 
-    fn editor_state(&self) -> Option<(u64, usize, usize, usize, usize, usize)> {
-        self.editor.as_ref().map(|editor| {
-            (
-                editor.revision,
-                editor.lines.len(),
-                editor.scroll_row,
-                editor.scroll_col,
-                editor.cursor_row,
-                editor.cursor_col,
-            )
+    fn editor_state(&self) -> Option<EditorSnapshot> {
+        self.editor.as_ref().map(|editor| EditorSnapshot {
+            revision: editor.revision,
+            lines: editor.lines.len(),
+            scroll_row: editor.scroll_row,
+            scroll_col: editor.scroll_col,
+            cursor_row: editor.cursor_row,
+            cursor_col: editor.cursor_col,
+            selection_anchor: editor.selection_anchor,
         })
     }
 
@@ -5855,9 +5938,12 @@ impl WindowState {
         if !self.editor_dirty {
             self.editor_dirty = true;
             self.editor_dirty_rows = Some(Vec::new());
+            self.editor_scroll_shift = 0;
         }
         if full {
             self.editor_dirty_rows = None;
+            self.editor_scroll_shift = 0;
+            self.mark_editor_gutter_changed(true, None);
         } else if let Some(row) = row
             && let Some(rows) = &mut self.editor_dirty_rows
             && !rows.contains(&row)
@@ -5866,47 +5952,175 @@ impl WindowState {
         }
     }
 
+    fn mark_editor_gutter_changed(&mut self, full: bool, row: Option<usize>) {
+        if !self.editor_gutter_dirty {
+            self.editor_gutter_dirty = true;
+            self.editor_gutter_dirty_rows = Some(Vec::new());
+            self.editor_gutter_scroll_shift = 0;
+        }
+        if full {
+            self.editor_gutter_dirty_rows = None;
+            self.editor_gutter_scroll_shift = 0;
+        } else if let Some(row) = row
+            && let Some(rows) = &mut self.editor_gutter_dirty_rows
+            && !rows.contains(&row)
+        {
+            rows.push(row);
+        }
+    }
+
+    fn mark_editor_scrolled(&mut self, delta_rows: i32) {
+        if delta_rows == 0 {
+            return;
+        }
+        if !self.editor_dirty {
+            self.editor_dirty = true;
+            self.editor_dirty_rows = Some(Vec::new());
+            self.editor_scroll_shift = delta_rows;
+        } else if let Some(rows) = &mut self.editor_dirty_rows {
+            self.editor_scroll_shift = self.editor_scroll_shift.saturating_add(delta_rows);
+            rows.retain_mut(|row| {
+                let shifted = *row as isize - delta_rows as isize;
+                if shifted >= 0 {
+                    *row = shifted as usize;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+
+        if !self.editor_gutter_dirty {
+            self.editor_gutter_dirty = true;
+            self.editor_gutter_dirty_rows = Some(Vec::new());
+            self.editor_gutter_scroll_shift = delta_rows;
+        } else if let Some(rows) = &mut self.editor_gutter_dirty_rows {
+            self.editor_gutter_scroll_shift =
+                self.editor_gutter_scroll_shift.saturating_add(delta_rows);
+            rows.retain_mut(|row| {
+                let shifted = *row as isize - delta_rows as isize;
+                if shifted >= 0 {
+                    *row = shifted as usize;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    /// Recompute `gutter` and `text` rects when the number of digits in the
+    /// line-number gutter changes (e.g. 999 -> 1000 lines).
+    fn sync_editor_gutter_width(&mut self) -> bool {
+        let Some(editor) = &self.editor else {
+            return false;
+        };
+        let Some(layout) = &mut self.view.editor else {
+            return false;
+        };
+        if self.diff_view.is_some() {
+            return false;
+        }
+        let digits = editor_gutter_digits(editor.lines.len());
+        if layout.gutter_digits == digits {
+            return false;
+        }
+        let scale = self.renderer.scale_factor() as f32;
+        let metrics = self.renderer.cell_metrics();
+        let gutter_width = (digits as f32 * metrics.width).ceil();
+        let gutter_gap = (10.0 * scale).round().max(4.0);
+        layout.gutter.width = gutter_width;
+        layout.gutter_digits = digits;
+        let text_x = layout.gutter.right() + gutter_gap;
+        layout.text.x = text_x;
+        layout.text.width = (layout.panel.right() - layout.padding - text_x).max(1.0);
+        true
+    }
+
     /// Decide how much of the editor needs reshaping after a key, click or
-    /// paste. Shape only the edited row when possible; scrolling or line
-    /// insertions still require a full refresh.
-    fn after_editor_change(&mut self, before: Option<(u64, usize, usize, usize, usize, usize)>) {
+    /// paste. Shape only the edited row when possible; vertical scrolling
+    /// rotates existing row buffers and only shapes newly exposed rows.
+    fn after_editor_change(&mut self, before: Option<EditorSnapshot>) {
+        if self.sync_editor_gutter_width() {
+            self.mark_editor_changed(true, None);
+            return;
+        }
         let Some(editor) = &self.editor else {
             return;
         };
-        let Some((revision, lines, scroll_row, scroll_col, cursor_row, cursor_col)) = before else {
+        let Some(before) = before else {
             self.mark_editor_changed(true, None);
             return;
         };
 
-        let changed = editor.revision != revision
-            || editor.lines.len() != lines
-            || editor.scroll_row != scroll_row
-            || editor.scroll_col != scroll_col
-            || editor.cursor_row != cursor_row
-            || editor.cursor_col != cursor_col;
+        let content_changed = editor.revision != before.revision;
+        let scroll_row_changed = editor.scroll_row != before.scroll_row;
+        let scroll_col_changed = editor.scroll_col != before.scroll_col;
+        let cursor_row_changed = editor.cursor_row != before.cursor_row;
+        let changed = content_changed
+            || editor.lines.len() != before.lines
+            || scroll_row_changed
+            || scroll_col_changed
+            || cursor_row_changed
+            || editor.cursor_col != before.cursor_col
+            || editor.selection_anchor != before.selection_anchor;
         if !changed {
             return;
         }
 
-        if editor.scroll_row != scroll_row
-            || editor.scroll_col != scroll_col
-            || editor.lines.len() != lines
+        let new_scroll_row = editor.scroll_row;
+        let new_cursor_row = editor.cursor_row;
+
+        if scroll_col_changed
+            || editor.lines.len() != before.lines
+            || (content_changed && (editor.last_edit_multiline || cursor_row_changed))
         {
             self.mark_editor_changed(true, None);
-        } else if editor.revision != revision {
-            let row = editor.cursor_row.saturating_sub(editor.scroll_row);
+        } else if scroll_row_changed {
+            let delta = new_scroll_row as isize - before.scroll_row as isize;
+            let row = new_cursor_row.saturating_sub(new_scroll_row);
+            self.mark_editor_scrolled(delta.clamp(i32::MIN as isize, i32::MAX as isize) as i32);
+            if content_changed {
+                self.mark_editor_changed(false, Some(row));
+            }
+            if cursor_row_changed {
+                if before.cursor_row >= new_scroll_row {
+                    self.mark_editor_gutter_changed(
+                        false,
+                        Some(before.cursor_row - new_scroll_row),
+                    );
+                }
+                if new_cursor_row >= new_scroll_row {
+                    self.mark_editor_gutter_changed(false, Some(new_cursor_row - new_scroll_row));
+                }
+            }
+        } else if content_changed {
+            let row = new_cursor_row.saturating_sub(new_scroll_row);
             self.mark_editor_changed(false, Some(row));
-        } else {
-            // Only the cursor moved; the text buffers are still valid.
-            self.mark_editor_changed(false, None);
+        } else if cursor_row_changed {
+            // Only the active line highlight in the gutter needs updating.
+            if before.cursor_row >= new_scroll_row {
+                self.mark_editor_gutter_changed(false, Some(before.cursor_row - new_scroll_row));
+            }
+            if new_cursor_row >= new_scroll_row {
+                self.mark_editor_gutter_changed(false, Some(new_cursor_row - new_scroll_row));
+            }
         }
+        // If only the cursor or selection moved, `editor_dirty` stays false:
+        // `render()` updates the cursor in-place without rebuilding or
+        // reshaping any text buffers.
     }
 
     fn handle_editor_key(&mut self, event: &winit::event::KeyEvent, config: &Config) -> bool {
         let ctrl = self.modifiers.control_key();
         let alt = self.modifiers.alt_key();
+        let shift = self.modifiers.shift_key();
         let super_key = self.modifiers.super_key();
-        let command = ctrl || super_key;
+        let command = if cfg!(target_os = "macos") {
+            super_key && !ctrl
+        } else {
+            ctrl && !super_key
+        };
 
         if event.state != ElementState::Pressed || self.editor.is_none() {
             return false;
@@ -5934,11 +6148,56 @@ impl WindowState {
             match code {
                 // Cmd/Ctrl+Shift+S is a split alias and must reach the global
                 // handler; plain Cmd/Ctrl+S still saves.
-                KeyCode::KeyS if self.modifiers.shift_key() => {
+                KeyCode::KeyS if shift => {
                     return false;
                 }
                 KeyCode::KeyS => {
                     self.save_editor();
+                    return true;
+                }
+                KeyCode::KeyZ if shift => {
+                    if let Some(editor) = &mut self.editor
+                        && editor.redo()
+                    {
+                        self.ensure_editor_visible();
+                        self.window.request_redraw();
+                    }
+                    return true;
+                }
+                KeyCode::KeyZ => {
+                    if let Some(editor) = &mut self.editor
+                        && editor.undo()
+                    {
+                        self.ensure_editor_visible();
+                        self.window.request_redraw();
+                    }
+                    return true;
+                }
+                KeyCode::KeyY if !cfg!(target_os = "macos") => {
+                    if let Some(editor) = &mut self.editor
+                        && editor.redo()
+                    {
+                        self.ensure_editor_visible();
+                        self.window.request_redraw();
+                    }
+                    return true;
+                }
+                KeyCode::KeyA => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.select_all();
+                    }
+                    self.window.request_redraw();
+                    return true;
+                }
+                KeyCode::KeyC => {
+                    self.copy_from_editor();
+                    return true;
+                }
+                // Closing the whole session is intentional even while editing.
+                // The editor keeps its buffer if other sessions remain.
+                KeyCode::KeyX if shift => return false,
+                KeyCode::KeyX => {
+                    self.cut_from_editor();
                     return true;
                 }
                 KeyCode::KeyV => {
@@ -5949,9 +6208,6 @@ impl WindowState {
                     self.close_editor(config);
                     return true;
                 }
-                // Closing the whole session is intentional even while editing.
-                // The editor keeps its buffer if other sessions remain.
-                KeyCode::KeyX if self.modifiers.shift_key() => return false,
                 // Split and pane-zoom shortcuts stay global even while editing.
                 KeyCode::ArrowLeft
                 | KeyCode::ArrowRight
@@ -5959,19 +6215,91 @@ impl WindowState {
                 | KeyCode::ArrowDown
                 | KeyCode::KeyD
                 | KeyCode::Enter
-                    if self.modifiers.shift_key() =>
+                    if shift =>
                 {
                     return false;
                 }
-                // No selection/undo yet; keep these away from the terminal.
-                KeyCode::KeyC
-                | KeyCode::KeyA
-                | KeyCode::KeyK
-                | KeyCode::Backspace
-                | KeyCode::ArrowLeft
-                | KeyCode::ArrowRight
-                | KeyCode::ArrowUp
-                | KeyCode::ArrowDown => return true,
+                KeyCode::Backspace => {
+                    if let Some(editor) = &mut self.editor {
+                        if cfg!(target_os = "macos") {
+                            editor.delete_to_line_start();
+                        } else {
+                            editor.delete_word_backward();
+                        }
+                    }
+                    self.ensure_editor_visible();
+                    self.window.request_redraw();
+                    return true;
+                }
+                KeyCode::Delete => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.delete_word_forward();
+                    }
+                    self.ensure_editor_visible();
+                    self.window.request_redraw();
+                    return true;
+                }
+                KeyCode::ArrowLeft => {
+                    if let Some(editor) = &mut self.editor {
+                        if cfg!(target_os = "macos") {
+                            editor.move_home_selecting(false);
+                        } else {
+                            editor.move_word_left_selecting(false);
+                        }
+                    }
+                    self.ensure_editor_visible();
+                    self.window.request_redraw();
+                    return true;
+                }
+                KeyCode::ArrowRight => {
+                    if let Some(editor) = &mut self.editor {
+                        if cfg!(target_os = "macos") {
+                            editor.move_end_selecting(false);
+                        } else {
+                            editor.move_word_right_selecting(false);
+                        }
+                    }
+                    self.ensure_editor_visible();
+                    self.window.request_redraw();
+                    return true;
+                }
+                KeyCode::ArrowUp => {
+                    if cfg!(target_os = "macos")
+                        && let Some(editor) = &mut self.editor
+                    {
+                        editor.move_doc_start_selecting(false);
+                        self.ensure_editor_visible();
+                        self.window.request_redraw();
+                    }
+                    return true;
+                }
+                KeyCode::ArrowDown => {
+                    if cfg!(target_os = "macos")
+                        && let Some(editor) = &mut self.editor
+                    {
+                        editor.move_doc_end_selecting(false);
+                        self.ensure_editor_visible();
+                        self.window.request_redraw();
+                    }
+                    return true;
+                }
+                KeyCode::Home => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.move_doc_start_selecting(shift);
+                    }
+                    self.ensure_editor_visible();
+                    self.window.request_redraw();
+                    return true;
+                }
+                KeyCode::End => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.move_doc_end_selecting(shift);
+                    }
+                    self.ensure_editor_visible();
+                    self.window.request_redraw();
+                    return true;
+                }
+                KeyCode::KeyK => return true,
                 // Let global shortcuts (new tab, split, sidebar, tabs, quit) run.
                 KeyCode::KeyT
                 | KeyCode::KeyB
@@ -6000,6 +6328,40 @@ impl WindowState {
         }
 
         if alt {
+            if let Key::Named(named) = &event.logical_key {
+                let handled = match named {
+                    NamedKey::ArrowLeft => {
+                        if let Some(editor) = &mut self.editor {
+                            editor.move_word_left_selecting(shift);
+                        }
+                        true
+                    }
+                    NamedKey::ArrowRight => {
+                        if let Some(editor) = &mut self.editor {
+                            editor.move_word_right_selecting(shift);
+                        }
+                        true
+                    }
+                    NamedKey::Backspace => {
+                        if let Some(editor) = &mut self.editor {
+                            editor.delete_word_backward();
+                        }
+                        true
+                    }
+                    NamedKey::Delete => {
+                        if let Some(editor) = &mut self.editor {
+                            editor.delete_word_forward();
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    self.ensure_editor_visible();
+                    self.window.request_redraw();
+                    return true;
+                }
+            }
             // Avoid sending Alt-composed text to the shell while editing.
             if let Some(text) = &event.text
                 && !text.is_empty()
@@ -6024,16 +6386,26 @@ impl WindowState {
 
             match named {
                 NamedKey::Escape => {
-                    self.close_editor(config);
+                    if self.editor.as_ref().is_some_and(Editor::has_selection) {
+                        if let Some(editor) = &mut self.editor {
+                            editor.clear_selection();
+                        }
+                    } else {
+                        self.close_editor(config);
+                    }
                 }
                 NamedKey::Enter => {
                     if let Some(editor) = &mut self.editor {
-                        editor.insert_char('\n');
+                        editor.insert_newline();
                     }
                 }
                 NamedKey::Tab => {
                     if let Some(editor) = &mut self.editor {
-                        editor.insert_str("    ");
+                        if shift {
+                            editor.unindent();
+                        } else {
+                            editor.indent();
+                        }
                     }
                 }
                 NamedKey::Space => {
@@ -6053,42 +6425,42 @@ impl WindowState {
                 }
                 NamedKey::ArrowLeft => {
                     if let Some(editor) = &mut self.editor {
-                        editor.move_left();
+                        editor.move_left_selecting(shift);
                     }
                 }
                 NamedKey::ArrowRight => {
                     if let Some(editor) = &mut self.editor {
-                        editor.move_right();
+                        editor.move_right_selecting(shift);
                     }
                 }
                 NamedKey::ArrowUp => {
                     if let Some(editor) = &mut self.editor {
-                        editor.move_up();
+                        editor.move_up_selecting(shift);
                     }
                 }
                 NamedKey::ArrowDown => {
                     if let Some(editor) = &mut self.editor {
-                        editor.move_down();
+                        editor.move_down_selecting(shift);
                     }
                 }
                 NamedKey::Home => {
                     if let Some(editor) = &mut self.editor {
-                        editor.move_home();
+                        editor.move_home_selecting(shift);
                     }
                 }
                 NamedKey::End => {
                     if let Some(editor) = &mut self.editor {
-                        editor.move_end();
+                        editor.move_end_selecting(shift);
                     }
                 }
                 NamedKey::PageUp => {
                     if let Some(editor) = &mut self.editor {
-                        editor.page_up(page_rows);
+                        editor.page_up_selecting(page_rows, shift);
                     }
                 }
                 NamedKey::PageDown => {
                     if let Some(editor) = &mut self.editor {
-                        editor.page_down(page_rows);
+                        editor.page_down_selecting(page_rows, shift);
                     }
                 }
                 _ => {}
@@ -6121,6 +6493,41 @@ impl WindowState {
         self.clipboard.as_mut()
     }
 
+    fn copy_from_editor(&mut self) {
+        let Some(text) = self.editor.as_ref().and_then(Editor::selected_text) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        match self.clipboard() {
+            Some(clipboard) => {
+                if let Err(error) = clipboard.set_text(text) {
+                    log::warn!("clipboard copy failed: {error}");
+                }
+            }
+            None => log::warn!("clipboard is unavailable"),
+        }
+    }
+
+    fn cut_from_editor(&mut self) {
+        let Some(text) = self.editor.as_mut().and_then(Editor::cut_selection) else {
+            return;
+        };
+        if !text.is_empty() {
+            match self.clipboard() {
+                Some(clipboard) => {
+                    if let Err(error) = clipboard.set_text(text) {
+                        log::warn!("clipboard copy failed: {error}");
+                    }
+                }
+                None => log::warn!("clipboard is unavailable"),
+            }
+        }
+        self.ensure_editor_visible();
+        self.window.request_redraw();
+    }
+
     fn paste_into_editor(&mut self) {
         let text = self
             .clipboard()
@@ -6138,7 +6545,7 @@ impl WindowState {
         }
     }
 
-    fn set_editor_cursor_from_point(&mut self, position: PhysicalPosition<f64>) {
+    fn handle_editor_press(&mut self, position: PhysicalPosition<f64>) {
         let Some(layout) = self.view.editor else {
             return;
         };
@@ -6146,6 +6553,23 @@ impl WindowState {
             return;
         };
         let metrics = self.renderer.cell_metrics();
+        let (x, y) = (position.x as f32, position.y as f32);
+
+        // Clicking a line number in the gutter selects that entire line.
+        if layout.gutter.width > 0.0 && layout.gutter.contains(x, y) {
+            let row = editor.scroll_row
+                + ((y - layout.gutter.y) / metrics.height).floor().max(0.0) as usize;
+            let before = self.editor_state();
+            self.last_editor_click = None;
+            if let Some(editor) = &mut self.editor {
+                editor.select_line(row);
+            }
+            self.ensure_editor_visible();
+            self.after_editor_change(before);
+            self.window.request_redraw();
+            return;
+        }
+
         let Some((row, col)) = editor_cursor_for_point(
             layout.text,
             metrics,
@@ -6157,8 +6581,60 @@ impl WindowState {
         };
 
         let before = self.editor_state();
+        if self.modifiers.shift_key() {
+            self.last_editor_click = None;
+            if let Some(editor) = &mut self.editor {
+                editor.extend_selection_to(row, col);
+            }
+            self.drag = Some(DragState::EditorSelection);
+        } else {
+            let now = Instant::now();
+            let count = match self.last_editor_click {
+                Some((time, last_row, last_col, last_count))
+                    if last_row == row
+                        && last_col == col
+                        && now.duration_since(time) < Duration::from_millis(400) =>
+                {
+                    (last_count % 3) + 1
+                }
+                _ => 1,
+            };
+            self.last_editor_click = Some((now, row, col, count));
+
+            if let Some(editor) = &mut self.editor {
+                match count {
+                    2 => editor.select_word_at(row, col),
+                    3 => editor.select_line(row),
+                    _ => {
+                        editor.set_cursor(row, col);
+                        self.drag = Some(DragState::EditorSelection);
+                    }
+                }
+            }
+        }
+        self.ensure_editor_visible();
+        self.after_editor_change(before);
+        self.window.request_redraw();
+    }
+
+    fn extend_editor_selection_from_point(&mut self, position: PhysicalPosition<f64>) {
+        let Some(layout) = self.view.editor else {
+            return;
+        };
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        let metrics = self.renderer.cell_metrics();
+        let (row, col) = editor_cursor_for_point_clamped(
+            layout.text,
+            metrics,
+            editor.scroll_row,
+            editor.scroll_col,
+            position,
+        );
+        let before = self.editor_state();
         if let Some(editor) = &mut self.editor {
-            editor.set_cursor(row, col);
+            editor.extend_selection_to(row, col);
         }
         self.ensure_editor_visible();
         self.after_editor_change(before);
@@ -6704,12 +7180,16 @@ impl WindowState {
             active_tab: self.workspace.active_index(),
             tabs,
             collapsed_tabs,
+            sidebar_width: Some(self.sidebar_width),
         })
     }
 
     fn apply_config(&mut self, old: &Config, config: &Config) {
         if old.font_family != config.font_family {
             log::warn!("font_family changes require a restart");
+        }
+        if (old.sidebar_width - config.sidebar_width).abs() > f32::EPSILON {
+            self.sidebar_width = config.sidebar_width;
         }
         if old.render_mode != config.render_mode {
             log::warn!("render.mode changes require a restart");
@@ -6740,6 +7220,7 @@ impl WindowState {
         self.frame_dominant.clear();
         self.prompt_trims.clear();
         self.editor_frame_cache = None;
+        self.editor_gutter_cache = None;
         self.diff_frame_cache = None;
         self.mark_editor_changed(true, None);
         self.clear_link_hover();
@@ -7955,6 +8436,24 @@ impl WindowState {
                         self.relayout(config);
                     }
                 }
+                DragState::EditorSelection => {
+                    self.extend_editor_selection_from_point(position);
+                    self.set_cursor(CursorIcon::Text);
+                }
+                DragState::Sidebar => {
+                    let scale = (self.renderer.scale_factor() as f32).max(0.5);
+                    let window_width = self.window.inner_size().width as f32;
+                    let width_logical = sidebar::clamp_width_logical(
+                        position.x as f32 / scale,
+                        window_width,
+                        scale,
+                    );
+                    if (width_logical - self.sidebar_width).abs() > f32::EPSILON {
+                        self.sidebar_width = width_logical;
+                        self.relayout(config);
+                    }
+                    self.set_cursor(CursorIcon::ColResize);
+                }
                 DragState::Pane(mut pane_drag) => {
                     let threshold = 4.0 * self.renderer.scale_factor();
                     let dx = position.x - pane_drag.start_cursor.x;
@@ -8073,6 +8572,12 @@ impl WindowState {
             self.window.request_redraw();
         }
 
+        let sidebar_divider_hovered = self.sidebar_divider_at(x, y);
+        if sidebar_divider_hovered != self.sidebar_divider_hovered {
+            self.sidebar_divider_hovered = sidebar_divider_hovered;
+            self.window.request_redraw();
+        }
+
         let cursor = if let Some((_, button)) = self.topbar_hover {
             if button.is_some() {
                 CursorIcon::Pointer
@@ -8081,6 +8586,14 @@ impl WindowState {
             }
         } else if let Some(direction) = self.resize_direction_at(x, y) {
             cursor_for_resize(direction)
+        } else if sidebar_divider_hovered || self.editor_divider_at(x, y) {
+            CursorIcon::ColResize
+        } else if self
+            .view
+            .editor
+            .is_some_and(|panel| self.diff_view.is_none() && panel.text.contains(x, y))
+        {
+            CursorIcon::Text
         } else if self.title_hover.is_some()
             || self.about_hover.is_some()
             || self.hovered_link.is_some()
@@ -8142,6 +8655,16 @@ impl WindowState {
 
         if state == ElementState::Released && matches!(self.drag, Some(DragState::Pane(_))) {
             self.finish_pane_drag(config);
+            return;
+        }
+
+        if state == ElementState::Released
+            && let Some(drag) = self.drag.take()
+        {
+            if matches!(drag, DragState::Sidebar) {
+                self.save_session(config, false);
+            }
+            self.window.request_redraw();
             return;
         }
 
@@ -8316,6 +8839,13 @@ impl WindowState {
                 return;
             }
 
+            if self.sidebar_divider_at(x, y) {
+                self.drag = Some(DragState::Sidebar);
+                self.set_cursor(CursorIcon::ColResize);
+                self.window.request_redraw();
+                return;
+            }
+
             if self.view.sidebar.rect.width > 0.0 {
                 if let Some(hit) = sidebar::hit_test(&self.view.sidebar, x, y) {
                     match hit {
@@ -8417,7 +8947,7 @@ impl WindowState {
                     self.diff_frame_cache = None;
                 } else {
                     self.focus = Focus::Editor;
-                    self.set_editor_cursor_from_point(self.cursor_position);
+                    self.handle_editor_press(self.cursor_position);
                 }
                 self.window.request_redraw();
             }
@@ -8581,26 +9111,79 @@ impl WindowState {
             && layout.panel.contains(x, y)
         {
             let metrics = self.renderer.cell_metrics();
-            let rows = match delta {
-                MouseScrollDelta::LineDelta(_, y) => y * 3.0,
-                MouseScrollDelta::PixelDelta(position) => position.y as f32 / metrics.height,
+            let (rows_delta, cols_delta) = match delta {
+                MouseScrollDelta::LineDelta(x, y) => {
+                    if self.modifiers.shift_key() && x == 0.0 {
+                        (0.0, y * 4.0)
+                    } else {
+                        (y * 3.0, x * 4.0)
+                    }
+                }
+                MouseScrollDelta::PixelDelta(position) => {
+                    if self.modifiers.shift_key() && position.x == 0.0 {
+                        (0.0, position.y as f32 / metrics.width)
+                    } else {
+                        (
+                            position.y as f32 / metrics.height,
+                            position.x as f32 / metrics.width,
+                        )
+                    }
+                }
             };
             if self.diff_view.is_some() {
                 if self.modifiers.shift_key() {
-                    self.scroll_diff(0.0, rows);
+                    self.scroll_diff(0.0, cols_delta);
                 } else {
-                    self.scroll_diff(rows, 0.0);
+                    self.scroll_diff(rows_delta, cols_delta);
                 }
                 return;
             }
             let visible_rows = (layout.text.height / metrics.height).floor().max(1.0) as usize;
-            if let Some(editor) = &mut self.editor {
-                let max_scroll = editor.lines.len().saturating_sub(visible_rows) as i32;
-                editor.scroll_row =
-                    (editor.scroll_row as i32 - rows.round() as i32).clamp(0, max_scroll) as usize;
+            let visible_cols = (layout.text.width / metrics.width).floor().max(1.0) as usize;
+            self.editor_scroll_accum_y += rows_delta;
+            self.editor_scroll_accum_x += cols_delta;
+            let row_steps = self.editor_scroll_accum_y.trunc() as i32;
+            let col_steps = self.editor_scroll_accum_x.trunc() as i32;
+            self.editor_scroll_accum_y -= row_steps as f32;
+            self.editor_scroll_accum_x -= col_steps as f32;
+
+            if row_steps == 0 && col_steps == 0 {
+                return;
             }
-            self.window.request_redraw();
-            self.mark_editor_changed(true, None);
+
+            let mut scroll_row_delta = 0i32;
+            let mut scroll_col_changed = false;
+            if let Some(editor) = &mut self.editor {
+                if row_steps != 0 {
+                    let old_row = editor.scroll_row;
+                    let max_scroll = editor.lines.len().saturating_sub(visible_rows) as i32;
+                    editor.scroll_row =
+                        (editor.scroll_row as i32 - row_steps).clamp(0, max_scroll) as usize;
+                    scroll_row_delta = editor.scroll_row as i32 - old_row as i32;
+                }
+                if col_steps != 0 {
+                    let old_col = editor.scroll_col;
+                    let max_line = editor
+                        .lines
+                        .iter()
+                        .skip(editor.scroll_row)
+                        .take(visible_rows)
+                        .map(|line| line.chars().count())
+                        .max()
+                        .unwrap_or(0);
+                    let max_col = max_line.saturating_sub(visible_cols / 2) as i32;
+                    editor.scroll_col =
+                        (editor.scroll_col as i32 - col_steps).clamp(0, max_col) as usize;
+                    scroll_col_changed = editor.scroll_col != old_col;
+                }
+            }
+            if scroll_col_changed {
+                self.mark_editor_changed(true, None);
+                self.window.request_redraw();
+            } else if scroll_row_delta != 0 {
+                self.mark_editor_scrolled(scroll_row_delta);
+                self.window.request_redraw();
+            }
             return;
         }
 
@@ -8798,6 +9381,20 @@ impl WindowState {
                 }
             })
             .map(|divider| divider.split_id)
+    }
+
+    fn sidebar_divider_at(&self, x: f32, y: f32) -> bool {
+        if !self.sidebar.visible || self.view.sidebar.collapsed {
+            return false;
+        }
+        let rect = self.view.sidebar.rect;
+        if rect.width <= 0.0 {
+            return false;
+        }
+        let threshold = (4.0 * self.renderer.scale_factor() as f32).max(2.0);
+        let border = rect.right();
+
+        x >= border - threshold && x <= border + threshold && y >= rect.y && y <= rect.bottom()
     }
 
     fn editor_divider_at(&self, x: f32, y: f32) -> bool {
@@ -9360,9 +9957,15 @@ impl WindowState {
                 .zip(self.view.editor)
                 .map(|(editor, layout)| {
                     let cached = (!self.editor_dirty)
-                        .then(|| self.editor_frame_cache.clone())
+                        .then(|| self.editor_frame_cache.take())
                         .flatten();
-                    let frame = if let Some(frame) = cached {
+                    let frame = if let Some(mut frame) = cached {
+                        // Update only the cursor position in-place when text
+                        // buffers did not change (refcount is 1 -> zero clones).
+                        let rows = frame.rows.len();
+                        let cols = frame.cols;
+                        Arc::make_mut(&mut frame).cursor = editor_cursor(editor, rows, cols);
+                        self.editor_frame_cache = Some(frame.clone());
                         frame
                     } else {
                         let frame =
@@ -9371,6 +9974,34 @@ impl WindowState {
                         frame
                     };
                     (layout.text, frame)
+                })
+        };
+
+        let editor_gutter_frame = if self.diff_view.is_some() {
+            None
+        } else {
+            self.editor
+                .as_ref()
+                .zip(self.view.editor)
+                .filter(|(_, layout)| layout.gutter.width > 0.0)
+                .map(|(editor, layout)| {
+                    let cached = (!self.editor_gutter_dirty)
+                        .then(|| self.editor_gutter_cache.clone())
+                        .flatten();
+                    let frame = if let Some(frame) = cached {
+                        frame
+                    } else {
+                        let frame = Arc::new(build_editor_gutter_frame(
+                            editor,
+                            layout.gutter,
+                            layout.gutter_digits,
+                            metrics,
+                            theme,
+                        ));
+                        self.editor_gutter_cache = Some(frame.clone());
+                        frame
+                    };
+                    (layout.gutter, frame)
                 })
         };
 
@@ -9670,6 +10301,48 @@ impl WindowState {
             push_cursor_quads(&mut quads, *content, frame, metrics, theme);
         }
         if let Some((content, frame)) = &editor_frame {
+            if let Some(editor) = &self.editor
+                && let Some((start, end)) = editor.selection_range()
+            {
+                let visible_rows = frame.rows.len();
+                let visible_cols = frame.cols;
+                let selection_color = to_linear(theme.selection, 1.0);
+                for row_index in 0..visible_rows {
+                    let line_index = editor.scroll_row + row_index;
+                    if line_index < start.row || line_index > end.row {
+                        continue;
+                    }
+                    let line_len = editor
+                        .lines
+                        .get(line_index)
+                        .map_or(0, |line| line.chars().count());
+                    let sel_start = if line_index == start.row {
+                        start.col
+                    } else {
+                        0
+                    };
+                    let sel_end = if line_index == end.row {
+                        end.col
+                    } else {
+                        line_len + 1
+                    };
+                    if sel_end <= editor.scroll_col {
+                        continue;
+                    }
+                    let vis_start = sel_start.saturating_sub(editor.scroll_col);
+                    let vis_end = sel_end.saturating_sub(editor.scroll_col).min(visible_cols);
+                    if vis_end <= vis_start {
+                        continue;
+                    }
+                    quads.push(Quad::new(
+                        content.x + vis_start as f32 * metrics.width,
+                        content.y + row_index as f32 * metrics.height,
+                        (vis_end - vis_start) as f32 * metrics.width,
+                        metrics.height,
+                        selection_color,
+                    ));
+                }
+            }
             push_cursor_quads(&mut quads, *content, frame.as_ref(), metrics, theme);
         }
 
@@ -9715,6 +10388,18 @@ impl WindowState {
                 1.0,
                 to_linear(theme.border, 1.0),
             ));
+            if self.diff_view.is_none() && layout.gutter.width > 0.0 {
+                let separator_x = (layout.gutter.right()
+                    + (layout.text.x - layout.gutter.right()) * 0.45)
+                    .round();
+                quads.push(Quad::new(
+                    separator_x,
+                    layout.header.bottom(),
+                    1.0,
+                    (layout.panel.bottom() - layout.header.bottom()).max(0.0),
+                    to_linear(theme.border, 0.55),
+                ));
+            }
 
             let focused_panel = matches!(self.focus, Focus::Editor | Focus::Diff);
             let thickness = if focused_panel {
@@ -10266,6 +10951,7 @@ impl WindowState {
                 frame: frame.as_ref(),
                 dirty: self.dirty_panes.contains(id),
                 dirty_rows: dirty_rows.clone(),
+                scroll_shift: 0,
                 ghost: if Some(*id) == ghost_pane {
                     ghost.clone()
                 } else {
@@ -10277,6 +10963,18 @@ impl WindowState {
                     .or(notice_occlusion),
             })
             .collect();
+        if let Some((content, frame)) = editor_gutter_frame.as_ref() {
+            scene_panes.push(PaneLayer {
+                id: EDITOR_GUTTER_LAYER_ID,
+                content: *content,
+                frame: frame.as_ref(),
+                dirty: self.editor_gutter_dirty,
+                dirty_rows: self.editor_gutter_dirty_rows.clone(),
+                scroll_shift: self.editor_gutter_scroll_shift,
+                ghost: None,
+                text_occlusion: None,
+            });
+        }
         if let Some((content, frame)) = diff_frame.as_ref().or(editor_frame.as_ref()) {
             scene_panes.push(PaneLayer {
                 id: 0,
@@ -10287,6 +10985,11 @@ impl WindowState {
                     None
                 } else {
                     self.editor_dirty_rows.clone()
+                },
+                scroll_shift: if diff_frame.is_some() {
+                    0
+                } else {
+                    self.editor_scroll_shift
                 },
                 ghost: None,
                 text_occlusion: ime_occlusion
@@ -10315,6 +11018,11 @@ impl WindowState {
 
         self.dirty_panes.clear();
         self.editor_dirty = false;
+        self.editor_dirty_rows = None;
+        self.editor_scroll_shift = 0;
+        self.editor_gutter_dirty = false;
+        self.editor_gutter_dirty_rows = None;
+        self.editor_gutter_scroll_shift = 0;
     }
 
     fn set_ime_cursor_area(&self, x: f32, y: f32, width: f32, height: f32) {
@@ -10624,12 +11332,24 @@ impl WindowState {
             layout.rect.height,
             to_linear(theme.sidebar_background, 1.0),
         ));
+        let dragging_sidebar = matches!(self.drag, Some(DragState::Sidebar));
+        let border_active = dragging_sidebar || self.sidebar_divider_hovered;
+        let border_width = if border_active {
+            (2.0 * scale).round().max(1.0)
+        } else {
+            1.0
+        };
+        let border_color = if border_active {
+            theme.accent
+        } else {
+            theme.border
+        };
         quads.push(Quad::new(
-            layout.rect.right() - 1.0,
+            layout.rect.right() - border_width,
             layout.rect.y,
-            1.0,
+            border_width,
             layout.rect.height,
-            to_linear(theme.border, 1.0),
+            to_linear(border_color, 1.0),
         ));
         if layout.header.height > 0.0 {
             quads.push(Quad::new(
@@ -13137,6 +13857,81 @@ fn editor_cursor_for_point(
     Some((scroll_row + row, scroll_col + column))
 }
 
+fn editor_cursor_for_point_clamped(
+    text: Rect,
+    metrics: CellMetrics,
+    scroll_row: usize,
+    scroll_col: usize,
+    position: PhysicalPosition<f64>,
+) -> (usize, usize) {
+    let x = (position.x as f32).clamp(text.x, text.right());
+    let y = (position.y as f32).clamp(text.y, (text.bottom() - 1.0).max(text.y));
+    let column = ((x - text.x) / metrics.width).round().max(0.0) as usize;
+    let row = ((y - text.y) / metrics.height).floor().max(0.0) as usize;
+    (scroll_row + row, scroll_col + column)
+}
+
+fn editor_gutter_digits(line_count: usize) -> usize {
+    let mut n = line_count.max(1);
+    let mut digits = 0usize;
+    while n > 0 {
+        n /= 10;
+        digits += 1;
+    }
+    digits.max(3)
+}
+
+fn build_editor_gutter_frame(
+    editor: &Editor,
+    gutter: Rect,
+    digits: usize,
+    metrics: CellMetrics,
+    theme: &Theme,
+) -> Frame {
+    let rows = (gutter.height / metrics.height).floor().max(1.0) as usize;
+    let total_lines = editor.lines.len();
+    let mut frame_rows = Vec::with_capacity(rows);
+
+    for index in 0..rows {
+        let mut row = Row::default();
+        let line_index = editor.scroll_row + index;
+        if line_index < total_lines {
+            let text = format!("{:>width$}", line_index + 1, width = digits);
+            let color = if line_index == editor.cursor_row {
+                theme.foreground
+            } else {
+                theme.sidebar_text_dim
+            };
+            row.runs.push(Run::plain(0..text.len(), color));
+            row.text = text;
+        }
+        frame_rows.push(row);
+    }
+
+    Frame {
+        rows: frame_rows,
+        cols: digits,
+        cursor: None,
+        background: theme.background,
+    }
+}
+
+fn editor_cursor(editor: &Editor, rows: usize, cols: usize) -> Option<Cursor> {
+    if editor.cursor_row >= editor.scroll_row
+        && editor.cursor_row < editor.scroll_row + rows
+        && editor.cursor_col >= editor.scroll_col
+        && editor.cursor_col < editor.scroll_col + cols
+    {
+        Some(Cursor {
+            row: editor.cursor_row - editor.scroll_row,
+            col: editor.cursor_col - editor.scroll_col,
+            shape: CursorShapeKind::Beam,
+        })
+    } else {
+        None
+    }
+}
+
 fn build_editor_frame(editor: &Editor, text: Rect, metrics: CellMetrics, theme: &Theme) -> Frame {
     let cols = (text.width / metrics.width).floor().max(1.0) as usize;
     let rows = (text.height / metrics.height).floor().max(1.0) as usize;
@@ -13152,21 +13947,35 @@ fn build_editor_frame(editor: &Editor, text: Rect, metrics: CellMetrics, theme: 
             let end_byte = start_byte + text.len();
 
             if !text.is_empty() {
+                let mut covered = 0usize;
                 if let Some(spans) = editor.highlight.get(line_index) {
                     for span in spans {
                         let start = span.range.start.max(start_byte);
                         let end = span.range.end.min(end_byte);
-                        if start < end {
-                            row.runs.push(Run::plain(
-                                (start - start_byte)..(end - start_byte),
-                                span.color,
-                            ));
+                        if start >= end {
+                            continue;
                         }
+                        let local_start = start - start_byte;
+                        let local_end = end - start_byte;
+                        if local_start < covered
+                            || !text.is_char_boundary(local_start)
+                            || !text.is_char_boundary(local_end)
+                        {
+                            continue;
+                        }
+                        if local_start > covered {
+                            row.runs
+                                .push(Run::plain(covered..local_start, theme.foreground));
+                        }
+                        row.runs
+                            .push(Run::plain(local_start..local_end, span.color));
+                        covered = local_end;
                     }
                 }
 
-                if row.runs.is_empty() {
-                    row.runs.push(Run::plain(0..text.len(), theme.foreground));
+                if covered < text.len() {
+                    row.runs
+                        .push(Run::plain(covered..text.len(), theme.foreground));
                 }
 
                 row.text = text;
@@ -13175,19 +13984,7 @@ fn build_editor_frame(editor: &Editor, text: Rect, metrics: CellMetrics, theme: 
         frame_rows.push(row);
     }
 
-    let cursor = if editor.cursor_row >= editor.scroll_row
-        && editor.cursor_row < editor.scroll_row + rows
-        && editor.cursor_col >= editor.scroll_col
-        && editor.cursor_col < editor.scroll_col + cols
-    {
-        Some(Cursor {
-            row: editor.cursor_row - editor.scroll_row,
-            col: editor.cursor_col - editor.scroll_col,
-            shape: CursorShapeKind::Beam,
-        })
-    } else {
-        None
-    };
+    let cursor = editor_cursor(editor, rows, cols);
 
     Frame {
         rows: frame_rows,

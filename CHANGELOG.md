@@ -6,8 +6,30 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+### Added
+
+- El editor integrado incluye un margen izquierdo con números de línea (con
+  resaltado de la línea activa y selección de línea al hacer clic), selección de
+  texto (ratón, doble/triple clic, `Shift+flechas`/`Home`/`End`/`PgUp`/`PgDn`,
+  `Cmd/Ctrl+A`), cortar/copiar/pegar sobre la selección, historial acotado de
+  deshacer/rehacer por deltas (`Cmd+Z`/`Cmd+Shift+Z` en macOS;
+  `Ctrl+Z`/`Ctrl+Shift+Z`/`Ctrl+Y` en Linux/Windows), navegación y borrado por
+  palabras, indentación/desindentación de bloques (`Tab`/`Shift+Tab`) y
+  auto-indentación al pulsar `Enter`.
+- La barra lateral de sesiones y archivos se puede redimensionar arrastrando su
+  borde derecho, con indicador visual al pasar el cursor y persistencia del
+  ancho en la sesión.
+
 ### Fixed
 
+- El editor integrado ya no oculta caracteres recién escritos mientras el
+  resaltado de sintaxis está pendiente: al editar se invalidan los rangos
+  obsoletos de la línea afectada, se alinean las líneas siguientes y el
+  renderizador cubre siempre el 100 % del texto visible.
+- El desplazamiento en el editor ahora acumula eventos de trackpad de alta
+  frecuencia, rota los búferes de texto ya conformados para dar forma solo a
+  las filas nuevas y evita reconstruir el fotograma cuando solo cambia el
+  cursor o la selección.
 - Una segunda instancia no sobrescribe las pestañas ni el scrollback de la
   primera: restaura la sesión en modo de solo lectura y la barra de título
   avisa cuando la sesión es temporal. Un directorio de sesión de solo lectura

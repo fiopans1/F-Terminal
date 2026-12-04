@@ -148,6 +148,7 @@ fn restores_tabs_panes_and_session_keys() {
             },
         ],
         collapsed_tabs: vec![0],
+        sidebar_width: None,
     };
 
     let mut workspace = Workspace::new();
@@ -795,4 +796,79 @@ fn editor_click_maps_to_scrolled_cells() {
         editor_cursor_for_point(text, metrics, 0, 0, PhysicalPosition::new(5.0, 10.0)),
         None
     );
+}
+
+#[test]
+fn build_editor_frame_fills_gaps_and_trailing_text_when_highlight_is_stale() {
+    let path =
+        std::env::temp_dir().join(format!("f-terminal-editor-frame-{}.rs", std::process::id()));
+    std::fs::write(&path, "let value = 42;").unwrap();
+    let mut editor = Editor::open(&path).unwrap();
+    let accent = Rgb {
+        r: 120,
+        g: 200,
+        b: 255,
+    };
+    // Simulate stale highlight that only covers bytes 0..3 ("let") while the
+    // line is already longer.
+    editor.highlight = vec![vec![StyledSpan {
+        range: 0..3,
+        color: accent,
+    }]];
+
+    let theme = Theme::tokyo_night();
+    let frame = build_editor_frame(
+        &editor,
+        Rect::new(0.0, 0.0, 400.0, 40.0),
+        CellMetrics {
+            width: 10.0,
+            height: 20.0,
+        },
+        &theme,
+    );
+    let row = &frame.rows[0];
+    assert_eq!(row.text, "let value = 42;");
+    assert_eq!(row.runs.len(), 2);
+    assert_eq!(row.runs[0].range, 0..3);
+    assert_eq!(row.runs[0].color, accent);
+    assert_eq!(row.runs[1].range, 3..row.text.len());
+    assert_eq!(row.runs[1].color, theme.foreground);
+
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn editor_gutter_formats_line_numbers_and_highlights_active_row() {
+    assert_eq!(editor_gutter_digits(1), 3);
+    assert_eq!(editor_gutter_digits(999), 3);
+    assert_eq!(editor_gutter_digits(1000), 4);
+
+    let path = std::env::temp_dir().join(format!(
+        "f-terminal-editor-gutter-{}.rs",
+        std::process::id()
+    ));
+    std::fs::write(&path, "one\ntwo\nthree").unwrap();
+    let mut editor = Editor::open(&path).unwrap();
+    editor.set_cursor(1, 0);
+
+    let theme = Theme::tokyo_night();
+    let frame = build_editor_gutter_frame(
+        &editor,
+        Rect::new(0.0, 0.0, 40.0, 80.0),
+        3,
+        CellMetrics {
+            width: 10.0,
+            height: 20.0,
+        },
+        &theme,
+    );
+    assert_eq!(frame.rows.len(), 4);
+    assert_eq!(frame.rows[0].text, "  1");
+    assert_eq!(frame.rows[0].runs[0].color, theme.sidebar_text_dim);
+    assert_eq!(frame.rows[1].text, "  2");
+    assert_eq!(frame.rows[1].runs[0].color, theme.foreground);
+    assert_eq!(frame.rows[2].text, "  3");
+    assert_eq!(frame.rows[3].text, "");
+
+    std::fs::remove_file(path).ok();
 }

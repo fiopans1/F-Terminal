@@ -23,6 +23,11 @@ pub struct PaneLayer<'a> {
     pub dirty: bool,
     /// Rows that need reshaping when `dirty` is true. `None` means all rows.
     pub dirty_rows: Option<Vec<usize>>,
+    /// Vertical scroll shift in rows since the previous rendered frame.
+    /// Positive means scrolled down (rows moved up); negative means scrolled up.
+    /// Allows `TextPipeline` to rotate existing shaped row buffers and only
+    /// reshape the newly exposed rows.
+    pub scroll_shift: i32,
     /// Optional inline completion ghost text.
     pub ghost: Option<GhostText>,
     /// Opaque overlay on top of a text row (for example IME composition).

@@ -2437,6 +2437,7 @@ impl GitWindow {
                 frame,
                 dirty: true,
                 dirty_rows: None,
+                scroll_shift: 0,
                 ghost: None,
                 text_occlusion: None,
             });

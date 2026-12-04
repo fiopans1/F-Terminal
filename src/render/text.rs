@@ -343,10 +343,37 @@ impl TextPipeline {
                 width: pane.content.width,
                 theme,
             };
-            let dirty_rows = if reset {
+            let dirty_rows = if reset || pane.dirty_rows.is_none() {
                 None
             } else {
-                pane.dirty_rows.as_ref()
+                let row_count = buffers.rows.len();
+                let shift = pane.scroll_shift;
+                if shift != 0 && shift.unsigned_abs() as usize >= row_count {
+                    None
+                } else {
+                    if shift > 0 {
+                        let count = shift as usize;
+                        buffers.rows.rotate_left(count);
+                        for row in (row_count - count)..row_count {
+                            if let (Some(buffer), Some(source)) =
+                                (buffers.rows.get_mut(row), pane.frame.rows.get(row))
+                            {
+                                fill_row_buffer(buffer, source, font_system, style);
+                            }
+                        }
+                    } else if shift < 0 {
+                        let count = shift.unsigned_abs() as usize;
+                        buffers.rows.rotate_right(count);
+                        for row in 0..count {
+                            if let (Some(buffer), Some(source)) =
+                                (buffers.rows.get_mut(row), pane.frame.rows.get(row))
+                            {
+                                fill_row_buffer(buffer, source, font_system, style);
+                            }
+                        }
+                    }
+                    pane.dirty_rows.as_ref()
+                }
             };
             match dirty_rows {
                 Some(rows) => {

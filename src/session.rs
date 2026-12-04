@@ -44,6 +44,8 @@ pub struct SessionState {
     pub active_tab: usize,
     pub tabs: Vec<SavedTab>,
     pub collapsed_tabs: Vec<usize>,
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
 }
 
 impl Default for SessionState {
@@ -54,6 +56,7 @@ impl Default for SessionState {
             active_tab: 0,
             tabs: Vec::new(),
             collapsed_tabs: Vec::new(),
+            sidebar_width: None,
         }
     }
 }

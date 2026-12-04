@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -8,8 +9,55 @@ use anyhow::{Context, Result, bail};
 use crate::highlight::StyledSpan;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_UNDO_OPS: usize = 512;
+const MAX_UNDO_BYTES: usize = 2 * 1024 * 1024;
+const MAX_COALESCE_BYTES: usize = 256;
+const TAB_WIDTH: usize = 4;
 
-/// Tiny UTF-8 text editor used by the integrated editor panel.
+/// A character position in the editor buffer (`row` = line index, `col` = Unicode
+/// scalar value offset within that line).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Pos {
+    pub row: usize,
+    pub col: usize,
+}
+
+impl Pos {
+    pub const fn new(row: usize, col: usize) -> Self {
+        Self { row, col }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    Insert,
+    Backspace,
+    Delete,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct EditOp {
+    id: u64,
+    start: Pos,
+    old_end: Pos,
+    new_end: Pos,
+    deleted: String,
+    inserted: String,
+    before_cursor: Pos,
+    before_anchor: Option<Pos>,
+    after_cursor: Pos,
+    after_anchor: Option<Pos>,
+    kind: EditKind,
+}
+
+impl EditOp {
+    fn mem_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.deleted.capacity() + self.inserted.capacity()
+    }
+}
+
+/// Tiny, low-memory UTF-8 text editor used by the integrated editor panel.
 pub struct Editor {
     pub path: PathBuf,
     pub lines: Vec<String>,
@@ -17,6 +65,9 @@ pub struct Editor {
     pub cursor_row: usize,
     /// Cursor position within the line, in Unicode scalar values.
     pub cursor_col: usize,
+    /// Anchor of the active selection, if any. When equal to the cursor, the
+    /// selection is empty.
+    pub selection_anchor: Option<Pos>,
     pub scroll_row: usize,
     pub scroll_col: usize,
     pub dirty: bool,
@@ -24,8 +75,18 @@ pub struct Editor {
     disk_modified: Option<SystemTime>,
     /// Increments whenever the buffer content changes.
     pub revision: u64,
+    /// Set when the last content mutation touched more than a single line so
+    /// the renderer knows it cannot reshape just the cursor row.
+    pub last_edit_multiline: bool,
     pub highlight: Vec<Vec<StyledSpan>>,
     pub highlight_dirty: bool,
+    undo_stack: VecDeque<EditOp>,
+    redo_stack: Vec<EditOp>,
+    undo_bytes: usize,
+    next_op_id: u64,
+    saved_state_id: Option<u64>,
+    /// Prevents coalescing across explicit boundaries (cursor move, save, etc.).
+    coalesce_broken: bool,
 }
 
 impl Editor {
@@ -59,20 +120,30 @@ impl Editor {
             lines,
             cursor_row: 0,
             cursor_col: 0,
+            selection_anchor: None,
             scroll_row: 0,
             scroll_col: 0,
             dirty: false,
             disk_modified,
             revision: 0,
+            last_edit_multiline: false,
             highlight: Vec::new(),
             highlight_dirty: true,
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+            undo_bytes: 0,
+            next_op_id: 1,
+            saved_state_id: Some(0),
+            coalesce_broken: true,
         })
     }
 
     pub fn save(&mut self) -> Result<()> {
         fs::write(&self.path, self.lines.join("\n"))
             .with_context(|| format!("failed to write {}", self.path.display()))?;
+        self.saved_state_id = Some(self.current_state_id());
         self.dirty = false;
+        self.coalesce_broken = true;
         self.disk_modified = fs::metadata(&self.path)
             .and_then(|meta| meta.modified())
             .ok();
@@ -88,10 +159,110 @@ impl Editor {
             != self.disk_modified
     }
 
-    fn mark_dirty(&mut self) {
-        self.dirty = true;
-        self.revision = self.revision.wrapping_add(1);
-        self.highlight_dirty = true;
+    pub fn cursor(&self) -> Pos {
+        Pos::new(self.cursor_row, self.cursor_col)
+    }
+
+    /// Ordered `(start, end)` selection range, or `None` if nothing is selected.
+    pub fn selection_range(&self) -> Option<(Pos, Pos)> {
+        let anchor = self.selection_anchor?;
+        let cursor = self.cursor();
+        if anchor == cursor {
+            None
+        } else if anchor < cursor {
+            Some((anchor, cursor))
+        } else {
+            Some((cursor, anchor))
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection_range().is_some()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    pub fn select_all(&mut self) {
+        self.coalesce_broken = true;
+        let last_row = self.lines.len().saturating_sub(1);
+        let last_col = char_len(&self.lines[last_row]);
+        self.selection_anchor = Some(Pos::new(0, 0));
+        self.cursor_row = last_row;
+        self.cursor_col = last_col;
+    }
+
+    /// Select the word (or contiguous punctuation/whitespace run) under `(row, col)`.
+    pub fn select_word_at(&mut self, row: usize, col: usize) {
+        self.coalesce_broken = true;
+        let row = row.min(self.lines.len().saturating_sub(1));
+        let line = &self.lines[row];
+        let len = char_len(line);
+        if len == 0 {
+            self.cursor_row = row;
+            self.cursor_col = 0;
+            self.selection_anchor = None;
+            return;
+        }
+        let col = col.min(len.saturating_sub(1));
+        let byte = byte_index(line, col);
+        let Some(target_char) = line[byte..].chars().next() else {
+            return;
+        };
+        let target_class = char_class(target_char);
+        let left_len = line[..byte]
+            .chars()
+            .rev()
+            .take_while(|ch| char_class(*ch) == target_class)
+            .count();
+        let right_len = line[byte..]
+            .chars()
+            .take_while(|ch| char_class(*ch) == target_class)
+            .count();
+        self.selection_anchor = Some(Pos::new(row, col - left_len));
+        self.cursor_row = row;
+        self.cursor_col = col + right_len;
+    }
+
+    /// Select the entire line `row`, including its trailing newline when not
+    /// the last line.
+    pub fn select_line(&mut self, row: usize) {
+        self.coalesce_broken = true;
+        let row = row.min(self.lines.len().saturating_sub(1));
+        self.selection_anchor = Some(Pos::new(row, 0));
+        if row + 1 < self.lines.len() {
+            self.cursor_row = row + 1;
+            self.cursor_col = 0;
+        } else {
+            self.cursor_row = row;
+            self.cursor_col = char_len(&self.lines[row]);
+        }
+    }
+
+    /// Extend (or start) a selection from the current anchor/cursor to `(row, col)`.
+    pub fn extend_selection_to(&mut self, row: usize, col: usize) {
+        self.coalesce_broken = true;
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.cursor());
+        }
+        self.cursor_row = row.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = col.min(char_len(&self.lines[self.cursor_row]));
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection_range()?;
+        Some(self.extract_range(start, end))
+    }
+
+    #[cfg(test)]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
     }
 
     pub fn char_to_byte(line: &str, char_index: usize) -> usize {
@@ -103,10 +274,18 @@ impl Editor {
             self.insert_newline();
             return;
         }
-        let byte = byte_index(&self.lines[self.cursor_row], self.cursor_col);
-        self.lines[self.cursor_row].insert(byte, character);
-        self.cursor_col += 1;
-        self.mark_dirty();
+        if character == '\t' {
+            self.insert_str("    ");
+            return;
+        }
+        let mut buf = [0u8; 4];
+        let text = character.encode_utf8(&mut buf);
+        let kind = if self.has_selection() {
+            EditKind::Other
+        } else {
+            EditKind::Insert
+        };
+        self.replace_selection_with(text, kind);
     }
 
     pub fn insert_str(&mut self, text: &str) {
@@ -124,65 +303,289 @@ impl Editor {
         } else {
             text
         };
-        let row = self.cursor_row;
-        let byte = byte_index(&self.lines[row], self.cursor_col);
-        if let Some((first, rest)) = text.split_once('\n') {
-            let tail = self.lines[row].split_off(byte);
-            self.lines[row].push_str(first);
-            let mut inserted: Vec<String> = rest.split('\n').map(str::to_owned).collect();
-            if let Some(last) = inserted.last_mut() {
-                self.cursor_col = char_len(last);
-                last.push_str(&tail);
-            }
-            self.cursor_row += inserted.len();
-            self.lines.splice(row + 1..row + 1, inserted);
+
+        let kind = if !self.has_selection() && !text.contains('\n') && text.chars().count() == 1 {
+            EditKind::Insert
         } else {
-            self.lines[row].insert_str(byte, &text);
-            self.cursor_col += char_len(&text);
-        }
-        self.mark_dirty();
+            EditKind::Other
+        };
+        self.replace_selection_with(&text, kind);
     }
 
-    fn insert_newline(&mut self) {
-        let byte = byte_index(&self.lines[self.cursor_row], self.cursor_col);
-        let rest = self.lines[self.cursor_row].split_off(byte);
-        self.lines.insert(self.cursor_row + 1, rest);
-        self.cursor_row += 1;
-        self.cursor_col = 0;
-        self.mark_dirty();
+    pub fn insert_newline(&mut self) {
+        // Preserve leading indentation from the current line (up to the
+        // insertion column) so code stays aligned as you press Enter.
+        let insert_pos = self
+            .selection_range()
+            .map(|(start, _)| start)
+            .unwrap_or_else(|| self.cursor());
+        let line = &self.lines[insert_pos.row];
+        let indent_chars = line
+            .chars()
+            .take(insert_pos.col)
+            .take_while(|ch| *ch == ' ')
+            .count();
+
+        if indent_chars == 0 {
+            self.replace_selection_with("\n", EditKind::Other);
+        } else {
+            let mut text = String::with_capacity(1 + indent_chars);
+            text.push('\n');
+            for _ in 0..indent_chars {
+                text.push(' ');
+            }
+            self.replace_selection_with(&text, EditKind::Other);
+        }
+    }
+
+    /// Delete the current selection, returning `true` if anything was deleted.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection_range() else {
+            return false;
+        };
+        self.record_edit(start, end, "", EditKind::Other, None);
+        true
+    }
+
+    /// Cut the current selection and return the removed text.
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let text = self.selected_text()?;
+        self.delete_selection();
+        Some(text)
     }
 
     pub fn backspace(&mut self) {
-        if self.cursor_col > 0 {
-            let byte = byte_index(&self.lines[self.cursor_row], self.cursor_col - 1);
-            self.lines[self.cursor_row].remove(byte);
-            self.cursor_col -= 1;
-            self.mark_dirty();
-        } else if self.cursor_row > 0 {
-            let previous_row = self.cursor_row - 1;
-            let previous_len = char_len(&self.lines[previous_row]);
-            let current = self.lines.remove(self.cursor_row);
-            self.lines[previous_row].push_str(&current);
-            self.cursor_row = previous_row;
-            self.cursor_col = previous_len;
-            self.mark_dirty();
+        if self.delete_selection() {
+            return;
         }
+        let end = self.cursor();
+        let start = if end.col > 0 {
+            Pos::new(end.row, end.col - 1)
+        } else if end.row > 0 {
+            Pos::new(end.row - 1, char_len(&self.lines[end.row - 1]))
+        } else {
+            return;
+        };
+        let kind = if start.row == end.row {
+            EditKind::Backspace
+        } else {
+            EditKind::Other
+        };
+        self.record_edit(start, end, "", kind, None);
     }
 
     pub fn delete(&mut self) {
-        let line_len = char_len(&self.lines[self.cursor_row]);
-        if self.cursor_col < line_len {
-            let byte = byte_index(&self.lines[self.cursor_row], self.cursor_col);
-            self.lines[self.cursor_row].remove(byte);
-            self.mark_dirty();
-        } else if self.cursor_row + 1 < self.lines.len() {
-            let next = self.lines.remove(self.cursor_row + 1);
-            self.lines[self.cursor_row].push_str(&next);
-            self.mark_dirty();
+        if self.delete_selection() {
+            return;
+        }
+        let start = self.cursor();
+        let line_len = char_len(&self.lines[start.row]);
+        let end = if start.col < line_len {
+            Pos::new(start.row, start.col + 1)
+        } else if start.row + 1 < self.lines.len() {
+            Pos::new(start.row + 1, 0)
+        } else {
+            return;
+        };
+        let kind = if start.row == end.row {
+            EditKind::Delete
+        } else {
+            EditKind::Other
+        };
+        self.record_edit(start, end, "", kind, None);
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let end = self.cursor();
+        let start = self.word_left_pos(end);
+        if start < end {
+            self.record_edit(start, end, "", EditKind::Other, None);
         }
     }
 
-    pub fn move_left(&mut self) {
+    pub fn delete_word_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let start = self.cursor();
+        let end = self.word_right_pos(start);
+        if start < end {
+            self.record_edit(start, end, "", EditKind::Other, None);
+        }
+    }
+
+    pub fn delete_to_line_start(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let end = self.cursor();
+        if end.col == 0 {
+            if end.row > 0 {
+                let start = Pos::new(end.row - 1, char_len(&self.lines[end.row - 1]));
+                self.record_edit(start, end, "", EditKind::Other, None);
+            }
+            return;
+        }
+        let start = Pos::new(end.row, 0);
+        self.record_edit(start, end, "", EditKind::Other, None);
+    }
+
+    /// Indent the selected lines (when spanning multiple lines), or insert
+    /// `TAB_WIDTH` spaces at the cursor/selection.
+    pub fn indent(&mut self) {
+        if let Some((start, end)) = self.selection_range()
+            && start.row != end.row
+        {
+            let first_row = start.row;
+            let last_row = if end.col == 0 && end.row > start.row {
+                end.row - 1
+            } else {
+                end.row
+            };
+            let range_start = Pos::new(first_row, 0);
+            let range_end = Pos::new(last_row, char_len(&self.lines[last_row]));
+
+            let mut replacement = String::new();
+            for (offset, line) in self.lines[first_row..=last_row].iter().enumerate() {
+                if offset > 0 {
+                    replacement.push('\n');
+                }
+                replacement.push_str("    ");
+                replacement.push_str(line);
+            }
+
+            let before_cursor = self.cursor();
+            let before_anchor = self.selection_anchor;
+            let shift_pos = |pos: Pos| -> Pos {
+                if pos.row >= first_row && pos.row <= last_row {
+                    Pos::new(pos.row, pos.col + TAB_WIDTH)
+                } else {
+                    pos
+                }
+            };
+            let after_cursor = shift_pos(before_cursor);
+            let after_anchor = before_anchor.map(shift_pos);
+            self.record_edit_with_selection(
+                range_start,
+                range_end,
+                &replacement,
+                EditKind::Other,
+                after_cursor,
+                after_anchor,
+            );
+            return;
+        }
+        self.replace_selection_with("    ", EditKind::Other);
+    }
+
+    /// Unindent the current line or all selected lines by up to `TAB_WIDTH`
+    /// leading spaces.
+    pub fn unindent(&mut self) {
+        let (first_row, last_row) = if let Some((start, end)) = self.selection_range() {
+            let last = if end.col == 0 && end.row > start.row {
+                end.row - 1
+            } else {
+                end.row
+            };
+            (start.row, last)
+        } else {
+            (self.cursor_row, self.cursor_row)
+        };
+
+        let mut removed_any = false;
+        let mut removed_counts = Vec::with_capacity(last_row - first_row + 1);
+        for line in &self.lines[first_row..=last_row] {
+            let spaces = line
+                .bytes()
+                .take(TAB_WIDTH)
+                .take_while(|byte| *byte == b' ')
+                .count();
+            if spaces > 0 {
+                removed_any = true;
+            }
+            removed_counts.push(spaces);
+        }
+        if !removed_any {
+            return;
+        }
+
+        let range_start = Pos::new(first_row, 0);
+        let range_end = Pos::new(last_row, char_len(&self.lines[last_row]));
+        let mut replacement = String::new();
+        for (offset, row) in (first_row..=last_row).enumerate() {
+            if offset > 0 {
+                replacement.push('\n');
+            }
+            replacement.push_str(&self.lines[row][removed_counts[offset]..]);
+        }
+
+        let shift_pos = |pos: Pos| -> Pos {
+            if pos.row >= first_row && pos.row <= last_row {
+                let removed = removed_counts[pos.row - first_row];
+                Pos::new(pos.row, pos.col.saturating_sub(removed))
+            } else {
+                pos
+            }
+        };
+        let after_cursor = shift_pos(self.cursor());
+        let after_anchor = self.selection_anchor.map(shift_pos);
+        self.record_edit_with_selection(
+            range_start,
+            range_end,
+            &replacement,
+            EditKind::Other,
+            after_cursor,
+            after_anchor,
+        );
+    }
+
+    /// Undo the last edit operation. Returns `true` if the buffer changed.
+    pub fn undo(&mut self) -> bool {
+        let Some(op) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        self.undo_bytes = self.undo_bytes.saturating_sub(op.mem_bytes());
+        let multiline = op.start.row != op.new_end.row || op.start.row != op.old_end.row;
+        self.apply_replace(op.start, op.new_end, &op.deleted);
+        self.cursor_row = op.before_cursor.row;
+        self.cursor_col = op.before_cursor.col;
+        self.selection_anchor = op.before_anchor;
+        self.redo_stack.push(op);
+        self.coalesce_broken = true;
+        self.mark_content_changed(multiline);
+        true
+    }
+
+    /// Redo the last undone edit operation. Returns `true` if the buffer changed.
+    pub fn redo(&mut self) -> bool {
+        let Some(op) = self.redo_stack.pop() else {
+            return false;
+        };
+        let multiline = op.start.row != op.old_end.row || op.start.row != op.new_end.row;
+        self.apply_replace(op.start, op.old_end, &op.inserted);
+        self.cursor_row = op.after_cursor.row;
+        self.cursor_col = op.after_cursor.col;
+        self.selection_anchor = op.after_anchor;
+        self.undo_bytes = self.undo_bytes.saturating_add(op.mem_bytes());
+        self.undo_stack.push_back(op);
+        self.evict_undo_if_needed();
+        self.coalesce_broken = true;
+        self.mark_content_changed(multiline);
+        true
+    }
+
+    pub fn move_left_selecting(&mut self, extend: bool) {
+        self.coalesce_broken = true;
+        if !extend && let Some((start, _)) = self.selection_range() {
+            self.cursor_row = start.row;
+            self.cursor_col = start.col;
+            self.selection_anchor = None;
+            return;
+        }
+        self.prepare_move(extend);
         if self.cursor_col > 0 {
             self.cursor_col -= 1;
         } else if self.cursor_row > 0 {
@@ -191,7 +594,20 @@ impl Editor {
         }
     }
 
+    #[cfg(test)]
     pub fn move_right(&mut self) {
+        self.move_right_selecting(false);
+    }
+
+    pub fn move_right_selecting(&mut self, extend: bool) {
+        self.coalesce_broken = true;
+        if !extend && let Some((_, end)) = self.selection_range() {
+            self.cursor_row = end.row;
+            self.cursor_col = end.col;
+            self.selection_anchor = None;
+            return;
+        }
+        self.prepare_move(extend);
         if self.cursor_col < char_len(&self.lines[self.cursor_row]) {
             self.cursor_col += 1;
         } else if self.cursor_row + 1 < self.lines.len() {
@@ -200,39 +616,102 @@ impl Editor {
         }
     }
 
-    pub fn move_up(&mut self) {
+    pub fn move_word_left_selecting(&mut self, extend: bool) {
+        self.coalesce_broken = true;
+        self.prepare_move(extend);
+        let pos = self.word_left_pos(self.cursor());
+        self.cursor_row = pos.row;
+        self.cursor_col = pos.col;
+    }
+
+    pub fn move_word_right_selecting(&mut self, extend: bool) {
+        self.coalesce_broken = true;
+        self.prepare_move(extend);
+        let pos = self.word_right_pos(self.cursor());
+        self.cursor_row = pos.row;
+        self.cursor_col = pos.col;
+    }
+
+    pub fn move_up_selecting(&mut self, extend: bool) {
+        self.coalesce_broken = true;
+        self.prepare_move(extend);
         if self.cursor_row > 0 {
             self.cursor_row -= 1;
             self.cursor_col = self.cursor_col.min(char_len(&self.lines[self.cursor_row]));
         }
     }
 
+    #[cfg(test)]
     pub fn move_down(&mut self) {
+        self.move_down_selecting(false);
+    }
+
+    pub fn move_down_selecting(&mut self, extend: bool) {
+        self.coalesce_broken = true;
+        self.prepare_move(extend);
         if self.cursor_row + 1 < self.lines.len() {
             self.cursor_row += 1;
             self.cursor_col = self.cursor_col.min(char_len(&self.lines[self.cursor_row]));
         }
     }
 
-    pub fn move_home(&mut self) {
-        self.cursor_col = 0;
+    pub fn move_home_selecting(&mut self, extend: bool) {
+        self.coalesce_broken = true;
+        self.prepare_move(extend);
+        let first_non_ws = self.lines[self.cursor_row]
+            .chars()
+            .take_while(|ch| ch.is_whitespace())
+            .count();
+        if self.cursor_col != first_non_ws && first_non_ws < char_len(&self.lines[self.cursor_row])
+        {
+            self.cursor_col = first_non_ws;
+        } else {
+            self.cursor_col = 0;
+        }
     }
 
+    #[cfg(test)]
     pub fn move_end(&mut self) {
+        self.move_end_selecting(false);
+    }
+
+    pub fn move_end_selecting(&mut self, extend: bool) {
+        self.coalesce_broken = true;
+        self.prepare_move(extend);
         self.cursor_col = char_len(&self.lines[self.cursor_row]);
     }
 
-    pub fn page_up(&mut self, rows: usize) {
+    pub fn move_doc_start_selecting(&mut self, extend: bool) {
+        self.coalesce_broken = true;
+        self.prepare_move(extend);
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+    }
+
+    pub fn move_doc_end_selecting(&mut self, extend: bool) {
+        self.coalesce_broken = true;
+        self.prepare_move(extend);
+        self.cursor_row = self.lines.len().saturating_sub(1);
+        self.cursor_col = char_len(&self.lines[self.cursor_row]);
+    }
+
+    pub fn page_up_selecting(&mut self, rows: usize, extend: bool) {
+        self.coalesce_broken = true;
+        self.prepare_move(extend);
         self.cursor_row = self.cursor_row.saturating_sub(rows.max(1));
         self.cursor_col = self.cursor_col.min(char_len(&self.lines[self.cursor_row]));
     }
 
-    pub fn page_down(&mut self, rows: usize) {
+    pub fn page_down_selecting(&mut self, rows: usize, extend: bool) {
+        self.coalesce_broken = true;
+        self.prepare_move(extend);
         self.cursor_row = (self.cursor_row + rows.max(1)).min(self.lines.len().saturating_sub(1));
         self.cursor_col = self.cursor_col.min(char_len(&self.lines[self.cursor_row]));
     }
 
     pub fn set_cursor(&mut self, row: usize, col: usize) {
+        self.coalesce_broken = true;
+        self.selection_anchor = None;
         self.cursor_row = row.min(self.lines.len().saturating_sub(1));
         self.cursor_col = col.min(char_len(&self.lines[self.cursor_row]));
     }
@@ -254,6 +733,400 @@ impl Editor {
         } else if self.cursor_col >= self.scroll_col + cols {
             self.scroll_col = self.cursor_col + 1 - cols;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Internals
+    // ------------------------------------------------------------------
+
+    fn current_state_id(&self) -> u64 {
+        self.undo_stack.back().map_or(0, |op| op.id)
+    }
+
+    fn prepare_move(&mut self, extend: bool) {
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor());
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+    }
+
+    fn mark_content_changed(&mut self, multiline: bool) {
+        self.dirty = self.saved_state_id != Some(self.current_state_id());
+        self.revision = self.revision.wrapping_add(1);
+        self.last_edit_multiline = multiline;
+        self.highlight_dirty = true;
+    }
+
+    fn replace_selection_with(&mut self, text: &str, kind: EditKind) {
+        let (start, end) = self
+            .selection_range()
+            .unwrap_or_else(|| (self.cursor(), self.cursor()));
+        self.record_edit(start, end, text, kind, None);
+    }
+
+    fn record_edit(
+        &mut self,
+        start: Pos,
+        end: Pos,
+        inserted: &str,
+        kind: EditKind,
+        after_anchor: Option<Pos>,
+    ) {
+        let before_cursor = self.cursor();
+        let before_anchor = self.selection_anchor;
+        let deleted = self.extract_range(start, end);
+        let new_end = self.apply_replace(start, end, inserted);
+        self.cursor_row = new_end.row;
+        self.cursor_col = new_end.col;
+        self.selection_anchor = after_anchor;
+
+        let multiline = start.row != end.row || start.row != new_end.row;
+        let id = self.alloc_op_id();
+        self.push_undo_op(EditOp {
+            id,
+            start,
+            old_end: end,
+            new_end,
+            deleted,
+            inserted: inserted.to_owned(),
+            before_cursor,
+            before_anchor,
+            after_cursor: new_end,
+            after_anchor,
+            kind,
+        });
+        self.mark_content_changed(multiline);
+    }
+
+    fn record_edit_with_selection(
+        &mut self,
+        start: Pos,
+        end: Pos,
+        inserted: &str,
+        kind: EditKind,
+        after_cursor: Pos,
+        after_anchor: Option<Pos>,
+    ) {
+        let before_cursor = self.cursor();
+        let before_anchor = self.selection_anchor;
+        let deleted = self.extract_range(start, end);
+        let new_end = self.apply_replace(start, end, inserted);
+        self.cursor_row = after_cursor.row.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = after_cursor.col.min(char_len(&self.lines[self.cursor_row]));
+        self.selection_anchor = after_anchor;
+
+        let multiline = start.row != end.row || start.row != new_end.row;
+        let id = self.alloc_op_id();
+        self.push_undo_op(EditOp {
+            id,
+            start,
+            old_end: end,
+            new_end,
+            deleted,
+            inserted: inserted.to_owned(),
+            before_cursor,
+            before_anchor,
+            after_cursor: self.cursor(),
+            after_anchor: self.selection_anchor,
+            kind,
+        });
+        self.mark_content_changed(multiline);
+    }
+
+    fn alloc_op_id(&mut self) -> u64 {
+        let id = self.next_op_id;
+        self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn push_undo_op(&mut self, op: EditOp) {
+        if !self.redo_stack.is_empty() {
+            if let Some(saved) = self.saved_state_id
+                && self.redo_stack.iter().any(|redo| redo.id == saved)
+            {
+                self.saved_state_id = None;
+            }
+            self.redo_stack.clear();
+        }
+
+        if !self.coalesce_broken && self.try_coalesce(&op) {
+            return;
+        }
+        self.coalesce_broken = false;
+
+        self.undo_bytes = self.undo_bytes.saturating_add(op.mem_bytes());
+        self.undo_stack.push_back(op);
+        self.evict_undo_if_needed();
+    }
+
+    fn try_coalesce(&mut self, next: &EditOp) -> bool {
+        let Some(last) = self.undo_stack.back_mut() else {
+            return false;
+        };
+        if last.kind != next.kind {
+            return false;
+        }
+        // Never merge across a saved state boundary so Undo can return to the
+        // exact saved snapshot.
+        if self.saved_state_id == Some(last.id) {
+            return false;
+        }
+
+        let old_bytes = last.mem_bytes();
+        match next.kind {
+            EditKind::Insert => {
+                if !last.deleted.is_empty()
+                    || !next.deleted.is_empty()
+                    || last.new_end != next.start
+                    || last.inserted.len() + next.inserted.len() > MAX_COALESCE_BYTES
+                {
+                    return false;
+                }
+                // Break undo groups when transitioning from non-whitespace to
+                // whitespace so Cmd+Z undoes word-by-word.
+                let last_ws = last
+                    .inserted
+                    .chars()
+                    .last()
+                    .is_some_and(char::is_whitespace);
+                let next_ws = next
+                    .inserted
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace);
+                if !last_ws && next_ws {
+                    return false;
+                }
+                last.inserted.push_str(&next.inserted);
+                last.new_end = next.new_end;
+                last.after_cursor = next.after_cursor;
+                last.after_anchor = next.after_anchor;
+                last.id = next.id;
+            }
+            EditKind::Backspace => {
+                if !last.inserted.is_empty()
+                    || !next.inserted.is_empty()
+                    || next.old_end != last.start
+                    || last.deleted.len() + next.deleted.len() > MAX_COALESCE_BYTES
+                {
+                    return false;
+                }
+                last.deleted.insert_str(0, &next.deleted);
+                last.start = next.start;
+                last.new_end = next.new_end;
+                last.after_cursor = next.after_cursor;
+                last.after_anchor = next.after_anchor;
+                last.id = next.id;
+            }
+            EditKind::Delete => {
+                if !last.inserted.is_empty()
+                    || !next.inserted.is_empty()
+                    || next.start != last.start
+                    || last.deleted.len() + next.deleted.len() > MAX_COALESCE_BYTES
+                {
+                    return false;
+                }
+                last.deleted.push_str(&next.deleted);
+                last.old_end.col += next.old_end.col - next.start.col;
+                last.after_cursor = next.after_cursor;
+                last.after_anchor = next.after_anchor;
+                last.id = next.id;
+            }
+            EditKind::Other => return false,
+        }
+
+        let new_bytes = last.mem_bytes();
+        self.undo_bytes = self
+            .undo_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        true
+    }
+
+    fn evict_undo_if_needed(&mut self) {
+        while self.undo_stack.len() > MAX_UNDO_OPS
+            || (self.undo_stack.len() > 1 && self.undo_bytes > MAX_UNDO_BYTES)
+        {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(evicted.mem_bytes());
+                if self.saved_state_id == Some(evicted.id) || self.saved_state_id == Some(0) {
+                    self.saved_state_id = None;
+                }
+            }
+        }
+    }
+
+    fn extract_range(&self, start: Pos, end: Pos) -> String {
+        if start >= end {
+            return String::new();
+        }
+        if start.row == end.row {
+            let line = &self.lines[start.row];
+            let s = byte_index(line, start.col);
+            let e = byte_index(line, end.col);
+            return line[s..e].to_owned();
+        }
+
+        let start_line = &self.lines[start.row];
+        let s = byte_index(start_line, start.col);
+        let end_line = &self.lines[end.row];
+        let e = byte_index(end_line, end.col);
+
+        let mut capacity = (start_line.len() - s) + e + (end.row - start.row);
+        for line in &self.lines[(start.row + 1)..end.row] {
+            capacity += line.len();
+        }
+
+        let mut out = String::with_capacity(capacity);
+        out.push_str(&start_line[s..]);
+        for line in &self.lines[(start.row + 1)..end.row] {
+            out.push('\n');
+            out.push_str(line);
+        }
+        out.push('\n');
+        out.push_str(&end_line[..e]);
+        out
+    }
+
+    /// Replace `[start, end)` with `replacement` and return the end position
+    /// of the inserted text.
+    fn apply_replace(&mut self, start: Pos, end: Pos, replacement: &str) -> Pos {
+        let old_removed_lines = end.row - start.row;
+
+        // 1. Delete [start, end)
+        if start < end {
+            if start.row == end.row {
+                let s = byte_index(&self.lines[start.row], start.col);
+                let e = byte_index(&self.lines[start.row], end.col);
+                self.lines[start.row].replace_range(s..e, "");
+            } else {
+                let s = byte_index(&self.lines[start.row], start.col);
+                let e = byte_index(&self.lines[end.row], end.col);
+                let tail = self.lines[end.row][e..].to_owned();
+                self.lines[start.row].truncate(s);
+                self.lines[start.row].push_str(&tail);
+                self.lines.drain((start.row + 1)..=end.row);
+            }
+        }
+
+        // 2. Insert replacement at start
+        let new_end = if replacement.is_empty() {
+            start
+        } else {
+            let byte = byte_index(&self.lines[start.row], start.col);
+            if let Some((first, rest)) = replacement.split_once('\n') {
+                let tail = self.lines[start.row].split_off(byte);
+                self.lines[start.row].push_str(first);
+                let mut inserted: Vec<String> = rest.split('\n').map(str::to_owned).collect();
+                let end_col = inserted.last().map_or(0, |line| char_len(line));
+                let end_row = start.row + inserted.len();
+                if let Some(last) = inserted.last_mut() {
+                    last.push_str(&tail);
+                }
+                self.lines
+                    .splice((start.row + 1)..(start.row + 1), inserted);
+                Pos::new(end_row, end_col)
+            } else {
+                self.lines[start.row].insert_str(byte, replacement);
+                Pos::new(start.row, start.col + char_len(replacement))
+            }
+        };
+
+        // Keep cached syntax-highlight lines aligned with line insertions and
+        // deletions, and invalidate the directly modified line(s) so newly
+        // typed text is never clipped by stale byte ranges.
+        if !self.highlight.is_empty() && start.row < self.highlight.len() {
+            let new_added_lines = new_end.row - start.row;
+            if old_removed_lines > 0 {
+                let drain_end = (start.row + 1 + old_removed_lines).min(self.highlight.len());
+                if start.row + 1 < drain_end {
+                    self.highlight.drain((start.row + 1)..drain_end);
+                }
+            }
+            self.highlight[start.row].clear();
+            if new_added_lines > 0 {
+                let insert_at = (start.row + 1).min(self.highlight.len());
+                self.highlight.splice(
+                    insert_at..insert_at,
+                    (0..new_added_lines).map(|_| Vec::new()),
+                );
+            }
+        }
+
+        new_end
+    }
+
+    fn word_left_pos(&self, pos: Pos) -> Pos {
+        if pos.col == 0 {
+            return if pos.row > 0 {
+                Pos::new(pos.row - 1, char_len(&self.lines[pos.row - 1]))
+            } else {
+                pos
+            };
+        }
+        let line = &self.lines[pos.row];
+        let byte = byte_index(line, pos.col);
+        let mut iter = line[..byte].chars().rev().peekable();
+        let mut moved = 0usize;
+        while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
+            iter.next();
+            moved += 1;
+        }
+        if let Some(&first) = iter.peek() {
+            let class = char_class(first);
+            while iter.peek().is_some_and(|ch| char_class(*ch) == class) {
+                iter.next();
+                moved += 1;
+            }
+        }
+        Pos::new(pos.row, pos.col.saturating_sub(moved))
+    }
+
+    fn word_right_pos(&self, pos: Pos) -> Pos {
+        let line = &self.lines[pos.row];
+        let len = char_len(line);
+        if pos.col >= len {
+            return if pos.row + 1 < self.lines.len() {
+                Pos::new(pos.row + 1, 0)
+            } else {
+                pos
+            };
+        }
+        let byte = byte_index(line, pos.col);
+        let mut iter = line[byte..].chars().peekable();
+        let mut moved = 0usize;
+        while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
+            iter.next();
+            moved += 1;
+        }
+        if let Some(&first) = iter.peek() {
+            let class = char_class(first);
+            while iter.peek().is_some_and(|ch| char_class(*ch) == class) {
+                iter.next();
+                moved += 1;
+            }
+        }
+        Pos::new(pos.row, (pos.col + moved).min(len))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Whitespace,
+    Word,
+    Punct,
+}
+
+fn char_class(ch: char) -> CharClass {
+    if ch.is_whitespace() {
+        CharClass::Whitespace
+    } else if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
     }
 }
 
