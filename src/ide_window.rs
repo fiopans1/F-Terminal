@@ -100,7 +100,7 @@ impl IdeTab {
     }
 
     fn closable(&self) -> bool {
-        !matches!(self, Self::Agent { .. })
+        true
     }
 }
 
@@ -202,7 +202,7 @@ impl IdeWindow {
             active_tab: 0,
             split_agent: true,
             focus_split_agent: false,
-            explorer: FileExplorer::empty(explorer_root.clone()),
+            explorer: FileExplorer::empty(explorer_root),
             explorer_scan_id: 0,
             diff_detail: None,
             diff_file_index: 0,
@@ -213,13 +213,6 @@ impl IdeWindow {
             layout: WindowLayout::default(),
             pty_scratch: Vec::new(),
         };
-
-        this.relayout(config);
-        this.load_explorer_root(explorer_root.clone());
-        this.request_diff(explorer_root);
-        if let Some(active_id) = this.ide.store.active_task_id.clone() {
-            this.select_task(&active_id, config);
-        }
         this.relayout(config);
         this
     }
@@ -243,12 +236,24 @@ impl IdeWindow {
     }
 
     pub fn reveal(&mut self, config: &Config) {
+        log::info!("IdeWindow::reveal start");
         self.relayout(config);
         self.draw(config);
         self.window.set_visible(true);
         self.draw(config);
         self.focus();
+
+        // Kick off background explorer/diff and restore active task AFTER the window is visible.
+        if let Some(active_id) = self.ide.store.active_task_id.clone() {
+            log::info!("IdeWindow::reveal restoring active task {active_id}");
+            self.select_task(&active_id, config);
+        } else {
+            let root = self.active_cwd();
+            self.load_explorer_root(root.clone());
+            self.request_diff(root);
+        }
         self.window.request_redraw();
+        log::info!("IdeWindow::reveal done");
     }
 
     pub fn on_pty_ready(&mut self, pane: PaneId) {
@@ -530,6 +535,11 @@ impl IdeWindow {
         initial_command: Option<&str>,
         config: &Config,
     ) -> Option<PaneId> {
+        if !cwd.is_dir() {
+            self.ide
+                .set_notice(format!("Directory does not exist: {}", cwd.display()), true);
+            return None;
+        }
         let pane_id = PaneId(self.next_pane_id);
         self.next_pane_id += 1;
 
@@ -589,14 +599,25 @@ impl IdeWindow {
         self.ide.store.active_task_id = Some(task.id.clone());
         let _ = self.ide.store.save();
 
-        // Find or spawn the agent tab for this task.
+        // 1. If the agent tab is already open in the tab bar, focus it.
         if let Some(idx) = self
             .tabs
             .iter()
             .position(|tab| matches!(tab, IdeTab::Agent { task_id: tid, .. } if tid == task_id))
         {
             self.active_tab = idx;
+        } else if let Some(pane_id) = task.pane_id
+            && self.terminals.contains_key(&pane_id)
+        {
+            // 2. Process is still running in the background after its tab was closed: re-open tab.
+            self.tabs.push(IdeTab::Agent {
+                task_id: task.id.clone(),
+                pane_id,
+                title: task.title.clone(),
+            });
+            self.active_tab = self.tabs.len().saturating_sub(1);
         } else {
+            // 3. First open: spawn the agent PTY.
             let kind = task.kind();
             let cmd = config.agents.launch_command(&kind);
             if let Some(pane_id) = self.spawn_pty_pane(&task.worktree_path, cmd.as_deref(), config)
@@ -687,12 +708,20 @@ impl IdeWindow {
     }
 
     fn close_tab(&mut self, index: usize, config: &Config) {
-        if index >= self.tabs.len() || !self.tabs[index].closable() {
+        if index >= self.tabs.len() {
             return;
         }
         let removed = self.tabs.remove(index);
-        if let IdeTab::Shell { pane_id, .. } | IdeTab::Agent { pane_id, .. } = removed {
-            self.terminals.remove(&pane_id);
+        match removed {
+            // Agent tabs belong to a sidebar session: closing the tab only hides it
+            // while keeping the underlying PTY process alive so clicking the session
+            // in the sidebar re-attaches instantly.
+            IdeTab::Agent { .. } => {}
+            // Standalone shell tabs are not sidebar sessions: closing them terminates the PTY.
+            IdeTab::Shell { pane_id, .. } => {
+                self.terminals.remove(&pane_id);
+            }
+            IdeTab::Editor { .. } | IdeTab::Diff => {}
         }
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
@@ -1167,8 +1196,8 @@ impl IdeWindow {
                     return;
                 }
                 KeyCode::KeyW => {
-                    let idx = self.active_tab;
-                    if self.tabs.get(idx).is_some_and(IdeTab::closable) {
+                    if !self.tabs.is_empty() {
+                        let idx = self.active_tab;
                         self.close_tab(idx, config);
                     } else {
                         self.close_requested = true;
@@ -1536,6 +1565,9 @@ impl IdeWindow {
                 let Some(task) = self.ide.store.get(&task_id).cloned() else {
                     return;
                 };
+                if let Some(pane_id) = task.pane_id {
+                    self.terminals.remove(&pane_id);
+                }
                 self.tabs.retain(|tab| match tab {
                     IdeTab::Agent {
                         task_id: tid,
