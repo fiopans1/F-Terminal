@@ -84,6 +84,18 @@ enabled = true
 show_external = true
 # Intervalo del escaneo de procesos, en milisegundos.
 poll_interval_ms = 2000
+# Directorio base donde se crean los Git worktrees aislados del modo Agent IDE.
+# worktree_dir = "~/.local/share/f-terminal/worktrees"
+# Agente por defecto al crear una nueva tarea ("claude", "codex", "opencode", "junie").
+default_agent = "claude"
+# Prefijo de rama al crear worktrees.
+branch_prefix = "agent/"
+# Comando de preparación opcional ejecutado tras crear un worktree.
+# worktree_setup_command = "pnpm install"
+# Overrides opcionales de comando y argumentos por agente:
+# [agents.presets.claude]
+# command = "claude"
+# args = ["--dangerously-skip-permissions"]
 
 [shell]
 # default = "zsh"

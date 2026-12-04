@@ -1,10 +1,13 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::agents::AgentKind;
 use crate::forge::ForgeTokens;
+use crate::git::worktree;
 use crate::term::color::Theme;
 
 /// How secondary windows share rendering resources.
@@ -69,7 +72,13 @@ pub struct Config {
     pub agents: AgentsConfig,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPresetConfig {
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentsConfig {
     /// Enable process-tree discovery and Agent Mode.
     pub enabled: bool,
@@ -77,6 +86,16 @@ pub struct AgentsConfig {
     pub show_external: bool,
     /// Process scan interval in milliseconds.
     pub poll_interval_ms: u64,
+    /// Optional custom base directory for managed Git worktrees.
+    pub worktree_dir: Option<PathBuf>,
+    /// Default agent preset name when creating a new IDE task.
+    pub default_agent: String,
+    /// Prefix prepended to newly generated worktree branches.
+    pub branch_prefix: String,
+    /// Optional shell command run inside a newly created worktree before launching the agent.
+    pub worktree_setup_command: Option<String>,
+    /// Optional per-agent command and flag overrides.
+    pub presets: HashMap<String, AgentPresetConfig>,
 }
 
 impl Default for AgentsConfig {
@@ -85,7 +104,43 @@ impl Default for AgentsConfig {
             enabled: true,
             show_external: true,
             poll_interval_ms: 2_000,
+            worktree_dir: None,
+            default_agent: "claude".to_owned(),
+            branch_prefix: "agent/".to_owned(),
+            worktree_setup_command: None,
+            presets: HashMap::new(),
         }
+    }
+}
+
+impl AgentsConfig {
+    /// Resolved base directory for managed Git worktrees, expanding a leading `~`.
+    pub fn effective_worktree_dir(&self) -> Option<PathBuf> {
+        if let Some(custom) = &self.worktree_dir {
+            return Some(expand_tilde(custom));
+        }
+        worktree::default_base_dir()
+    }
+
+    /// Build the command line used to launch `kind` inside a task pane.
+    pub fn launch_command(&self, kind: &AgentKind) -> Option<String> {
+        let key = kind.command_name().unwrap_or("").to_ascii_lowercase();
+        if let Some(preset) = self.presets.get(&key) {
+            let cmd = preset.command.trim();
+            if !cmd.is_empty() {
+                if preset.args.is_empty() {
+                    return Some(cmd.to_owned());
+                }
+                let args = preset
+                    .args
+                    .iter()
+                    .map(|arg| shell_quote(arg))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Some(format!("{cmd} {args}"));
+            }
+        }
+        kind.command_name().map(ToOwned::to_owned)
     }
 }
 
@@ -257,10 +312,23 @@ struct FileForgeToken {
 }
 
 #[derive(Deserialize, Default)]
+struct FileAgentPreset {
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
 struct FileAgents {
     enabled: Option<bool>,
     show_external: Option<bool>,
     poll_interval_ms: Option<u64>,
+    worktree_dir: Option<String>,
+    default_agent: Option<String>,
+    branch_prefix: Option<String>,
+    worktree_setup_command: Option<String>,
+    #[serde(default)]
+    presets: HashMap<String, FileAgentPreset>,
 }
 
 impl FileConfig {
@@ -375,6 +443,29 @@ impl FileConfig {
             gitlab: clean_token(self.forge.gitlab.token),
         };
 
+        let worktree_dir = clean_token(self.agents.worktree_dir).map(PathBuf::from);
+        let default_agent = clean_token(self.agents.default_agent)
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_else(|| defaults.agents.default_agent.clone());
+        let branch_prefix = clean_token(self.agents.branch_prefix)
+            .unwrap_or_else(|| defaults.agents.branch_prefix.clone());
+        let worktree_setup_command = clean_token(self.agents.worktree_setup_command);
+        let mut presets = HashMap::new();
+        for (name, preset) in self.agents.presets {
+            let key = name.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            let command = clean_token(preset.command).unwrap_or_else(|| key.clone());
+            presets.insert(
+                key,
+                AgentPresetConfig {
+                    command,
+                    args: preset.args,
+                },
+            );
+        }
+
         config.agents = AgentsConfig {
             enabled: self.agents.enabled.unwrap_or(defaults.agents.enabled),
             show_external: self
@@ -386,6 +477,11 @@ impl FileConfig {
                 .poll_interval_ms
                 .unwrap_or(defaults.agents.poll_interval_ms)
                 .clamp(500, 10_000),
+            worktree_dir,
+            default_agent,
+            branch_prefix,
+            worktree_setup_command,
+            presets,
         };
 
         config
@@ -404,6 +500,35 @@ fn clean_token(token: Option<String>) -> Option<String> {
         let token = token.trim();
         (!token.is_empty()).then(|| token.to_owned())
     })
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        if let Some(home) = home {
+            let rest = raw.trim_start_matches('~').trim_start_matches(['/', '\\']);
+            return if rest.is_empty() {
+                PathBuf::from(home)
+            } else {
+                PathBuf::from(home).join(rest)
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'=' | b':')
+        })
+    {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 /// Persist a runtime font-size change in `config.toml`, keeping the rest of
@@ -625,6 +750,18 @@ enabled = true
 show_external = true
 # Process-tree scan interval in milliseconds (500-10000).
 poll_interval_ms = 2000
+# Base directory for isolated Agent IDE Git worktrees.
+# worktree_dir = "~/.local/share/f-terminal/worktrees"
+# Default agent preset for new Agent IDE tasks ("claude", "codex", "opencode", "junie").
+default_agent = "claude"
+# Branch prefix used when creating worktree tasks.
+branch_prefix = "agent/"
+# Optional setup command executed inside newly created worktrees.
+# worktree_setup_command = "pnpm install"
+# Optional per-agent command and flag overrides:
+# [agents.presets.claude]
+# command = "claude"
+# args = ["--dangerously-skip-permissions"]
 
 [shell]
 # default = "zsh"

@@ -3,6 +3,7 @@ pub mod history;
 pub mod ops;
 pub mod refs;
 pub mod status;
+pub mod worktree;
 
 use std::path::{Path, PathBuf};
 

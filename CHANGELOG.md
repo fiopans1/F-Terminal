@@ -8,6 +8,15 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Added
 
+- Nuevo **modo Agent IDE** integrado en la ventana principal (`Cmd+Shift+I` en
+  macOS; `Ctrl+Shift+I` en Linux/Windows) para orquestar múltiples agentes CLI
+  en paralelo estilo Orca: creación automática de **Git worktrees aislados**
+  (ruta configurable en `[agents].worktree_dir`, prefijo `branch_prefix`,
+  comando de preparación `worktree_setup_command` y presets por agente),
+  persistencia de tareas en `tasks.json`, PTY interactivo en vivo con shell
+  auxiliar opcional, vista diff lateral con envío directo de comentarios al
+  agente, commit/merge (`Merge`, `Squash`, `Rebase & FF`) y creación de Pull
+  Requests / Merge Requests en GitHub y GitLab en un clic.
 - El editor integrado incluye un margen izquierdo con números de línea (con
   resaltado de la línea activa y selección de línea al hacer clic), selección de
   texto (ratón, doble/triple clic, `Shift+flechas`/`Home`/`End`/`PgUp`/`PgDn`,

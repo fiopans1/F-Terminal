@@ -111,6 +111,29 @@ pub fn load_open_changes(repo: &Path, tokens: &ForgeTokens) -> Result<Vec<Remote
     }
 }
 
+/// Request parameters to open a pull request or merge request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateChangeRequest {
+    pub title: String,
+    pub body: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub draft: bool,
+}
+
+/// Create a new pull request or merge request on the detected forge.
+pub fn create_change(
+    repo: &Path,
+    request: &CreateChangeRequest,
+    tokens: &ForgeTokens,
+) -> Result<RemoteChange> {
+    let remote = detect(repo)?;
+    match remote.kind {
+        ForgeKind::GitHub => github::create(&remote, request, tokens),
+        ForgeKind::GitLab => gitlab::create(&remote, request, tokens),
+    }
+}
+
 /// Load the unified diff for one remote change.
 pub fn load_change_diff(
     repo: &Path,

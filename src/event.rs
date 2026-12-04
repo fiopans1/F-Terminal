@@ -8,12 +8,14 @@ use crate::diff_view::DiffRow;
 use crate::explorer::FileRow;
 use crate::forge::RemoteChange;
 use crate::git::refs::BranchInfo;
+use crate::git::worktree::MergeStrategy;
 use crate::git::{Snapshot, StatusSnapshot};
 use crate::git_status::GitStatus;
 use crate::highlight::StyledSpan;
 use crate::menu::Action;
 use crate::review::{ReviewDetail, ReviewList};
 use crate::shell::TerminalProfile;
+use crate::tasks::AgentTask;
 use crate::workspace::PaneId;
 
 #[derive(Debug)]
@@ -55,6 +57,29 @@ pub enum UserEvent {
     Menu(Action),
     /// Open the Agent Mode window.
     OpenAgentMode,
+    /// Result of creating an isolated worktree task in the background.
+    AgentTaskCreated { result: Result<AgentTask, String> },
+    /// Result of deleting a task worktree in the background.
+    AgentTaskDeleted {
+        task_id: String,
+        result: Result<String, String>,
+    },
+    /// Result of merging a task branch into its base branch.
+    AgentTaskMerged {
+        task_id: String,
+        strategy: MergeStrategy,
+        result: Result<String, String>,
+    },
+    /// Result of staging and committing changes in a task worktree.
+    AgentTaskCommitted {
+        task_id: String,
+        result: Result<String, String>,
+    },
+    /// Result of pushing and creating a PR/MR for a task.
+    TaskPullRequestCreated {
+        task_id: String,
+        result: Result<RemoteChange, String>,
+    },
     /// Focus a pane selected from the Agent Mode window.
     FocusAgentPane { pane: PaneId },
     /// Agent processes discovered by the background watcher.

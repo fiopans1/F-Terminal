@@ -22,6 +22,7 @@
 | Abrir Code Review | `Cmd+Shift+R` |
 | Abrir gestor Git | `Cmd+Shift+M` |
 | Abrir Agentes | `Cmd+Shift+A` |
+| Alternar modo Agent IDE (worktrees) | `Cmd+Shift+I` |
 | Abrir ajustes (`config.toml`) | `Cmd+Shift+P` |
 | Abrir explorador del sistema | `Cmd+Shift+O` |
 | Guardar en el editor | `Cmd+S` |
@@ -51,6 +52,7 @@
 | Abrir Code Review | `Ctrl+Shift+R` |
 | Abrir gestor Git | `Ctrl+Shift+M` |
 | Abrir Agentes | `Ctrl+Shift+A` |
+| Alternar modo Agent IDE (worktrees) | `Ctrl+Shift+I` |
 | Abrir ajustes (`config.toml`) | `Ctrl+Shift+P` |
 | Abrir explorador del sistema | `Ctrl+Shift+O` |
 | Guardar en el editor | `Ctrl+S` |

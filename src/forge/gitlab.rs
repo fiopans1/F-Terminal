@@ -1,11 +1,12 @@
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::forge::http::{self, Auth};
 use crate::forge::{
-    ForgeKind, ForgeTokens, RemoteChange, RemoteInfo, token_from_env, token_from_file,
+    CreateChangeRequest, ForgeKind, ForgeTokens, RemoteChange, RemoteInfo, token_from_env,
+    token_from_file,
 };
 
 const HINT: &str = " (private repository or missing token? set [forge.gitlab] token, GITLAB_TOKEN, GL_TOKEN or ~/.config/f-terminal/gitlab-token)";
@@ -51,6 +52,53 @@ pub fn diff(remote: &RemoteInfo, id: u64, tokens: &ForgeTokens) -> Result<String
         HINT,
     )?;
     build_diff(&body)
+}
+
+pub fn create(
+    remote: &RemoteInfo,
+    request: &CreateChangeRequest,
+    tokens: &ForgeTokens,
+) -> Result<RemoteChange> {
+    let project = encode_project(&remote.path);
+    let url = format!("{}/projects/{project}/merge_requests", remote.api_base);
+    let payload = serialize_create_request(request)?;
+    let body = http::post_json(
+        &url,
+        "application/json",
+        token(remote, tokens).map(gitlab_auth),
+        &payload,
+        "GitLab",
+        HINT,
+    )?;
+    parse_single(&body)
+}
+
+pub fn serialize_create_request(request: &CreateChangeRequest) -> Result<String> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        title: String,
+        description: &'a str,
+        source_branch: &'a str,
+        target_branch: &'a str,
+    }
+    let title = if request.draft && !request.title.starts_with("Draft:") {
+        format!("Draft: {}", request.title)
+    } else {
+        request.title.clone()
+    };
+    serde_json::to_string(&Payload {
+        title,
+        description: &request.body,
+        source_branch: &request.source_branch,
+        target_branch: &request.target_branch,
+    })
+    .context("could not serialize GitLab merge request payload")
+}
+
+pub fn parse_single(body: &str) -> Result<RemoteChange> {
+    let mr: GitLabMr =
+        serde_json::from_str(body).context("could not parse the GitLab merge request response")?;
+    Ok(RemoteChange::from(mr))
 }
 
 pub fn parse_list(body: &str) -> Result<Vec<RemoteChange>> {

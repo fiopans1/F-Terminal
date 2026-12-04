@@ -30,6 +30,7 @@ use crate::workspace::PaneId;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AgentKind {
+    Antigravity,
     ClaudeCode,
     Codex,
     OpenCode,
@@ -40,6 +41,7 @@ pub enum AgentKind {
 impl AgentKind {
     pub fn from_app(app: &str) -> Self {
         match app.trim().to_ascii_lowercase().as_str() {
+            "agy" | "antigravity" | "google-antigravity" => Self::Antigravity,
             "claude-code" | "claude" | "claude_code" => Self::ClaudeCode,
             "codex" | "codex-cli" | "codex_cli" => Self::Codex,
             "opencode" | "open-code" | "open_code" => Self::OpenCode,
@@ -50,6 +52,7 @@ impl AgentKind {
 
     pub fn label(&self) -> String {
         match self {
+            Self::Antigravity => "Antigravity".into(),
             Self::ClaudeCode => "Claude Code".into(),
             Self::Codex => "Codex".into(),
             Self::OpenCode => "OpenCode".into(),
@@ -66,6 +69,7 @@ impl AgentKind {
 
     pub fn badge(&self) -> &'static str {
         match self {
+            Self::Antigravity => "G",
             Self::ClaudeCode => "C",
             Self::Codex => "X",
             Self::OpenCode => "O",
@@ -76,6 +80,7 @@ impl AgentKind {
 
     pub fn command_name(&self) -> Option<&str> {
         match self {
+            Self::Antigravity => Some("agy"),
             Self::ClaudeCode => Some("claude"),
             Self::Codex => Some("codex"),
             Self::OpenCode => Some("opencode"),
@@ -87,6 +92,161 @@ impl AgentKind {
     pub fn launch_presets() -> [Self; 4] {
         [Self::ClaudeCode, Self::Codex, Self::OpenCode, Self::Junie]
     }
+}
+
+/// A coding agent CLI available locally on this machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledAgent {
+    pub kind: AgentKind,
+    pub command: String,
+    pub installed: bool,
+}
+
+impl InstalledAgent {
+    pub fn display_label(&self) -> String {
+        if self.installed {
+            format!("{} ({})", self.kind.label(), self.command)
+        } else {
+            format!("{} ({} · not in PATH)", self.kind.label(), self.command)
+        }
+    }
+}
+
+/// Discover coding agent CLIs installed locally in `PATH` (and common user bin
+/// directories on Unix), plus any custom presets configured in `config.toml`.
+pub fn discover_installed_agents(
+    custom_presets: &HashMap<String, crate::config::AgentPresetConfig>,
+) -> Vec<InstalledAgent> {
+    let search_dirs = executable_search_dirs();
+    let mut found = Vec::new();
+    let mut seen_commands: HashSet<String> = HashSet::new();
+
+    // Known coding agent CLIs to probe locally.
+    let catalog: [(&[&str], AgentKind); 12] = [
+        (&["agy", "antigravity"], AgentKind::Antigravity),
+        (&["claude"], AgentKind::ClaudeCode),
+        (&["codex"], AgentKind::Codex),
+        (&["opencode"], AgentKind::OpenCode),
+        (&["junie"], AgentKind::Junie),
+        (&["gemini"], AgentKind::Other("gemini".into())),
+        (&["cursor-agent"], AgentKind::Other("cursor-agent".into())),
+        (&["aider"], AgentKind::Other("aider".into())),
+        (&["goose"], AgentKind::Other("goose".into())),
+        (&["qwen"], AgentKind::Other("qwen".into())),
+        (&["crush"], AgentKind::Other("crush".into())),
+        (&["amp"], AgentKind::Other("amp".into())),
+    ];
+
+    for (bins, kind) in catalog {
+        for &bin in bins {
+            if find_executable_in_dirs(bin, &search_dirs) {
+                if seen_commands.insert(bin.to_owned()) {
+                    found.push(InstalledAgent {
+                        kind: kind.clone(),
+                        command: bin.to_owned(),
+                        installed: true,
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    // Include any user-configured presets from `[agents.presets.*]` not already listed.
+    let mut custom_keys: Vec<&String> = custom_presets.keys().collect();
+    custom_keys.sort();
+    for key in custom_keys {
+        let preset = &custom_presets[key];
+        let cmd = preset.command.trim();
+        if cmd.is_empty() || !seen_commands.insert(cmd.to_owned()) {
+            continue;
+        }
+        let installed = Path::new(cmd).is_file() || find_executable_in_dirs(cmd, &search_dirs);
+        found.push(InstalledAgent {
+            kind: AgentKind::from_app(key),
+            command: cmd.to_owned(),
+            installed,
+        });
+    }
+
+    // Never return an empty list so the user always has options in the dropdown.
+    if found.is_empty() {
+        for (cmd, kind) in [
+            ("agy", AgentKind::Antigravity),
+            ("claude", AgentKind::ClaudeCode),
+            ("codex", AgentKind::Codex),
+            ("opencode", AgentKind::OpenCode),
+            ("junie", AgentKind::Junie),
+        ] {
+            found.push(InstalledAgent {
+                kind,
+                command: cmd.to_owned(),
+                installed: false,
+            });
+        }
+    }
+
+    found
+}
+
+fn executable_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    #[cfg(not(windows))]
+    {
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let path = PathBuf::from(extra);
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            for rel in [".local/bin", ".cargo/bin", ".npm-global/bin", ".volta/bin"] {
+                let path = home.join(rel);
+                if !dirs.contains(&path) {
+                    dirs.push(path);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn find_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> bool {
+    #[cfg(windows)]
+    let candidates: Vec<String> = vec![
+        name.to_owned(),
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        format!("{name}.bat"),
+    ];
+    #[cfg(not(windows))]
+    let candidates: [&str; 1] = [name];
+
+    for dir in dirs {
+        for candidate in &candidates {
+            let full = dir.join(candidate);
+            if let Ok(meta) = fs::metadata(&full)
+                && meta.is_file()
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        return true;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -673,6 +833,7 @@ fn kind_from_binary(name: &str) -> Option<AgentKind> {
         .or_else(|| name.strip_suffix(".cmd"))
         .unwrap_or(name);
     match name {
+        "agy" | "antigravity" => Some(AgentKind::Antigravity),
         "claude" | "claude-code" => Some(AgentKind::ClaudeCode),
         "codex" | "codex-cli" => Some(AgentKind::Codex),
         "opencode" | "opencode-ai" => Some(AgentKind::OpenCode),

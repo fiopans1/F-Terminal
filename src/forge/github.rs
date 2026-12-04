@@ -1,11 +1,12 @@
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::forge::http::{self, Auth};
 use crate::forge::{
-    ForgeKind, ForgeTokens, RemoteChange, RemoteInfo, token_from_env, token_from_file,
+    CreateChangeRequest, ForgeKind, ForgeTokens, RemoteChange, RemoteInfo, token_from_env,
+    token_from_file,
 };
 
 const HINT: &str = " (private repository or missing token? set [forge.github] token, GITHUB_TOKEN, GH_TOKEN or ~/.config/f-terminal/github-token)";
@@ -47,6 +48,49 @@ pub fn diff(remote: &RemoteInfo, id: u64, tokens: &ForgeTokens) -> Result<String
     )
 }
 
+pub fn create(
+    remote: &RemoteInfo,
+    request: &CreateChangeRequest,
+    tokens: &ForgeTokens,
+) -> Result<RemoteChange> {
+    let url = format!("{}/repos/{}/pulls", remote.api_base, remote.path);
+    let payload = serialize_create_request(request)?;
+    let body = http::post_json(
+        &url,
+        "application/vnd.github+json",
+        token(tokens).map(Auth::Bearer),
+        &payload,
+        "GitHub",
+        HINT,
+    )?;
+    parse_single(&body)
+}
+
+pub fn serialize_create_request(request: &CreateChangeRequest) -> Result<String> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        title: &'a str,
+        body: &'a str,
+        head: &'a str,
+        base: &'a str,
+        draft: bool,
+    }
+    serde_json::to_string(&Payload {
+        title: &request.title,
+        body: &request.body,
+        head: &request.source_branch,
+        base: &request.target_branch,
+        draft: request.draft,
+    })
+    .context("could not serialize GitHub pull request payload")
+}
+
+pub fn parse_single(body: &str) -> Result<RemoteChange> {
+    let pull: GithubPull =
+        serde_json::from_str(body).context("could not parse the GitHub pull request response")?;
+    Ok(RemoteChange::from(pull))
+}
+
 pub fn parse_list(body: &str) -> Result<Vec<RemoteChange>> {
     let pulls: Vec<GithubPull> =
         serde_json::from_str(body).context("could not parse the GitHub pull request list")?;
@@ -62,7 +106,7 @@ struct GithubPull {
     base: GithubRef,
     #[serde(default)]
     draft: bool,
-    #[serde(default)]
+    #[serde(default, alias = "html_url")]
     web_url: String,
     #[serde(default)]
     updated_at: String,

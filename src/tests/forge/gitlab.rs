@@ -66,3 +66,34 @@ fn builds_a_unified_diff_from_gitlab_changes() {
     assert!(diff.contains("--- /dev/null"));
     assert!(diff.contains("@@ -1 +1 @@"));
 }
+
+#[test]
+fn serializes_and_parses_created_gitlab_mr() {
+    let req = CreateChangeRequest {
+        title: "Add worktrees".into(),
+        body: "Implements isolated worktrees".into(),
+        source_branch: "agent/worktrees".into(),
+        target_branch: "main".into(),
+        draft: true,
+    };
+    let json = serialize_create_request(&req).unwrap();
+    assert!(json.contains("\"title\":\"Draft: Add worktrees\""));
+    assert!(json.contains("\"source_branch\":\"agent/worktrees\""));
+
+    let resp = r#"{
+        "iid": 55,
+        "title": "Draft: Add worktrees",
+        "author": { "username": "dev" },
+        "source_branch": "agent/worktrees",
+        "target_branch": "main",
+        "draft": true,
+        "web_url": "https://gitlab.com/g/r/-/merge_requests/55",
+        "updated_at": "2026-12-04T10:00:00Z"
+    }"#;
+    let created = parse_single(resp).unwrap();
+    assert_eq!(created.id, 55);
+    assert_eq!(
+        created.web_url,
+        "https://gitlab.com/g/r/-/merge_requests/55"
+    );
+}

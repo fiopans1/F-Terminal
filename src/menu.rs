@@ -17,6 +17,7 @@ pub enum Action {
     CodeReview,
     GitManager,
     AgentMode,
+    AgentIdeMode,
     Settings,
     About,
     Quit,
@@ -31,6 +32,7 @@ impl Action {
             "code-review" => Some(Self::CodeReview),
             "git-manager" => Some(Self::GitManager),
             "agent-mode" => Some(Self::AgentMode),
+            "agent-ide-mode" => Some(Self::AgentIdeMode),
             "open-settings" => Some(Self::Settings),
             "about" => Some(Self::About),
             "quit" => Some(Self::Quit),
@@ -117,6 +119,7 @@ impl MenuState {
         let review = MenuItem::with_id("code-review", "Code Review", true, None);
         let git = MenuItem::with_id("git-manager", "Git", true, None);
         let agent = MenuItem::with_id("agent-mode", "Agents", true, None);
+        let agent_ide = MenuItem::with_id("agent-ide-mode", "Agent IDE Mode", true, None);
         let settings = MenuItem::with_id("open-settings", "Open Settings…", true, None);
         let about = MenuItem::with_id("about", "About F-Terminal", true, None);
 
@@ -132,7 +135,7 @@ impl MenuState {
             Some(Accelerator::new(CMD_OR_CTRL, Code::KeyQ)),
         );
 
-        let items: [&dyn IsMenuItem; 11] = [
+        let items: [&dyn IsMenuItem; 12] = [
             &about,
             &separator_zero,
             &explorer,
@@ -140,6 +143,7 @@ impl MenuState {
             &review,
             &git,
             &agent,
+            &agent_ide,
             &separator_one,
             &settings,
             &separator_two,

@@ -83,6 +83,46 @@ token = "glpat_test"
 }
 
 #[test]
+fn parses_agent_worktree_and_preset_settings() {
+    let text = r#"
+[agents]
+worktree_dir = "~/custom-worktrees"
+default_agent = "Codex"
+branch_prefix = "ai/"
+worktree_setup_command = "npm ci"
+
+[agents.presets.claude]
+command = "claude"
+args = ["--dangerously-skip-permissions", "--model", "opus"]
+"#;
+    let config = Config::from_toml(text).unwrap();
+    assert_eq!(
+        config.agents.worktree_dir.as_deref(),
+        Some(Path::new("~/custom-worktrees"))
+    );
+    assert_eq!(config.agents.default_agent, "codex");
+    assert_eq!(config.agents.branch_prefix, "ai/");
+    assert_eq!(
+        config.agents.worktree_setup_command.as_deref(),
+        Some("npm ci")
+    );
+    assert_eq!(
+        config
+            .agents
+            .launch_command(&crate::agents::AgentKind::ClaudeCode)
+            .as_deref(),
+        Some("claude --dangerously-skip-permissions --model opus")
+    );
+    assert_eq!(
+        config
+            .agents
+            .launch_command(&crate::agents::AgentKind::Codex)
+            .as_deref(),
+        Some("codex")
+    );
+}
+
+#[test]
 fn clamps_and_repairs_invalid_values() {
     let text = r#"
 [appearance]

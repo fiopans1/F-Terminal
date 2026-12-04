@@ -34,9 +34,13 @@ use crate::event::UserEvent;
 use crate::explorer::{FileExplorer, FileRow};
 use crate::git::ops::{self as git_ops, Action as GitOpsAction};
 use crate::git::refs::{self as git_refs, BranchInfo};
+use crate::git::worktree::{self as git_worktree, MergeStrategy};
 use crate::git_status::{self, GitStatus};
 use crate::git_window::GitWindow;
 use crate::highlight::{self, HighlightRequest, StyledSpan};
+use crate::ide_mode::{
+    self, AgentIdeState, DiffCommentPopover, IDE_TOPBAR_HEIGHT, IdeAction, IdeRightTab, ViewMode,
+};
 use crate::input;
 use crate::layout::{
     DividerLayout, PANE_TOPBAR_HEIGHT, PaneLayout, Rect, TopbarButton, TopbarLayout,
@@ -511,6 +515,40 @@ impl ApplicationHandler<UserEvent> for App {
                 self.open_agent_window(event_loop);
                 return;
             }
+            UserEvent::AgentTaskCreated { result } => {
+                if let Some(state) = &mut self.window {
+                    state.on_agent_task_created(result, &self.config);
+                }
+                return;
+            }
+            UserEvent::AgentTaskDeleted { task_id, result } => {
+                if let Some(state) = &mut self.window {
+                    state.on_agent_task_deleted(&task_id, result, &self.config);
+                }
+                return;
+            }
+            UserEvent::AgentTaskMerged {
+                task_id,
+                strategy,
+                result,
+            } => {
+                if let Some(state) = &mut self.window {
+                    state.on_agent_task_merged(&task_id, strategy, result);
+                }
+                return;
+            }
+            UserEvent::AgentTaskCommitted { task_id, result } => {
+                if let Some(state) = &mut self.window {
+                    state.on_agent_task_committed(&task_id, result, &self.config);
+                }
+                return;
+            }
+            UserEvent::TaskPullRequestCreated { task_id, result } => {
+                if let Some(state) = &mut self.window {
+                    state.on_task_pr_created(&task_id, result);
+                }
+                return;
+            }
             UserEvent::FocusAgentPane { pane } => {
                 self.focus_agent_pane(pane);
                 return;
@@ -802,6 +840,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.open_agent_window(event_loop);
                 return;
             }
+            UserEvent::Menu(menu::Action::AgentIdeMode) => {
+                if let Some(state) = &mut self.window {
+                    state.toggle_agent_ide_mode(&self.config);
+                }
+                return;
+            }
             UserEvent::Menu(menu::Action::Quit) => {
                 if let Some(state) = &mut self.window {
                     state.request_close(event_loop, &self.config);
@@ -889,6 +933,11 @@ impl ApplicationHandler<UserEvent> for App {
             | UserEvent::GitDetailLoaded { .. }
             | UserEvent::GitOperationFinished { .. }
             | UserEvent::OpenAgentMode
+            | UserEvent::AgentTaskCreated { .. }
+            | UserEvent::AgentTaskDeleted { .. }
+            | UserEvent::AgentTaskMerged { .. }
+            | UserEvent::AgentTaskCommitted { .. }
+            | UserEvent::TaskPullRequestCreated { .. }
             | UserEvent::FocusAgentPane { .. }
             | UserEvent::AgentsDetected { .. }
             | UserEvent::RefreshAgents
@@ -904,7 +953,11 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let mut wait = Duration::from_millis(750);
-        let agent_open = self.agent.is_some();
+        let agent_open = self.agent.is_some()
+            || self
+                .window
+                .as_ref()
+                .is_some_and(|state| state.view_mode == ViewMode::AgentIde);
 
         if let Some(state) = &mut self.window {
             state.drain_pty_output(event_loop, &self.config);
@@ -1413,6 +1466,8 @@ struct WindowState {
     session_writer: Option<SessionWriter>,
     session_transient: bool,
     next_session_key: u64,
+    view_mode: ViewMode,
+    ide: AgentIdeState,
     last_session_save: Instant,
     last_scrollback_save: Instant,
     scrollback_queue: Vec<PaneId>,
@@ -2231,6 +2286,8 @@ impl WindowState {
             session_writer,
             session_transient,
             next_session_key,
+            view_mode: ViewMode::Terminal,
+            ide: AgentIdeState::load(),
             last_session_save: now,
             last_scrollback_save: now,
             scrollback_queue: Vec::new(),
@@ -2590,12 +2647,55 @@ impl WindowState {
             title_height,
             scale,
         );
-        let content_area = Rect::new(
+        let mut content_area = Rect::new(
             sidebar_layout.content_x,
             title_height,
             (width - sidebar_layout.content_x).max(1.0),
             (height - title_height).max(1.0),
         );
+
+        if self.view_mode == ViewMode::AgentIde {
+            let ide_topbar_h = (IDE_TOPBAR_HEIGHT * scale).round().max(1.0);
+            let ide_sidebar = Rect::new(
+                0.0,
+                sidebar_top,
+                sidebar_layout.content_x.max((240.0 * scale).round()),
+                (height - sidebar_top).max(1.0),
+            );
+            let content_x = ide_sidebar.right();
+            let ide_topbar = Rect::new(
+                content_x,
+                title_height,
+                (width - content_x).max(1.0),
+                ide_topbar_h,
+            );
+            let body_y = title_height + ide_topbar_h;
+            let body_h = (height - body_y).max(1.0);
+            let avail_w = (width - content_x).max(1.0);
+            let right_panel_area = if self.ide.right_panel_open && avail_w > 480.0 * scale {
+                let rw = (self.ide.right_panel_width * scale)
+                    .clamp(260.0 * scale, (avail_w * 0.50).max(260.0 * scale));
+                Some(Rect::new(width - rw, body_y, rw, body_h))
+            } else {
+                None
+            };
+            let window_rect = Rect::new(0.0, 0.0, width, height);
+            self.ide.last_layout = ide_mode::compute_layout(
+                ide_sidebar,
+                ide_topbar,
+                right_panel_area,
+                window_rect,
+                &self.ide,
+                &self.agent_snapshot,
+                &self.explorer.rows,
+                scale,
+            );
+            let center_w = match right_panel_area {
+                Some(rp) => (rp.x - content_x).max(1.0),
+                None => avail_w,
+            };
+            content_area = Rect::new(content_x, body_y, center_w, body_h);
+        }
 
         if let Some(tab) = self.workspace.active_tab_mut()
             && tab.zoomed.is_some_and(|pane| !tab.layout.contains(pane))
@@ -2622,36 +2722,54 @@ impl WindowState {
         let mut terminal_area = content_area;
         let mut editor_layout = None;
 
-        if self.editor.is_some() || self.diff_view.is_some() {
+        let ide_embeds_right =
+            self.view_mode == ViewMode::AgentIde && self.ide.last_layout.right_panel.is_some();
+        let show_editor_or_diff = if ide_embeds_right {
+            match self.ide.right_tab {
+                IdeRightTab::Changes => self.diff_view.is_some(),
+                IdeRightTab::Files => self.editor.is_some(),
+                IdeRightTab::Git => false,
+            }
+        } else {
+            self.editor.is_some() || self.diff_view.is_some()
+        };
+
+        if show_editor_or_diff {
             // The right-side panel keeps a small inset even when the terminal
             // is edge-to-edge, so text never collides with its frame.
             let editor_padding = padding.max(self.renderer.physical(10.0));
-            let minimum_editor_width = (240.0 * scale).min(content_area.width);
-            let maximum_editor_width =
-                (content_area.width - 240.0 * scale).max(minimum_editor_width);
-            let editor_width = (content_area.width * self.editor_ratio)
-                .clamp(minimum_editor_width, maximum_editor_width);
-            let terminal_width = (content_area.width - editor_width - gap).max(1.0);
+            let (divider, panel) = if ide_embeds_right {
+                let rp = self.ide.last_layout.right_body;
+                (Rect::new(rp.x, rp.y, 1.0, rp.height), rp)
+            } else {
+                let minimum_editor_width = (240.0 * scale).min(content_area.width);
+                let maximum_editor_width =
+                    (content_area.width - 240.0 * scale).max(minimum_editor_width);
+                let editor_width = (content_area.width * self.editor_ratio)
+                    .clamp(minimum_editor_width, maximum_editor_width);
+                let terminal_width = (content_area.width - editor_width - gap).max(1.0);
 
-            terminal_area = Rect::new(
-                content_area.x,
-                content_area.y,
-                terminal_width,
-                content_area.height,
-            );
+                terminal_area = Rect::new(
+                    content_area.x,
+                    content_area.y,
+                    terminal_width,
+                    content_area.height,
+                );
 
-            let divider = Rect::new(
-                content_area.x + terminal_width,
-                content_area.y,
-                gap,
-                content_area.height,
-            );
-            let panel = Rect::new(
-                content_area.x + terminal_width + gap,
-                content_area.y,
-                editor_width,
-                content_area.height,
-            );
+                let divider = Rect::new(
+                    content_area.x + terminal_width,
+                    content_area.y,
+                    gap,
+                    content_area.height,
+                );
+                let panel = Rect::new(
+                    content_area.x + terminal_width + gap,
+                    content_area.y,
+                    editor_width,
+                    content_area.height,
+                );
+                (divider, panel)
+            };
             let header_lines = if self.editor_switch.is_some() {
                 2.0
             } else {
@@ -3980,6 +4098,9 @@ impl WindowState {
             menu::Action::AgentMode => {
                 let _ = self.proxy.send_event(UserEvent::OpenAgentMode);
             }
+            menu::Action::AgentIdeMode => {
+                self.toggle_agent_ide_mode(config);
+            }
             menu::Action::Settings => self.open_settings(config),
             menu::Action::About => {
                 self.window.focus_window();
@@ -5201,7 +5322,7 @@ impl WindowState {
         cwd: Option<PathBuf>,
         config: &Config,
     ) -> Option<PaneId> {
-        let command = kind.command_name()?.to_owned();
+        let command = config.agents.launch_command(kind)?;
         let cwd = cwd
             .filter(|path| path.is_dir())
             .unwrap_or_else(|| self.focused_cwd());
@@ -5236,6 +5357,683 @@ impl WindowState {
         self.update_window_title();
         self.window.request_redraw();
         Some(pane_id)
+    }
+
+    fn toggle_agent_ide_mode(&mut self, config: &Config) {
+        self.view_mode = match self.view_mode {
+            ViewMode::Terminal => ViewMode::AgentIde,
+            ViewMode::AgentIde => ViewMode::Terminal,
+        };
+        if self.view_mode == ViewMode::AgentIde {
+            self.sidebar.visible = true;
+            self.sidebar.profile_menu = false;
+            self.tab_menu = None;
+            self.branch_menu = None;
+            self.ide.store.reconcile_worktrees();
+            if let Some(active_id) = self.ide.store.active_task_id.clone() {
+                self.select_ide_task(&active_id, config);
+            } else {
+                let cwd = self.focused_cwd();
+                self.load_explorer_root(cwd);
+            }
+            self.force_agent_refresh(config);
+        }
+        self.relayout(config);
+    }
+
+    fn load_explorer_root(&mut self, root: PathBuf) {
+        if self.explorer.root == root && !self.explorer.rows.is_empty() {
+            return;
+        }
+        self.explorer = FileExplorer::empty(root.clone());
+        self.ide.files_scroll = 0;
+        self.explorer_scan_id = self.explorer_scan_id.wrapping_add(1);
+        let scan_id = self.explorer_scan_id;
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new()
+            .name("ide-explorer".into())
+            .spawn(move || {
+                let (rows, error) = FileExplorer::scan(&root, &HashSet::new());
+                let _ = proxy.send_event(UserEvent::ExplorerLoaded {
+                    root,
+                    scan_id,
+                    rows,
+                    error,
+                });
+            });
+    }
+
+    fn select_ide_task(&mut self, task_id: &str, config: &Config) {
+        let Some(task) = self.ide.store.get(task_id).cloned() else {
+            return;
+        };
+        self.ide.store.active_task_id = Some(task.id.clone());
+        let _ = self.ide.store.save();
+
+        // Focus existing pane if alive, otherwise spawn a fresh agent pane in the worktree.
+        let pane_alive = task
+            .pane_id
+            .is_some_and(|pane| self.workspace.pane(pane).is_some());
+        let pane_id = if pane_alive {
+            let pane = task.pane_id.unwrap();
+            let _ = self.workspace.focus_pane(pane);
+            pane
+        } else {
+            let kind = task.kind();
+            let Some(pane) = self.launch_agent(&kind, Some(task.worktree_path.clone()), config)
+            else {
+                self.ide
+                    .set_notice("Could not start agent pane for task", true);
+                return;
+            };
+            if let Some(stored) = self.ide.store.get_mut(task_id) {
+                stored.pane_id = Some(pane);
+            }
+            pane
+        };
+
+        self.load_explorer_root(task.worktree_path.clone());
+        if self.ide.right_panel_open && self.ide.right_tab == IdeRightTab::Changes {
+            self.open_ide_diff_for_task(pane_id, task.worktree_path, config);
+        } else {
+            self.relayout(config);
+        }
+    }
+
+    fn open_ide_diff_for_task(&mut self, pane_id: PaneId, cwd: PathBuf, config: &Config) {
+        self.branch_menu = None;
+        self.clear_completion();
+        self.diff_generation = self.diff_generation.wrapping_add(1);
+        let generation = self.diff_generation;
+        self.diff_view = Some(DiffView {
+            pane: pane_id,
+            cwd: cwd.clone(),
+            repo: None,
+            generation,
+            loading: true,
+            error: None,
+            detail: None,
+            rows: Vec::new(),
+            max_cols: 0,
+            scroll_row: 0,
+            scroll_col: 0,
+            pending_revert: None,
+            reverting: false,
+            status: None,
+        });
+        self.mark_editor_changed(true, None);
+        if self.editor.is_none() {
+            self.editor_ratio = 0.44;
+        }
+        self.relayout(config);
+        self.request_working_diff(pane_id, cwd, generation);
+    }
+
+    fn execute_ide_action(
+        &mut self,
+        action: IdeAction,
+        _event_loop: &ActiveEventLoop,
+        config: &Config,
+    ) {
+        match action {
+            IdeAction::None | IdeAction::CloseModals | IdeAction::SetFilter(_) => {
+                self.relayout(config);
+            }
+            IdeAction::ExitIdeMode => {
+                self.view_mode = ViewMode::Terminal;
+                self.relayout(config);
+            }
+            IdeAction::SelectTask(task_id) => {
+                self.select_ide_task(&task_id, config);
+            }
+            IdeAction::OpenNewTask => {
+                self.refresh_cwds(config);
+                let cwd = self.focused_cwd();
+                let git_repo = crate::git::repository_root(&cwd).ok().map(|root| {
+                    let branch =
+                        git_worktree::current_branch(&root).unwrap_or_else(|_| "main".into());
+                    (root, branch)
+                });
+                let available = agents::discover_installed_agents(&config.agents.presets);
+                self.ide
+                    .new_task
+                    .open_for(cwd, git_repo, available, &config.agents.default_agent);
+                self.relayout(config);
+            }
+            IdeAction::SubmitNewTask => {
+                let modal = self.ide.new_task.clone();
+                let title = if modal.title.trim().is_empty() {
+                    format!("{} session", modal.agent_kind().label())
+                } else {
+                    modal.title.trim().to_owned()
+                };
+                let prompt =
+                    (!modal.prompt.trim().is_empty()).then(|| modal.prompt.trim().to_owned());
+                let kind = modal.agent_kind();
+                let raw_dir = modal.directory.trim();
+                let target_dir = if raw_dir.is_empty() {
+                    self.focused_cwd()
+                } else if raw_dir == "~" || raw_dir.starts_with("~/") || raw_dir.starts_with("~\\")
+                {
+                    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+                    match home {
+                        Some(home) => {
+                            let rest = raw_dir
+                                .trim_start_matches('~')
+                                .trim_start_matches(['/', '\\']);
+                            if rest.is_empty() {
+                                PathBuf::from(home)
+                            } else {
+                                PathBuf::from(home).join(rest)
+                            }
+                        }
+                        None => PathBuf::from(raw_dir),
+                    }
+                } else {
+                    PathBuf::from(raw_dir)
+                };
+                if !target_dir.is_dir() {
+                    self.ide.set_notice(
+                        format!("Directory does not exist: {}", target_dir.display()),
+                        true,
+                    );
+                    return;
+                }
+                self.ide.new_task.open = false;
+                self.ide.busy = true;
+                self.ide.set_notice(
+                    if modal.use_worktree {
+                        format!("Creating worktree for '{title}'…")
+                    } else {
+                        format!("Launching '{}' in {}…", title, target_dir.display())
+                    },
+                    false,
+                );
+                self.relayout(config);
+
+                let use_worktree = modal.use_worktree;
+                let worktree_base = config.agents.effective_worktree_dir();
+                let branch_prefix = config.agents.branch_prefix.clone();
+                let setup_cmd = config.agents.worktree_setup_command.clone();
+                let proxy = self.proxy.clone();
+
+                let _ = std::thread::Builder::new()
+                    .name("ide-create-task".into())
+                    .spawn(move || {
+                        let result = (|| -> anyhow::Result<crate::tasks::AgentTask> {
+                            let slug = git_worktree::sanitize_slug(&title);
+                            let detected_repo = crate::git::repository_root(&target_dir).ok();
+                            let base_branch = detected_repo
+                                .as_deref()
+                                .and_then(|r| git_worktree::current_branch(r).ok())
+                                .unwrap_or_else(|| "main".to_owned());
+                            let repo_root = detected_repo.unwrap_or_else(|| target_dir.clone());
+
+                            let (worktree_path, branch, actually_worktree) = if use_worktree {
+                                let base_dir = worktree_base.ok_or_else(|| {
+                                    anyhow::anyhow!("could not resolve worktree base directory")
+                                })?;
+                                let target =
+                                    git_worktree::worktree_path_for(&base_dir, &repo_root, &slug);
+                                let branch_name = format!("{branch_prefix}{slug}");
+                                let info = git_worktree::create(
+                                    &repo_root,
+                                    &target,
+                                    &branch_name,
+                                    &base_branch,
+                                )?;
+                                if let Some(cmd) = setup_cmd
+                                    && !cmd.trim().is_empty()
+                                {
+                                    #[cfg(windows)]
+                                    let _ = crate::process::command("cmd")
+                                        .args(["/C", &cmd])
+                                        .current_dir(&info.path)
+                                        .status();
+                                    #[cfg(not(windows))]
+                                    let _ = crate::process::command("sh")
+                                        .args(["-lc", &cmd])
+                                        .current_dir(&info.path)
+                                        .status();
+                                }
+                                (info.path, info.branch.unwrap_or(branch_name), true)
+                            } else {
+                                (target_dir.clone(), base_branch.clone(), false)
+                            };
+
+                            let now = crate::tasks::unix_now_secs();
+                            Ok(crate::tasks::AgentTask {
+                                id: crate::tasks::new_task_id(&title),
+                                title,
+                                prompt,
+                                repo_root,
+                                worktree_path,
+                                branch,
+                                base_branch,
+                                agent_kind: kind.command_name().unwrap_or("claude").to_owned(),
+                                uses_worktree: actually_worktree,
+                                status: crate::tasks::TaskStatus::Active,
+                                pr_url: None,
+                                created_at: now,
+                                updated_at: now,
+                                pane_id: None,
+                                aux_pane_id: None,
+                            })
+                        })()
+                        .map_err(|err| format!("{err:#}"));
+
+                        let _ = proxy.send_event(UserEvent::AgentTaskCreated { result });
+                    });
+            }
+            IdeAction::DeleteTask(task_id) => {
+                let Some(task) = self.ide.store.get(&task_id).cloned() else {
+                    return;
+                };
+                if let Some(pane) = task.aux_pane_id {
+                    let _ = self.workspace.close_pane(pane);
+                }
+                if let Some(pane) = task.pane_id {
+                    let _ = self.workspace.close_pane(pane);
+                }
+                self.ide.busy = true;
+                self.ide
+                    .set_notice(format!("Removing '{}'…", task.title), false);
+                let proxy = self.proxy.clone();
+                let _ = std::thread::Builder::new()
+                    .name("ide-delete-task".into())
+                    .spawn(move || {
+                        let result = if task.uses_worktree {
+                            git_worktree::remove(
+                                &task.repo_root,
+                                &task.worktree_path,
+                                true,
+                                Some(&task.branch),
+                            )
+                            .map(|()| format!("Removed task & worktree '{}'", task.title))
+                            .map_err(|err| format!("{err:#}"))
+                        } else {
+                            Ok(format!("Removed task '{}'", task.title))
+                        };
+                        let _ = proxy.send_event(UserEvent::AgentTaskDeleted { task_id, result });
+                    });
+            }
+            IdeAction::QuickYes => {
+                if let Some(pane) = self.ide.active_task().and_then(|t| t.pane_id) {
+                    self.send_agent_input(pane, b"y\n");
+                    self.ide.set_notice("Sent 'y' + Enter to agent", false);
+                }
+            }
+            IdeAction::QuickEnter => {
+                if let Some(pane) = self.ide.active_task().and_then(|t| t.pane_id) {
+                    self.send_agent_input(pane, b"\r");
+                    self.ide.set_notice("Sent Enter to agent", false);
+                }
+            }
+            IdeAction::QuickCtrlC => {
+                if let Some(pane) = self.ide.active_task().and_then(|t| t.pane_id) {
+                    self.send_agent_input(pane, &[0x03]);
+                    self.ide.set_notice("Sent Ctrl+C to agent", false);
+                }
+            }
+            IdeAction::ToggleAuxShell => {
+                let Some(task) = self.ide.active_task().cloned() else {
+                    return;
+                };
+                if let Some(aux) = task.aux_pane_id
+                    && self.workspace.pane(aux).is_some()
+                {
+                    let _ = self.workspace.close_pane(aux);
+                    if let Some(stored) = self.ide.active_task_mut() {
+                        stored.aux_pane_id = None;
+                    }
+                    self.relayout(config);
+                    return;
+                }
+                if let Some(main_pane) = task.pane_id {
+                    let _ = self.workspace.focus_pane(main_pane);
+                }
+                self.split_focused(SplitDirection::Down, config);
+                if let Some(new_pane) = self.workspace.focused_pane()
+                    && Some(new_pane) != task.pane_id
+                {
+                    if let Some(pending) = self.pending_spawns.get_mut(&new_pane) {
+                        pending.cwd = task.worktree_path.clone();
+                    }
+                    if let Some(stored) = self.ide.active_task_mut() {
+                        stored.aux_pane_id = Some(new_pane);
+                    }
+                }
+            }
+            IdeAction::ToggleRightPanel => {
+                self.ide.right_panel_open = !self.ide.right_panel_open;
+                self.relayout(config);
+            }
+            IdeAction::SetRightTab(tab) => {
+                self.ide.right_tab = tab;
+                self.ide.right_panel_open = true;
+                match tab {
+                    IdeRightTab::Files => {
+                        self.diff_view = None;
+                        if let Some(task) = self.ide.active_task().cloned() {
+                            self.load_explorer_root(task.worktree_path);
+                        }
+                        self.relayout(config);
+                    }
+                    IdeRightTab::Changes => {
+                        if let Some(task) = self.ide.active_task().cloned() {
+                            let pane_id = task
+                                .pane_id
+                                .or_else(|| self.workspace.focused_pane())
+                                .unwrap_or(PaneId(0));
+                            self.open_ide_diff_for_task(pane_id, task.worktree_path, config);
+                        } else {
+                            self.relayout(config);
+                        }
+                    }
+                    IdeRightTab::Git => {
+                        self.relayout(config);
+                    }
+                }
+            }
+            IdeAction::ClickExplorerRow(row) => {
+                self.diff_view = None;
+                self.activate_file_row(row, config);
+            }
+            IdeAction::CloseIdeEditor => {
+                self.editor = None;
+                self.editor_frame_cache = None;
+                self.editor_gutter_cache = None;
+                self.focus = Focus::Terminal;
+                self.relayout(config);
+            }
+            IdeAction::RefreshDiff => {
+                if let Some(task) = self.ide.active_task().cloned() {
+                    let pane_id = task
+                        .pane_id
+                        .or_else(|| self.workspace.focused_pane())
+                        .unwrap_or(PaneId(0));
+                    self.open_ide_diff_for_task(pane_id, task.worktree_path, config);
+                }
+            }
+            IdeAction::OpenCodeReviewWindow => {
+                let cwd = self
+                    .ide
+                    .active_task()
+                    .map(|t| t.worktree_path.clone())
+                    .unwrap_or_else(|| self.focused_cwd());
+                let _ = self.proxy.send_event(UserEvent::OpenCodeReview { cwd });
+            }
+            IdeAction::OpenGitManagerWindow => {
+                let cwd = self
+                    .ide
+                    .active_task()
+                    .map(|t| t.worktree_path.clone())
+                    .unwrap_or_else(|| self.focused_cwd());
+                let _ = self.proxy.send_event(UserEvent::OpenGitManager { cwd });
+            }
+            IdeAction::OpenDiffComment => {
+                let file_path = self
+                    .diff_view
+                    .as_ref()
+                    .and_then(|diff| diff.detail.as_ref())
+                    .and_then(|detail| detail.files.first())
+                    .map(|f| f.path.clone())
+                    .unwrap_or_else(|| "current changes".to_owned());
+                self.ide.diff_comment = Some(DiffCommentPopover {
+                    file_path,
+                    line_number: None,
+                    draft: String::new(),
+                });
+                self.relayout(config);
+            }
+            IdeAction::SubmitDiffComment(prompt) => {
+                if let Some(pane) = self.ide.active_task().and_then(|t| t.pane_id) {
+                    self.send_agent_input(pane, prompt.as_bytes());
+                    self.ide.set_notice("Sent review comment to agent", false);
+                }
+                self.relayout(config);
+            }
+            IdeAction::OpenGitPrModal(mode) => {
+                let default_input = self
+                    .ide
+                    .active_task()
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default();
+                self.ide.git_pr.open = true;
+                self.ide.git_pr.mode = mode;
+                self.ide.git_pr.input = default_input;
+                self.ide.git_pr.draft = false;
+                self.relayout(config);
+            }
+            IdeAction::SubmitCommit(message) => {
+                let Some(task) = self.ide.active_task().cloned() else {
+                    return;
+                };
+                if message.is_empty() {
+                    self.ide.set_notice("Commit message cannot be empty", true);
+                    return;
+                }
+                self.ide.busy = true;
+                self.ide.set_notice("Staging & committing changes…", false);
+                let proxy = self.proxy.clone();
+                let task_id = task.id.clone();
+                let _ = std::thread::Builder::new()
+                    .name("ide-commit".into())
+                    .spawn(move || {
+                        let result = git_ops::apply(&task.worktree_path, &GitOpsAction::StageAll)
+                            .and_then(|_| {
+                                git_ops::apply(
+                                    &task.worktree_path,
+                                    &GitOpsAction::Commit {
+                                        message,
+                                        amend: false,
+                                    },
+                                )
+                            })
+                            .map_err(|err| format!("{err:#}"));
+                        let _ = proxy.send_event(UserEvent::AgentTaskCommitted { task_id, result });
+                    });
+            }
+            IdeAction::SubmitPullRequest { title, draft } => {
+                let Some(task) = self.ide.active_task().cloned() else {
+                    return;
+                };
+                let title = if title.is_empty() {
+                    task.title.clone()
+                } else {
+                    title
+                };
+                self.ide.busy = true;
+                self.ide
+                    .set_notice(format!("Pushing {} & creating PR…", task.branch), false);
+                let proxy = self.proxy.clone();
+                let tokens = config.forge_tokens.clone();
+                let task_id = task.id.clone();
+                let _ = std::thread::Builder::new()
+                    .name("ide-create-pr".into())
+                    .spawn(move || {
+                        let result = git_ops::apply(
+                            &task.worktree_path,
+                            &GitOpsAction::Push {
+                                branch: task.branch.clone(),
+                                set_upstream: true,
+                            },
+                        )
+                        .and_then(|_| {
+                            let req = crate::forge::CreateChangeRequest {
+                                title,
+                                body: task.prompt.clone().unwrap_or_default(),
+                                source_branch: task.branch.clone(),
+                                target_branch: task.base_branch.clone(),
+                                draft,
+                            };
+                            crate::forge::create_change(&task.worktree_path, &req, &tokens)
+                        })
+                        .map_err(|err| format!("{err:#}"));
+                        let _ =
+                            proxy.send_event(UserEvent::TaskPullRequestCreated { task_id, result });
+                    });
+            }
+            IdeAction::SubmitMerge(strategy) => {
+                let Some(task) = self.ide.active_task().cloned() else {
+                    return;
+                };
+                self.ide.busy = true;
+                self.ide.set_notice(
+                    format!("Merging {} into {}…", task.branch, task.base_branch),
+                    false,
+                );
+                let proxy = self.proxy.clone();
+                let task_id = task.id.clone();
+                let _ = std::thread::Builder::new()
+                    .name("ide-merge-task".into())
+                    .spawn(move || {
+                        let result = git_worktree::merge_into_base(
+                            &task.repo_root,
+                            &task.base_branch,
+                            &task.branch,
+                            task.uses_worktree.then_some(task.worktree_path.as_path()),
+                            strategy,
+                        )
+                        .map_err(|err| format!("{err:#}"));
+                        let _ = proxy.send_event(UserEvent::AgentTaskMerged {
+                            task_id,
+                            strategy,
+                            result,
+                        });
+                    });
+            }
+        }
+    }
+
+    fn on_agent_task_created(
+        &mut self,
+        result: Result<crate::tasks::AgentTask, String>,
+        config: &Config,
+    ) {
+        self.ide.busy = false;
+        match result {
+            Ok(mut task) => {
+                let kind = task.kind();
+                let prompt = task.prompt.clone();
+                let wt = task.worktree_path.clone();
+                let title = task.title.clone();
+                if let Some(pane) = self.launch_agent(&kind, Some(wt.clone()), config) {
+                    task.pane_id = Some(pane);
+                    if let Some(prompt_text) = prompt {
+                        let line = format!("{prompt_text}\n");
+                        self.send_agent_input(pane, line.as_bytes());
+                    }
+                    self.load_explorer_root(wt.clone());
+                    if self.ide.right_panel_open && self.ide.right_tab == IdeRightTab::Changes {
+                        self.open_ide_diff_for_task(pane, wt, config);
+                    }
+                }
+                self.ide.store.insert(task);
+                let _ = self.ide.store.save();
+                self.ide.set_notice(format!("Task '{title}' ready"), false);
+            }
+            Err(error) => {
+                self.ide.set_notice(format!("Create failed: {error}"), true);
+            }
+        }
+        self.relayout(config);
+    }
+
+    fn on_agent_task_deleted(
+        &mut self,
+        task_id: &str,
+        result: Result<String, String>,
+        config: &Config,
+    ) {
+        self.ide.busy = false;
+        match result {
+            Ok(msg) => {
+                self.ide.store.remove(task_id);
+                let _ = self.ide.store.save();
+                self.ide.set_notice(msg, false);
+            }
+            Err(error) => {
+                self.ide.set_notice(format!("Remove failed: {error}"), true);
+            }
+        }
+        self.relayout(config);
+    }
+
+    fn on_agent_task_merged(
+        &mut self,
+        task_id: &str,
+        _strategy: MergeStrategy,
+        result: Result<String, String>,
+    ) {
+        self.ide.busy = false;
+        match result {
+            Ok(msg) => {
+                if let Some(task) = self.ide.store.get_mut(task_id) {
+                    task.status = crate::tasks::TaskStatus::Merged;
+                    task.updated_at = crate::tasks::unix_now_secs();
+                }
+                let _ = self.ide.store.save();
+                self.ide.set_notice(msg, false);
+            }
+            Err(error) => {
+                self.ide.set_notice(format!("Merge failed: {error}"), true);
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn on_agent_task_committed(
+        &mut self,
+        task_id: &str,
+        result: Result<String, String>,
+        config: &Config,
+    ) {
+        self.ide.busy = false;
+        match result {
+            Ok(msg) => {
+                if let Some(task) = self.ide.store.get_mut(task_id) {
+                    task.status = crate::tasks::TaskStatus::ReadyForReview;
+                    task.updated_at = crate::tasks::unix_now_secs();
+                }
+                let _ = self.ide.store.save();
+                self.ide.set_notice(msg, false);
+                if let Some(diff) = &self.diff_view {
+                    let pane = diff.pane;
+                    let cwd = diff.cwd.clone();
+                    self.open_ide_diff_for_task(pane, cwd, config);
+                }
+            }
+            Err(error) => {
+                self.ide.set_notice(format!("Commit failed: {error}"), true);
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn on_task_pr_created(
+        &mut self,
+        task_id: &str,
+        result: Result<crate::forge::RemoteChange, String>,
+    ) {
+        self.ide.busy = false;
+        match result {
+            Ok(change) => {
+                let url = change.web_url.clone();
+                if let Some(task) = self.ide.store.get_mut(task_id) {
+                    task.status = crate::tasks::TaskStatus::ReadyForReview;
+                    task.pr_url = Some(url.clone());
+                    task.updated_at = crate::tasks::unix_now_secs();
+                }
+                let _ = self.ide.store.save();
+                self.ide
+                    .set_notice(format!("Created {} · {}", change.id_label(), url), false);
+            }
+            Err(error) => {
+                self.ide.set_notice(format!("PR failed: {error}"), true);
+            }
+        }
+        self.window.request_redraw();
     }
 
     fn mark_agent_seen(&mut self, id: &AgentId) {
@@ -6151,6 +6949,10 @@ impl WindowState {
                 KeyCode::KeyS if shift => {
                     return false;
                 }
+                // Cmd/Ctrl+Shift+I toggles Agent IDE Mode globally.
+                KeyCode::KeyI if shift => {
+                    return false;
+                }
                 KeyCode::KeyS => {
                     self.save_editor();
                     return true;
@@ -6913,7 +7715,7 @@ impl WindowState {
         }
 
         self.explorer.apply_scan(rows, error);
-        if self.sidebar.mode == SidebarMode::Files {
+        if self.sidebar.mode == SidebarMode::Files || self.view_mode == ViewMode::AgentIde {
             self.relayout(config);
         }
     }
@@ -7635,6 +8437,20 @@ impl WindowState {
             return;
         }
 
+        if self.view_mode == ViewMode::AgentIde
+            && self.ide.has_modal_open()
+            && let Some(action) = ide_mode::handle_modal_key(
+                &mut self.ide,
+                event.physical_key,
+                &event.logical_key,
+                event.text.as_deref(),
+            )
+        {
+            self.execute_ide_action(action, event_loop, config);
+            self.window.request_redraw();
+            return;
+        }
+
         if self.editor_switch.is_some() {
             if !event.repeat {
                 self.on_editor_switch_key(&event.logical_key, config);
@@ -8272,6 +9088,10 @@ impl WindowState {
                 let _ = self.proxy.send_event(UserEvent::OpenAgentMode);
                 true
             }
+            KeyCode::KeyI if shift => {
+                self.toggle_agent_ide_mode(config);
+                true
+            }
             KeyCode::Backquote => {
                 if self.workspace.cycle_pane(true) {
                     self.relayout(config);
@@ -8614,6 +9434,27 @@ impl WindowState {
     ) {
         let x = self.cursor_position.x as f32;
         let y = self.cursor_position.y as f32;
+
+        if self.view_mode == ViewMode::AgentIde {
+            let layout = &self.ide.last_layout;
+            let in_right_panel = layout.right_panel.is_some_and(|rp| rp.contains(x, y));
+            let right_body_delegated = in_right_panel
+                && layout.right_body.contains(x, y)
+                && ((self.ide.right_tab == IdeRightTab::Changes && self.diff_view.is_some())
+                    || (self.ide.right_tab == IdeRightTab::Files && self.editor.is_some()));
+            let in_ide_chrome = self.ide.has_modal_open()
+                || layout.sidebar.contains(x, y)
+                || layout.topbar.contains(x, y)
+                || (in_right_panel && !right_body_delegated);
+            if in_ide_chrome {
+                if state == ElementState::Pressed && button == MouseButton::Left {
+                    let action = ide_mode::handle_click(&mut self.ide, x, y, self.editor.is_some());
+                    self.execute_ide_action(action, event_loop, config);
+                    self.window.request_redraw();
+                }
+                return;
+            }
+        }
 
         if self.handle_mouse_grab(state, button, x, y) {
             return;
@@ -9086,6 +9927,25 @@ impl WindowState {
         let y = self.cursor_position.y as f32;
 
         if matches!(self.drag, Some(DragState::Pane(_))) || self.topbar_at(x, y).is_some() {
+            return;
+        }
+
+        if self.view_mode == ViewMode::AgentIde
+            && self.ide.right_panel_open
+            && self.ide.right_tab == IdeRightTab::Files
+            && self.editor.is_none()
+            && self.ide.last_layout.right_body.contains(x, y)
+        {
+            let lines = match delta {
+                MouseScrollDelta::LineDelta(_, y) => -y.round() as isize,
+                MouseScrollDelta::PixelDelta(pos) => -(pos.y / 24.0).round() as isize,
+            };
+            if lines != 0 {
+                let max_scroll = self.explorer.rows.len().saturating_sub(1);
+                let next = (self.ide.files_scroll as isize + lines).clamp(0, max_scroll as isize);
+                self.ide.files_scroll = next as usize;
+                self.relayout(config);
+            }
             return;
         }
 
@@ -10038,13 +10898,35 @@ impl WindowState {
                 (layout.text, frame)
             });
 
-        self.build_sidebar_chrome(
-            &config.theme,
-            &mut quads,
-            &mut labels,
-            ui_font_size,
-            header_font_size,
-        );
+        if self.view_mode == ViewMode::AgentIde {
+            let aux_open = self
+                .ide
+                .active_task()
+                .and_then(|task| task.aux_pane_id)
+                .is_some_and(|pane| self.workspace.pane(pane).is_some());
+            ide_mode::draw_chrome(
+                &mut quads,
+                &mut labels,
+                &self.ide.last_layout,
+                &self.ide,
+                &self.agent_snapshot,
+                &self.explorer.rows,
+                self.editor.is_some(),
+                &config.theme,
+                ui_font_size,
+                scale,
+                (self.cursor_position.x as f32, self.cursor_position.y as f32),
+                aux_open,
+            );
+        } else {
+            self.build_sidebar_chrome(
+                &config.theme,
+                &mut quads,
+                &mut labels,
+                ui_font_size,
+                header_font_size,
+            );
+        }
         self.build_title_bar(&config.theme, &mut quads, &mut labels, scale, ui_font_size);
 
         if let Some(drag) = &self.sidebar_drag
@@ -10943,6 +11825,9 @@ impl WindowState {
             None
         };
 
+        let modal_occlusion = (self.view_mode == ViewMode::AgentIde && self.ide.has_modal_open())
+            .then_some(self.ide.last_layout.modal_card);
+
         let mut scene_panes: Vec<PaneLayer<'_>> = frames
             .iter()
             .map(|(id, content, frame, _, dirty_rows)| PaneLayer {
@@ -10957,10 +11842,12 @@ impl WindowState {
                 } else {
                     None
                 },
-                text_occlusion: ime_occlusion
-                    .filter(|(pane, _)| *pane == id.0)
-                    .map(|(_, rect)| rect)
-                    .or(notice_occlusion),
+                text_occlusion: modal_occlusion.or_else(|| {
+                    ime_occlusion
+                        .filter(|(pane, _)| *pane == id.0)
+                        .map(|(_, rect)| rect)
+                        .or(notice_occlusion)
+                }),
             })
             .collect();
         if let Some((content, frame)) = editor_gutter_frame.as_ref() {
@@ -10972,7 +11859,7 @@ impl WindowState {
                 dirty_rows: self.editor_gutter_dirty_rows.clone(),
                 scroll_shift: self.editor_gutter_scroll_shift,
                 ghost: None,
-                text_occlusion: None,
+                text_occlusion: modal_occlusion,
             });
         }
         if let Some((content, frame)) = diff_frame.as_ref().or(editor_frame.as_ref()) {
@@ -10992,11 +11879,37 @@ impl WindowState {
                     self.editor_scroll_shift
                 },
                 ghost: None,
-                text_occlusion: ime_occlusion
-                    .filter(|(pane, _)| *pane == 0)
-                    .map(|(_, rect)| rect)
-                    .or(notice_occlusion),
+                text_occlusion: modal_occlusion.or_else(|| {
+                    ime_occlusion
+                        .filter(|(pane, _)| *pane == 0)
+                        .map(|(_, rect)| rect)
+                        .or(notice_occlusion)
+                }),
             });
+        }
+
+        if let Some(card) = modal_occlusion {
+            // Strip underlying UI labels intersecting the modal card so nothing bleeds through.
+            labels.retain(|label| {
+                let lh = label.font_size * 1.35;
+                label.x + label.width <= card.x
+                    || label.x >= card.right()
+                    || label.y + lh <= card.y
+                    || label.y >= card.bottom()
+            });
+            let size = self.window.inner_size();
+            let window_rect = Rect::new(0.0, 0.0, size.width as f32, size.height as f32);
+            ide_mode::draw_modals(
+                &mut quads,
+                &mut labels,
+                &self.ide.last_layout,
+                &self.ide,
+                window_rect,
+                &config.theme,
+                ui_font_size,
+                scale,
+                (self.cursor_position.x as f32, self.cursor_position.y as f32),
+            );
         }
 
         let scene = Scene {
