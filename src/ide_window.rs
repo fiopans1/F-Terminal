@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
 use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::term::TermMode;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::EventLoopProxy;
@@ -69,8 +71,15 @@ const DIFF_BODY_LAYER_ID: u64 = 900_000_003;
 struct IdeTerminal {
     terminal: Terminal,
     session: Session,
+    grid: GridSize,
     dirty: bool,
     frame: Option<Arc<Frame>>,
+}
+
+struct MouseGrab {
+    pane: PaneId,
+    buttons: Vec<MouseButton>,
+    cell: (usize, usize),
 }
 
 enum IdeTab {
@@ -186,6 +195,8 @@ struct WindowLayout {
     breadcrumb_save: Rect,
     center_body: Rect,
     center_split_agent: Option<Rect>,
+    center_term_content: Option<(PaneId, Rect)>,
+    split_term_content: Option<(PaneId, Rect)>,
     right_panel: Option<Rect>,
     change_rows: Vec<ChangeRowHit>,
     footer: Rect,
@@ -198,9 +209,16 @@ pub struct IdeWindow {
     shell_profile: TerminalProfile,
     highlight_tx: Option<Sender<IdeHighlightRequest>>,
     modifiers: ModifiersState,
+    window_focused: bool,
+    focus_reported: Option<PaneId>,
     cursor: PhysicalPosition<f64>,
     cursor_icon: CursorIcon,
     hover: HoverTarget,
+    mouse_grab: Option<MouseGrab>,
+    mouse_cell: Option<(PaneId, usize, usize)>,
+    selecting_term: Option<PaneId>,
+    last_term_click: Option<(Instant, Point, PaneId)>,
+    scroll_accumulators: HashMap<PaneId, f32>,
     clipboard: Option<arboard::Clipboard>,
     close_requested: bool,
     default_cwd: PathBuf,
@@ -260,9 +278,16 @@ impl IdeWindow {
             shell_profile,
             highlight_tx,
             modifiers: ModifiersState::empty(),
+            window_focused: true,
+            focus_reported: None,
             cursor: PhysicalPosition::new(0.0, 0.0),
             cursor_icon: CursorIcon::Default,
             hover: HoverTarget::None,
+            mouse_grab: None,
+            mouse_cell: None,
+            selecting_term: None,
+            last_term_click: None,
+            scroll_accumulators: HashMap::new(),
             clipboard: None,
             close_requested: false,
             default_cwd: initial_cwd,
@@ -359,6 +384,7 @@ impl IdeWindow {
         let Some(term) = self.terminals.get_mut(&pane) else {
             return;
         };
+        let mut sync_focus = false;
         if let Some(eof) = term.session.take_output(&mut self.pty_scratch) {
             let had_data = !self.pty_scratch.is_empty();
             if had_data {
@@ -366,12 +392,16 @@ impl IdeWindow {
                 for reply in term.terminal.take_program_status_replies() {
                     term.session.write(reply.as_bytes());
                 }
+                sync_focus = true;
             }
             if had_data || eof {
                 term.dirty = true;
                 term.frame = None;
                 self.window.request_redraw();
             }
+        }
+        if sync_focus {
+            self.sync_terminal_focus();
         }
     }
 
@@ -606,28 +636,25 @@ impl IdeWindow {
                 self.relayout(config);
                 self.window.request_redraw();
             }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if !focused {
+                    self.release_mouse_grab();
+                    self.mouse_cell = None;
+                    self.selecting_term = None;
+                    self.editor_dragging = false;
+                    self.panel_drag = None;
+                }
+                self.sync_terminal_focus();
+            }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.on_cursor_moved(position, config);
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Released,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.editor_dragging = false;
-                if self.panel_drag.take().is_some() {
-                    self.window.request_redraw();
-                }
-            }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.on_left_click(config);
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.on_mouse_input(state, button, config);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.on_wheel(delta, config);
@@ -798,6 +825,20 @@ impl IdeWindow {
             return;
         }
 
+        if let Some(pane_id) = self.selecting_term {
+            if let Some((point, side)) = self.point_for_terminal(pane_id, x, y)
+                && let Some(term) = self.terminals.get_mut(&pane_id)
+            {
+                term.terminal.update_selection(point, side);
+                term.dirty = true;
+                term.frame = None;
+                self.window.request_redraw();
+            }
+            return;
+        }
+
+        self.report_mouse_motion(position);
+
         let next_hover = self.compute_hover(x, y);
         let icon = match next_hover {
             HoverTarget::LeftDivider | HoverTarget::RightDivider => CursorIcon::ColResize,
@@ -895,8 +936,9 @@ impl IdeWindow {
             session.write(line.as_bytes());
         }
 
+        let grid = GridSize { cols, lines: rows };
         let terminal = Terminal::new(
-            GridSize { cols, lines: rows },
+            grid,
             EventProxy::new(pane_id, self.proxy.clone()),
             config.scrollback_lines,
         );
@@ -905,6 +947,7 @@ impl IdeWindow {
             IdeTerminal {
                 terminal,
                 session,
+                grid,
                 dirty: true,
                 frame: None,
             },
@@ -1038,7 +1081,7 @@ impl IdeWindow {
         match removed {
             IdeTab::Agent { .. } => {}
             IdeTab::Shell { pane_id, .. } => {
-                self.terminals.remove(&pane_id);
+                self.remove_terminal(pane_id);
             }
             IdeTab::Editor { .. } | IdeTab::Diff => {}
         }
@@ -1048,7 +1091,25 @@ impl IdeWindow {
         self.editor_cache = None;
         self.update_title();
         self.relayout(config);
+        self.sync_terminal_focus();
         self.window.request_redraw();
+    }
+
+    fn remove_terminal(&mut self, pane_id: PaneId) {
+        self.terminals.remove(&pane_id);
+        self.scroll_accumulators.remove(&pane_id);
+        if self.mouse_grab.as_ref().is_some_and(|g| g.pane == pane_id) {
+            self.mouse_grab = None;
+        }
+        if self.mouse_cell.is_some_and(|(p, _, _)| p == pane_id) {
+            self.mouse_cell = None;
+        }
+        if self.selecting_term == Some(pane_id) {
+            self.selecting_term = None;
+        }
+        if self.focus_reported == Some(pane_id) {
+            self.focus_reported = None;
+        }
     }
 
     fn switch_tab(&mut self, index: usize, config: &Config) {
@@ -1058,6 +1119,7 @@ impl IdeWindow {
             self.editor_cache = None;
             self.update_title();
             self.relayout(config);
+            self.sync_terminal_focus();
             self.window.request_redraw();
         }
     }
@@ -1304,6 +1366,19 @@ impl IdeWindow {
             }
         }
 
+        let metrics = self.renderer.cell_metrics();
+        let pad_x = self.renderer.physical(config.padding_left.max(8.0));
+        let center_term_content = match self.tabs.get(self.active_tab) {
+            Some(IdeTab::Agent { pane_id, .. } | IdeTab::Shell { pane_id, .. }) => {
+                Some((*pane_id, terminal_content_rect(center_body, pad_x)))
+            }
+            _ => None,
+        };
+        let split_term_content = center_split_agent.and_then(|split_rect| {
+            self.active_agent_pane()
+                .map(|agent_pane| (agent_pane, terminal_content_rect(split_rect, pad_x)))
+        });
+
         self.layout = WindowLayout {
             tabbar,
             tab_hits,
@@ -1319,38 +1394,236 @@ impl IdeWindow {
             breadcrumb_save,
             center_body,
             center_split_agent,
+            center_term_content,
+            split_term_content,
             right_panel,
             change_rows,
             footer,
         };
 
-        let metrics = self.renderer.cell_metrics();
-        let pad_x = self.renderer.physical(config.padding_left.max(6.0));
-        if let Some(IdeTab::Agent { pane_id, .. } | IdeTab::Shell { pane_id, .. }) =
-            self.tabs.get(self.active_tab)
-        {
-            let pane_id = *pane_id;
-            self.resize_terminal(pane_id, center_body, pad_x, metrics);
+        if let Some((pane_id, content)) = center_term_content {
+            self.resize_terminal(pane_id, content, metrics);
         }
-        if let Some(split_rect) = center_split_agent
-            && let Some(agent_pane) = self.active_agent_pane()
-        {
-            self.resize_terminal(agent_pane, split_rect, pad_x, metrics);
+        if let Some((agent_pane, content)) = split_term_content {
+            self.resize_terminal(agent_pane, content, metrics);
         }
+        self.sync_terminal_focus();
     }
 
-    fn resize_terminal(&mut self, pane_id: PaneId, rect: Rect, pad_x: f32, metrics: CellMetrics) {
+    fn resize_terminal(&mut self, pane_id: PaneId, content: Rect, metrics: CellMetrics) {
         let Some(term) = self.terminals.get_mut(&pane_id) else {
             return;
         };
-        let cols = ((rect.width - pad_x * 2.0) / metrics.width)
-            .floor()
-            .max(2.0) as usize;
-        let rows = ((rect.height - 8.0) / metrics.height).floor().max(1.0) as usize;
-        term.terminal.resize(GridSize { cols, lines: rows });
+        let cols = (content.width / metrics.width).floor().max(2.0) as usize;
+        let rows = (content.height / metrics.height).floor().max(1.0) as usize;
+        let next_grid = GridSize { cols, lines: rows };
+        if term.grid == next_grid {
+            return;
+        }
+        term.grid = next_grid;
+        term.terminal.resize(next_grid);
         term.session.resize(rows, cols);
         term.dirty = true;
         term.frame = None;
+    }
+
+    fn focused_terminal_pane(&self) -> Option<PaneId> {
+        if self.focus_split_agent
+            && self.layout.center_split_agent.is_some()
+            && let Some(pane) = self.active_agent_pane()
+        {
+            return Some(pane);
+        }
+        match self.tabs.get(self.active_tab) {
+            Some(IdeTab::Agent { pane_id, .. } | IdeTab::Shell { pane_id, .. }) => Some(*pane_id),
+            _ => None,
+        }
+    }
+
+    fn terminal_content_for(&self, pane_id: PaneId) -> Option<Rect> {
+        if let Some((id, rect)) = self.layout.split_term_content
+            && id == pane_id
+        {
+            return Some(rect);
+        }
+        if let Some((id, rect)) = self.layout.center_term_content
+            && id == pane_id
+        {
+            return Some(rect);
+        }
+        None
+    }
+
+    fn terminal_at(&self, x: f32, y: f32) -> Option<(PaneId, bool)> {
+        if let Some(split_rect) = self.layout.center_split_agent
+            && split_rect.contains(x, y)
+            && let Some((pane_id, _)) = self.layout.split_term_content
+        {
+            return Some((pane_id, true));
+        }
+        if self.layout.center_body.contains(x, y)
+            && let Some((pane_id, _)) = self.layout.center_term_content
+        {
+            return Some((pane_id, false));
+        }
+        None
+    }
+
+    fn cell_in_terminal(&self, pane_id: PaneId, x: f32, y: f32) -> Option<(usize, usize)> {
+        let content = self.terminal_content_for(pane_id)?;
+        let term = self.terminals.get(&pane_id)?;
+        pixel_to_terminal_cell(content, term.grid, self.renderer.cell_metrics(), x, y)
+    }
+
+    fn point_for_terminal(&self, pane_id: PaneId, x: f32, y: f32) -> Option<(Point, Side)> {
+        let content = self.terminal_content_for(pane_id)?;
+        let term = self.terminals.get(&pane_id)?;
+        if term.grid.cols == 0 || term.grid.lines == 0 {
+            return None;
+        }
+        let metrics = self.renderer.cell_metrics();
+        let local_x = (x - content.x).max(0.0);
+        let local_y = (y - content.y).max(0.0);
+        let column = ((local_x / metrics.width).floor() as usize).min(term.grid.cols - 1);
+        let row = ((local_y / metrics.height).floor() as usize).min(term.grid.lines - 1);
+        let offset = local_x - column as f32 * metrics.width;
+        let side = if offset < metrics.width / 2.0 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        let line = row as i32 - term.terminal.display_offset() as i32;
+        Some((Point::new(Line(line), Column(column)), side))
+    }
+
+    fn send_mouse_report(
+        &self,
+        pane_id: PaneId,
+        cell: (usize, usize),
+        report: input::MouseReport,
+    ) -> bool {
+        let Some(term) = self.terminals.get(&pane_id) else {
+            return false;
+        };
+        let mode = term.terminal.mode();
+        mode.intersects(TermMode::MOUSE_MODE)
+            && input::encode_mouse(report, cell.0, cell.1, self.modifiers, mode)
+                .is_some_and(|bytes| term.session.try_write(&bytes))
+    }
+
+    fn release_mouse_grab(&mut self) {
+        if let Some(grab) = self.mouse_grab.take() {
+            for button in grab.buttons {
+                self.send_mouse_report(grab.pane, grab.cell, input::MouseReport::Release(button));
+            }
+        }
+    }
+
+    fn handle_mouse_grab(
+        &mut self,
+        state: ElementState,
+        button: MouseButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let Some(mut grab) = self.mouse_grab.take() else {
+            return false;
+        };
+        let handled = match state {
+            ElementState::Pressed => {
+                if let Some(cell) = self.cell_in_terminal(grab.pane, x, y)
+                    && self.send_mouse_report(grab.pane, cell, input::MouseReport::Press(button))
+                {
+                    grab.cell = cell;
+                    if !grab.buttons.contains(&button) {
+                        grab.buttons.push(button);
+                    }
+                }
+                true
+            }
+            ElementState::Released => {
+                if let Some(index) = grab.buttons.iter().position(|held| *held == button) {
+                    let cell = self.cell_in_terminal(grab.pane, x, y).unwrap_or(grab.cell);
+                    self.send_mouse_report(grab.pane, cell, input::MouseReport::Release(button));
+                    grab.buttons.remove(index);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !grab.buttons.is_empty() {
+            self.mouse_grab = Some(grab);
+        }
+        self.mouse_cell = None;
+        handled
+    }
+
+    fn report_mouse_motion(&mut self, position: PhysicalPosition<f64>) {
+        if self.modifiers.shift_key() || !self.window_focused || self.ide.has_modal_open() {
+            self.mouse_cell = None;
+            return;
+        }
+        let x = position.x as f32;
+        let y = position.y as f32;
+        let pane_id = self
+            .mouse_grab
+            .as_ref()
+            .map(|grab| grab.pane)
+            .or_else(|| self.terminal_at(x, y).map(|(id, _)| id));
+        let Some((pane, column, row)) = pane_id.and_then(|id| {
+            let (column, row) = self.cell_in_terminal(id, x, y)?;
+            Some((id, column, row))
+        }) else {
+            self.mouse_cell = None;
+            return;
+        };
+        let cell = (pane, column, row);
+        if self.mouse_cell == Some(cell) {
+            return;
+        }
+        self.mouse_cell = Some(cell);
+        let button = self.mouse_grab.as_mut().and_then(|grab| {
+            grab.cell = (column, row);
+            grab.buttons.last().copied()
+        });
+        if self.terminals.get(&pane).is_some_and(|term| {
+            let mode = term.terminal.mode();
+            mode.contains(TermMode::MOUSE_MOTION)
+                || (button.is_some() && mode.contains(TermMode::MOUSE_DRAG))
+        }) {
+            self.send_mouse_report(pane, (column, row), input::MouseReport::Motion(button));
+        }
+    }
+
+    fn sync_terminal_focus(&mut self) {
+        let next = if self.window_focused && !self.ide.has_modal_open() {
+            self.focused_terminal_pane().filter(|id| {
+                self.terminals
+                    .get(id)
+                    .is_some_and(|t| t.terminal.mode().contains(TermMode::FOCUS_IN_OUT))
+            })
+        } else {
+            None
+        };
+        if self.focus_reported == next {
+            return;
+        }
+        if let Some(prev) = self.focus_reported
+            && let Some(term) = self.terminals.get(&prev)
+            && term.terminal.mode().contains(TermMode::FOCUS_IN_OUT)
+            && !term.session.try_write(b"\x1b[O")
+        {
+            return;
+        }
+        self.focus_reported = None;
+        if let Some(next_id) = next
+            && let Some(term) = self.terminals.get(&next_id)
+            && !term.session.try_write(b"\x1b[I")
+        {
+            return;
+        }
+        self.focus_reported = next;
     }
 
     fn editor_cell_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
@@ -1383,9 +1656,37 @@ impl IdeWindow {
         }
     }
 
-    fn on_left_click(&mut self, config: &Config) {
+    fn on_mouse_input(&mut self, state: ElementState, button: MouseButton, config: &Config) {
         let x = self.cursor.x as f32;
         let y = self.cursor.y as f32;
+
+        if self.handle_mouse_grab(state, button, x, y) {
+            return;
+        }
+
+        if state == ElementState::Released {
+            if button == MouseButton::Left {
+                self.editor_dragging = false;
+                self.selecting_term = None;
+                if self.panel_drag.take().is_some() {
+                    self.window.request_redraw();
+                }
+            }
+            return;
+        }
+
+        if button != MouseButton::Left {
+            if !self.ide.has_modal_open()
+                && let Some((pane_id, is_split)) = self.terminal_at(x, y)
+            {
+                self.focus_split_agent = is_split;
+                self.sync_terminal_focus();
+                if self.try_terminal_mouse_press(pane_id, button, x, y) {
+                    return;
+                }
+            }
+            return;
+        }
 
         if self.ide.has_modal_open() {
             let action = ide_mode::handle_click(&mut self.ide, x, y);
@@ -1473,16 +1774,39 @@ impl IdeWindow {
             return;
         }
 
-        if let Some(split_rect) = self.layout.center_split_agent
-            && split_rect.contains(x, y)
-        {
-            self.focus_split_agent = true;
+        if let Some((pane_id, is_split)) = self.terminal_at(x, y) {
+            self.focus_split_agent = is_split;
+            self.sync_terminal_focus();
+            if self.try_terminal_mouse_press(pane_id, button, x, y) {
+                self.window.request_redraw();
+                return;
+            }
+            if let Some((point, side)) = self.point_for_terminal(pane_id, x, y) {
+                let now = Instant::now();
+                let double_click = self.last_term_click.is_some_and(|(at, last_pt, last_p)| {
+                    last_p == pane_id
+                        && now.duration_since(at) < DOUBLE_CLICK_WINDOW
+                        && last_pt == point
+                });
+                if let Some(term) = self.terminals.get_mut(&pane_id) {
+                    if double_click {
+                        term.terminal.start_word_selection(point, side);
+                    } else {
+                        term.terminal.start_selection(point, side);
+                    }
+                    term.dirty = true;
+                    term.frame = None;
+                }
+                self.last_term_click = Some((now, point, pane_id));
+                self.selecting_term = Some(pane_id);
+            }
             self.window.request_redraw();
             return;
         }
 
         if self.layout.center_body.contains(x, y) {
             self.focus_split_agent = false;
+            self.sync_terminal_focus();
             if let Some((row, col)) = self.editor_cell_at(x, y) {
                 let now = Instant::now();
                 let clicks = match self.last_editor_click {
@@ -1511,9 +1835,101 @@ impl IdeWindow {
         }
     }
 
+    fn try_terminal_mouse_press(
+        &mut self,
+        pane_id: PaneId,
+        button: MouseButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let mode = self
+            .terminals
+            .get(&pane_id)
+            .map(|t| t.terminal.mode())
+            .unwrap_or_default();
+        if !mode.intersects(TermMode::MOUSE_MODE) || self.modifiers.shift_key() {
+            return false;
+        }
+        if let Some(cell) = self.cell_in_terminal(pane_id, x, y)
+            && self.send_mouse_report(pane_id, cell, input::MouseReport::Press(button))
+        {
+            self.mouse_cell = Some((pane_id, cell.0, cell.1));
+            self.mouse_grab = Some(MouseGrab {
+                pane: pane_id,
+                buttons: vec![button],
+                cell,
+            });
+        }
+        true
+    }
+
     fn on_wheel(&mut self, delta: MouseScrollDelta, config: &Config) {
+        if self.ide.has_modal_open() {
+            return;
+        }
         let x = self.cursor.x as f32;
         let y = self.cursor.y as f32;
+
+        if let Some((pane_id, _)) = self.terminal_at(x, y) {
+            let metrics = self.renderer.cell_metrics();
+            let (rows, wheel_notches) = match delta {
+                MouseScrollDelta::LineDelta(_, dy) => (dy * 3.0, dy),
+                MouseScrollDelta::PixelDelta(pos) => {
+                    let r = pos.y as f32 / metrics.height;
+                    (r, r)
+                }
+            };
+            if rows == 0.0 {
+                return;
+            }
+            let mode = self
+                .terminals
+                .get(&pane_id)
+                .map(|t| t.terminal.mode())
+                .unwrap_or_default();
+            if mode.intersects(TermMode::MOUSE_MODE) && !self.modifiers.shift_key() {
+                if let Some(cell) = self.cell_in_terminal(pane_id, x, y) {
+                    self.send_mouse_report(
+                        pane_id,
+                        cell,
+                        input::MouseReport::Wheel {
+                            up: wheel_notches > 0.0,
+                        },
+                    );
+                }
+                return;
+            }
+            if mode.contains(TermMode::ALT_SCREEN) {
+                if mode.contains(TermMode::ALTERNATE_SCROLL) {
+                    let seq: &[u8] = if wheel_notches > 0.0 {
+                        b"\x1b[A"
+                    } else {
+                        b"\x1b[B"
+                    };
+                    let count = (wheel_notches.abs().ceil() as usize).min(5);
+                    if let Some(term) = self.terminals.get(&pane_id) {
+                        for _ in 0..count {
+                            term.session.write(seq);
+                        }
+                    }
+                }
+                return;
+            }
+            let acc = self.scroll_accumulators.entry(pane_id).or_insert(0.0);
+            *acc += rows;
+            let whole_rows = acc.trunc();
+            if whole_rows != 0.0 {
+                *acc -= whole_rows;
+                if let Some(term) = self.terminals.get_mut(&pane_id) {
+                    term.terminal.scroll(Scroll::Delta(whole_rows as i32));
+                    term.dirty = true;
+                    term.frame = None;
+                    self.window.request_redraw();
+                }
+            }
+            return;
+        }
+
         let lines = match delta {
             MouseScrollDelta::LineDelta(_, dy) => -dy.round() as isize,
             MouseScrollDelta::PixelDelta(pos) => -(pos.y / 24.0).round() as isize,
@@ -1545,18 +1961,6 @@ impl IdeWindow {
             }
         }
 
-        if let Some(split_rect) = self.layout.center_split_agent
-            && split_rect.contains(x, y)
-            && let Some(pane) = self.active_agent_pane()
-            && let Some(term) = self.terminals.get_mut(&pane)
-        {
-            term.terminal.scroll(Scroll::Delta(-lines as i32));
-            term.dirty = true;
-            term.frame = None;
-            self.window.request_redraw();
-            return;
-        }
-
         if self.layout.center_body.contains(x, y) {
             match self.tabs.get_mut(self.active_tab) {
                 Some(IdeTab::Editor { editor, .. }) => {
@@ -1574,15 +1978,7 @@ impl IdeWindow {
                     self.diff_scroll_row =
                         (self.diff_scroll_row as isize + lines).clamp(0, max_s as isize) as usize;
                 }
-                Some(IdeTab::Agent { pane_id, .. } | IdeTab::Shell { pane_id, .. }) => {
-                    let pid = *pane_id;
-                    if let Some(term) = self.terminals.get_mut(&pid) {
-                        term.terminal.scroll(Scroll::Delta(-lines as i32));
-                        term.dirty = true;
-                        term.frame = None;
-                    }
-                }
-                None => {}
+                _ => {}
             }
             self.window.request_redraw();
         }
@@ -1713,6 +2109,26 @@ impl IdeWindow {
                     }
                     return;
                 }
+                KeyCode::KeyC if !editor_focused && (macos || shift) => {
+                    if let Some(pane_id) = self.focused_terminal_pane()
+                        && let Some(text) = self
+                            .terminals
+                            .get(&pane_id)
+                            .and_then(|t| t.terminal.selection_to_string())
+                    {
+                        self.clipboard_set(&text);
+                        if let Some(term) = self.terminals.get_mut(&pane_id) {
+                            term.terminal.clear_selection();
+                            term.dirty = true;
+                            term.frame = None;
+                        }
+                        self.window.request_redraw();
+                        return;
+                    }
+                    if macos {
+                        return;
+                    }
+                }
                 KeyCode::KeyX if editor_focused => {
                     let cut = match self.tabs.get_mut(self.active_tab) {
                         Some(IdeTab::Editor { editor, .. }) => editor.cut_selection(),
@@ -1726,7 +2142,7 @@ impl IdeWindow {
                 }
                 KeyCode::KeyV if macos || shift || editor_focused => {
                     if let Some(text) = self.clipboard_get() {
-                        self.send_text_to_focused(&text);
+                        self.paste_text_to_focused(text);
                     }
                     return;
                 }
@@ -1936,6 +2352,17 @@ impl IdeWindow {
         ) {
             term.session.write(&bytes);
         }
+    }
+
+    fn paste_text_to_focused(&mut self, text: String) {
+        if let Some(pane_id) = self.focused_terminal_pane() {
+            if let Some(term) = self.terminals.get(&pane_id) {
+                let bytes = input::encode_paste(text, term.terminal.mode());
+                term.session.write(&bytes);
+            }
+            return;
+        }
+        self.send_text_to_focused(&text);
     }
 
     fn send_text_to_focused(&mut self, text: &str) {
@@ -2194,8 +2621,9 @@ impl IdeWindow {
                     return;
                 };
                 if let Some(pane_id) = task.pane_id {
-                    self.terminals.remove(&pane_id);
+                    self.remove_terminal(pane_id);
                 }
+                let mut panes_to_remove = Vec::new();
                 self.tabs.retain(|tab| match tab {
                     IdeTab::Agent {
                         task_id: tid,
@@ -2207,11 +2635,14 @@ impl IdeWindow {
                         pane_id,
                         ..
                     } if tid == &task_id => {
-                        self.terminals.remove(pane_id);
+                        panes_to_remove.push(*pane_id);
                         false
                     }
                     _ => true,
                 });
+                for pane_id in panes_to_remove {
+                    self.remove_terminal(pane_id);
+                }
                 if self.active_tab >= self.tabs.len() {
                     self.active_tab = self.tabs.len().saturating_sub(1);
                 }
@@ -2833,12 +3264,7 @@ impl IdeWindow {
                         } else {
                             term.frame.clone().unwrap()
                         };
-                        let content = Rect::new(
-                            body.x + pad_x,
-                            body.y + 4.0,
-                            (body.width - pad_x * 2.0).max(1.0),
-                            (body.height - 8.0).max(1.0),
-                        );
+                        let content = terminal_content_rect(body, pad_x);
                         push_frame_quads(
                             &mut quads,
                             content,
@@ -2989,12 +3415,7 @@ impl IdeWindow {
                     } else {
                         term.frame.clone().unwrap()
                     };
-                    let content = Rect::new(
-                        split_rect.x + pad_x,
-                        split_rect.y + 4.0,
-                        (split_rect.width - pad_x * 2.0).max(1.0),
-                        (split_rect.height - 8.0).max(1.0),
-                    );
+                    let content = terminal_content_rect(split_rect, pad_x);
                     push_frame_quads(&mut quads, content, frame.as_ref(), metrics, theme, scale);
                     owned_frames.push((agent_pane.0, content, frame, dirty));
                 }
@@ -3117,3 +3538,33 @@ impl IdeWindow {
         self.quad_scratch = quads;
     }
 }
+
+fn terminal_content_rect(pane_rect: Rect, pad_x: f32) -> Rect {
+    Rect::new(
+        pane_rect.x + pad_x,
+        pane_rect.y + 4.0,
+        (pane_rect.width - pad_x * 2.0).max(1.0),
+        (pane_rect.height - 8.0).max(1.0),
+    )
+}
+
+fn pixel_to_terminal_cell(
+    content: Rect,
+    grid: GridSize,
+    metrics: CellMetrics,
+    x: f32,
+    y: f32,
+) -> Option<(usize, usize)> {
+    if grid.cols == 0 || grid.lines == 0 || metrics.width <= 0.0 || metrics.height <= 0.0 {
+        return None;
+    }
+    let local_x = (x - content.x).max(0.0);
+    let local_y = (y - content.y).max(0.0);
+    let col = ((local_x / metrics.width).floor() as usize).min(grid.cols - 1);
+    let row = ((local_y / metrics.height).floor() as usize).min(grid.lines - 1);
+    Some((col, row))
+}
+
+#[cfg(test)]
+#[path = "tests/ide_window.rs"]
+mod tests;

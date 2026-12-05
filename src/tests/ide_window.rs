@@ -1,0 +1,86 @@
+use super::*;
+
+#[test]
+fn terminal_content_rect_applies_padding_and_minimum_size() {
+    let pane = Rect::new(100.0, 40.0, 800.0, 600.0);
+    let content = terminal_content_rect(pane, 10.0);
+    assert_eq!(content.x, 110.0);
+    assert_eq!(content.y, 44.0);
+    assert_eq!(content.width, 780.0);
+    assert_eq!(content.height, 592.0);
+
+    let tiny = terminal_content_rect(Rect::new(0.0, 0.0, 4.0, 4.0), 10.0);
+    assert_eq!(tiny.width, 1.0);
+    assert_eq!(tiny.height, 1.0);
+}
+
+#[test]
+fn pixel_to_terminal_cell_maps_clicks_and_clamps_padding_edges() {
+    let content = Rect::new(200.0, 50.0, 800.0, 400.0);
+    let grid = GridSize {
+        cols: 80,
+        lines: 20,
+    };
+    let metrics = CellMetrics {
+        width: 10.0,
+        height: 20.0,
+    };
+
+    // Click inside the top/left 4px padding still hits cell (0, 0) (e.g. TUI top tabs).
+    assert_eq!(
+        pixel_to_terminal_cell(content, grid, metrics, 196.0, 47.0),
+        Some((0, 0))
+    );
+    // Interior click maps to exact (col, row).
+    assert_eq!(
+        pixel_to_terminal_cell(content, grid, metrics, 255.0, 115.0),
+        Some((5, 3))
+    );
+    // Past bottom-right edge clamps to the last valid cell.
+    assert_eq!(
+        pixel_to_terminal_cell(content, grid, metrics, 1500.0, 900.0),
+        Some((79, 19))
+    );
+    // Empty grid returns None.
+    assert_eq!(
+        pixel_to_terminal_cell(
+            content,
+            GridSize { cols: 0, lines: 20 },
+            metrics,
+            250.0,
+            100.0
+        ),
+        None
+    );
+}
+
+#[test]
+fn sgr_mouse_reports_encode_click_release_and_wheel_for_tui_apps() {
+    let mode = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+    let press = input::encode_mouse(
+        input::MouseReport::Press(MouseButton::Left),
+        12,
+        0,
+        ModifiersState::empty(),
+        mode,
+    );
+    assert_eq!(press.as_deref(), Some(b"\x1b[<0;13;1M".as_slice()));
+
+    let release = input::encode_mouse(
+        input::MouseReport::Release(MouseButton::Left),
+        12,
+        0,
+        ModifiersState::empty(),
+        mode,
+    );
+    assert_eq!(release.as_deref(), Some(b"\x1b[<0;13;1m".as_slice()));
+
+    let wheel = input::encode_mouse(
+        input::MouseReport::Wheel { up: true },
+        12,
+        5,
+        ModifiersState::empty(),
+        mode,
+    );
+    assert_eq!(wheel.as_deref(), Some(b"\x1b[<64;13;6M".as_slice()));
+}
