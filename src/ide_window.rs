@@ -2,9 +2,9 @@
 //!
 //! Layout:
 //! * Top window tab bar (`[● Agent ×]`, `[file.rs * ×]`, `[± Changes ×]`, `[$ Shell ×]`, `[+ Shell]`, `[Split]`)
-//! * Left sidebar (`+ New Agent` with local-agent dropdown, session list for folders & optional worktrees)
-//! * Center workspace (full syntax-highlighted Editor, live Agent/Shell PTY, Diff view, or opt-in Split)
-//! * Right inspector panel (`Files` tree → opens center editor tabs, `Changes` list → opens center diff tab, `Git / PR`)
+//! * Left resizable sidebar (`+ New Agent` with local-agent dropdown, session list for folders & optional worktrees)
+//! * Center workspace (Breadcrumb bar + full syntax-highlighted Editor, live Agent/Shell PTY, Diff view, or opt-in Split)
+//! * Right resizable inspector panel (`Files` tree → opens center editor tabs, `Changes` list → opens center diff tab, `Git / PR`)
 //! * Bottom status bar
 
 use std::collections::{HashMap, HashSet};
@@ -19,7 +19,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::agents::{self, AgentState};
 use crate::config::Config;
@@ -37,7 +37,7 @@ use crate::pty::Session;
 use crate::render::quads::Quad;
 use crate::render::scene::{Label, PaneLayer, Scene};
 use crate::render::{CellMetrics, Renderer};
-use crate::review::{self, ReviewDetail, ReviewKind, ReviewSummary};
+use crate::review::{self, FileStatus, ReviewDetail, ReviewKind, ReviewSummary};
 use crate::shell::{ShellCatalog, TerminalProfile};
 use crate::tasks::{AgentTask, TaskStatus};
 use crate::term::color::to_linear;
@@ -52,9 +52,14 @@ use crate::workspace::PaneId;
 pub const IDE_PANE_BASE: u64 = 1_000_000_000;
 
 const TABBAR_HEIGHT: f32 = 38.0;
+const BREADCRUMB_HEIGHT: f32 = 28.0;
 const FOOTER_HEIGHT: f32 = 26.0;
-const LEFT_SIDEBAR_WIDTH: f32 = 240.0;
-const RIGHT_PANEL_WIDTH: f32 = 280.0;
+const DEFAULT_LEFT_WIDTH: f32 = 244.0;
+const DEFAULT_RIGHT_WIDTH: f32 = 284.0;
+const MIN_LEFT_WIDTH: f32 = 180.0;
+const MAX_LEFT_WIDTH: f32 = 420.0;
+const MIN_RIGHT_WIDTH: f32 = 200.0;
+const MAX_RIGHT_WIDTH: f32 = 480.0;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
 const EDITOR_GUTTER_LAYER_ID: u64 = 900_000_001;
@@ -89,12 +94,12 @@ enum IdeTab {
 impl IdeTab {
     fn label(&self) -> String {
         match self {
-            Self::Agent { title, .. } => format!("● {title}"),
+            Self::Agent { title, .. } => title.clone(),
             Self::Shell { title, .. } => format!("$ {title}"),
             Self::Editor { path, editor } => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                 if editor.dirty {
-                    format!("{name} *")
+                    format!("{name} •")
                 } else {
                     name.to_owned()
                 }
@@ -102,6 +107,54 @@ impl IdeTab {
             Self::Diff => "± Changes".to_owned(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelDrag {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverTarget {
+    None,
+    LeftDivider,
+    RightDivider,
+    Tab(usize),
+    TabClose(usize),
+    TopButton(u8),
+    BreadcrumbSave,
+    SidebarButton,
+    SidebarFilter(usize),
+    SidebarTask(usize),
+    SidebarDelete(usize),
+    RightTab(usize),
+    RightFile(usize),
+    RightChange(usize),
+    RightButton(u8),
+    EditorText,
+    Modal,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct EditorCacheKey {
+    tab_index: usize,
+    revision: u64,
+    scroll_row: usize,
+    scroll_col: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+    highlight_lines: usize,
+    highlight_dirty: bool,
+    focused: bool,
+    width_px: i32,
+    height_px: i32,
+}
+
+struct EditorFrameCache {
+    key: EditorCacheKey,
+    gutter: Arc<Frame>,
+    body: Arc<Frame>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -129,7 +182,9 @@ struct WindowLayout {
     btn_panel: Rect,
     sidebar: Rect,
     center: Rect,
-    center_primary: Rect,
+    breadcrumb: Option<Rect>,
+    breadcrumb_save: Rect,
+    center_body: Rect,
     center_split_agent: Option<Rect>,
     right_panel: Option<Rect>,
     change_rows: Vec<ChangeRowHit>,
@@ -144,10 +199,15 @@ pub struct IdeWindow {
     highlight_tx: Option<Sender<IdeHighlightRequest>>,
     modifiers: ModifiersState,
     cursor: PhysicalPosition<f64>,
+    cursor_icon: CursorIcon,
+    hover: HoverTarget,
     clipboard: Option<arboard::Clipboard>,
     close_requested: bool,
     default_cwd: PathBuf,
     ide: AgentIdeState,
+    left_width_logical: f32,
+    right_width_logical: f32,
+    panel_drag: Option<PanelDrag>,
     next_pane_id: u64,
     terminals: HashMap<PaneId, IdeTerminal>,
     tabs: Vec<IdeTab>,
@@ -156,16 +216,20 @@ pub struct IdeWindow {
     focus_split_agent: bool,
     editor_dragging: bool,
     last_editor_click: Option<(Instant, usize, usize, u8)>,
+    editor_cache: Option<EditorFrameCache>,
     explorer: FileExplorer,
     explorer_scan_id: u64,
     diff_detail: Option<ReviewDetail>,
     diff_file_index: usize,
     diff_scroll_row: usize,
     diff_scroll_col: usize,
+    changes_scroll: usize,
     diff_loading: bool,
     diff_generation: u64,
     layout: WindowLayout,
     pty_scratch: Vec<u8>,
+    quad_scratch: Vec<Quad>,
+    label_scratch: Vec<Label>,
 }
 
 impl IdeWindow {
@@ -197,29 +261,37 @@ impl IdeWindow {
             highlight_tx,
             modifiers: ModifiersState::empty(),
             cursor: PhysicalPosition::new(0.0, 0.0),
+            cursor_icon: CursorIcon::Default,
+            hover: HoverTarget::None,
             clipboard: None,
             close_requested: false,
             default_cwd: initial_cwd,
             ide,
+            left_width_logical: DEFAULT_LEFT_WIDTH,
+            right_width_logical: DEFAULT_RIGHT_WIDTH,
+            panel_drag: None,
             next_pane_id: IDE_PANE_BASE,
             terminals: HashMap::new(),
             tabs: Vec::new(),
             active_tab: 0,
-            // Files and diffs open full-width in the center by default; Split is opt-in.
             split_agent: false,
             focus_split_agent: false,
             editor_dragging: false,
             last_editor_click: None,
+            editor_cache: None,
             explorer: FileExplorer::empty(explorer_root),
             explorer_scan_id: 0,
             diff_detail: None,
             diff_file_index: 0,
             diff_scroll_row: 0,
             diff_scroll_col: 0,
+            changes_scroll: 0,
             diff_loading: false,
             diff_generation: 0,
             layout: WindowLayout::default(),
             pty_scratch: Vec::new(),
+            quad_scratch: Vec::new(),
+            label_scratch: Vec::new(),
         };
         this.relayout(config);
         this
@@ -239,6 +311,7 @@ impl IdeWindow {
 
     pub fn apply_config(&mut self, config: &Config) {
         self.renderer.refresh_font_metrics(config);
+        self.editor_cache = None;
         self.relayout(config);
         self.window.request_redraw();
     }
@@ -250,7 +323,6 @@ impl IdeWindow {
         self.draw(config);
         self.focus();
 
-        // Kick off background explorer/diff and restore active session AFTER window is visible.
         if let Some(active_id) = self.ide.store.active_task_id.clone() {
             self.select_task(&active_id, config);
         } else {
@@ -258,7 +330,29 @@ impl IdeWindow {
             self.load_explorer_root(root.clone());
             self.request_diff(root);
         }
+        self.update_title();
         self.window.request_redraw();
+    }
+
+    fn update_title(&self) {
+        let task = self.ide.active_task().map(|t| t.title.as_str());
+        let tab = self.tabs.get(self.active_tab).map(IdeTab::label);
+        let title = match (task, tab) {
+            (Some(task), Some(tab)) if tab != task => {
+                format!("{tab} · {task} — Agent IDE")
+            }
+            (Some(task), _) => format!("{task} — Agent IDE"),
+            (None, Some(tab)) => format!("{tab} — Agent IDE"),
+            (None, None) => "Agent IDE — F-Terminal".to_owned(),
+        };
+        self.window.set_title(&title);
+    }
+
+    fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        if self.cursor_icon != icon {
+            self.cursor_icon = icon;
+            self.window.set_cursor(icon);
+        }
     }
 
     pub fn on_pty_ready(&mut self, pane: PaneId) {
@@ -309,6 +403,7 @@ impl IdeWindow {
             }
         }
         if updated {
+            self.editor_cache = None;
             self.window.request_redraw();
         }
     }
@@ -343,12 +438,13 @@ impl IdeWindow {
         match result {
             Ok(detail) => {
                 self.diff_detail = Some(detail);
-                self.diff_file_index = self.diff_file_index.min(
-                    self.diff_detail
-                        .as_ref()
-                        .map(|d| d.files.len().saturating_sub(1))
-                        .unwrap_or(0),
-                );
+                let max_idx = self
+                    .diff_detail
+                    .as_ref()
+                    .map(|d| d.files.len().saturating_sub(1))
+                    .unwrap_or(0);
+                self.diff_file_index = self.diff_file_index.min(max_idx);
+                self.changes_scroll = self.changes_scroll.min(max_idx);
                 self.diff_scroll_row = 0;
             }
             Err(_) => {
@@ -398,6 +494,7 @@ impl IdeWindow {
                 self.ide.set_notice(format!("Create failed: {error}"), true);
             }
         }
+        self.update_title();
         self.relayout(config);
         self.window.request_redraw();
     }
@@ -419,6 +516,7 @@ impl IdeWindow {
                 self.ide.set_notice(format!("Remove failed: {error}"), true);
             }
         }
+        self.update_title();
         self.relayout(config);
         self.window.request_redraw();
     }
@@ -498,11 +596,13 @@ impl IdeWindow {
             }
             WindowEvent::Resized(size) => {
                 self.renderer.resize(size);
+                self.editor_cache = None;
                 self.relayout(config);
                 self.window.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.renderer.set_scale_factor(scale_factor, config);
+                self.editor_cache = None;
                 self.relayout(config);
                 self.window.request_redraw();
             }
@@ -510,19 +610,7 @@ impl IdeWindow {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = position;
-                if self.editor_dragging {
-                    if let Some((row, col)) =
-                        self.editor_cell_at(position.x as f32, position.y as f32)
-                        && let Some(IdeTab::Editor { editor, .. }) =
-                            self.tabs.get_mut(self.active_tab)
-                    {
-                        editor.extend_selection_to(row, col);
-                    }
-                    self.window.request_redraw();
-                } else {
-                    self.window.request_redraw();
-                }
+                self.on_cursor_moved(position, config);
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
@@ -530,6 +618,9 @@ impl IdeWindow {
                 ..
             } => {
                 self.editor_dragging = false;
+                if self.panel_drag.take().is_some() {
+                    self.window.request_redraw();
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -556,6 +647,174 @@ impl IdeWindow {
         }
     }
 
+    fn divider_hit(&self, x: f32, y: f32) -> Option<PanelDrag> {
+        let scale = self.renderer.scale_factor() as f32;
+        let grab = ui::px(5.0, scale).max(4.0);
+        let s = self.layout.sidebar;
+        if y >= s.y && y <= s.bottom() && (x - s.right()).abs() <= grab {
+            return Some(PanelDrag::Left);
+        }
+        if let Some(rp) = self.layout.right_panel
+            && y >= rp.y
+            && y <= rp.bottom()
+            && (x - rp.x).abs() <= grab
+        {
+            return Some(PanelDrag::Right);
+        }
+        None
+    }
+
+    fn compute_hover(&self, x: f32, y: f32) -> HoverTarget {
+        if self.ide.has_modal_open() {
+            return HoverTarget::Modal;
+        }
+        if let Some(drag) = self.divider_hit(x, y) {
+            return match drag {
+                PanelDrag::Left => HoverTarget::LeftDivider,
+                PanelDrag::Right => HoverTarget::RightDivider,
+            };
+        }
+        if self.layout.tabbar.contains(x, y) {
+            let btns = [
+                self.layout.btn_new_shell,
+                self.layout.btn_split,
+                self.layout.btn_yes,
+                self.layout.btn_enter,
+                self.layout.btn_ctrl_c,
+                self.layout.btn_panel,
+            ];
+            for (i, rect) in btns.iter().enumerate() {
+                if rect.width > 1.0 && rect.contains(x, y) {
+                    return HoverTarget::TopButton(i as u8);
+                }
+            }
+            for hit in &self.layout.tab_hits {
+                if hit.close_rect.contains(x, y) {
+                    return HoverTarget::TabClose(hit.index);
+                }
+                if hit.rect.contains(x, y) {
+                    return HoverTarget::Tab(hit.index);
+                }
+            }
+            return HoverTarget::None;
+        }
+        if self.layout.breadcrumb_save.width > 1.0 && self.layout.breadcrumb_save.contains(x, y) {
+            return HoverTarget::BreadcrumbSave;
+        }
+        if self.layout.sidebar.contains(x, y) {
+            let il = &self.ide.last_layout;
+            if il.new_task_btn.contains(x, y) {
+                return HoverTarget::SidebarButton;
+            }
+            for (i, r) in il.filter_tabs.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::SidebarFilter(i);
+                }
+            }
+            for (i, hit) in il.task_rows.iter().enumerate() {
+                if hit.delete_rect.contains(x, y) {
+                    return HoverTarget::SidebarDelete(i);
+                }
+                if hit.rect.contains(x, y) {
+                    return HoverTarget::SidebarTask(i);
+                }
+            }
+            return HoverTarget::None;
+        }
+        if let Some(rp) = self.layout.right_panel
+            && rp.contains(x, y)
+        {
+            let il = &self.ide.last_layout;
+            for (i, r) in il.right_tabs.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::RightTab(i);
+                }
+            }
+            let rbtns = [
+                il.right_btn_refresh_diff,
+                il.right_btn_ask_diff,
+                il.right_btn_commit,
+                il.right_btn_pr,
+                il.right_btn_merge,
+                il.right_btn_code_review,
+                il.right_btn_git_window,
+            ];
+            for (i, r) in rbtns.iter().enumerate() {
+                if r.width > 1.0 && r.contains(x, y) {
+                    return HoverTarget::RightButton(i as u8);
+                }
+            }
+            for hit in &il.right_file_rows {
+                if hit.rect.contains(x, y) {
+                    return HoverTarget::RightFile(hit.index);
+                }
+            }
+            for hit in &self.layout.change_rows {
+                if hit.rect.contains(x, y) {
+                    return HoverTarget::RightChange(hit.file_index);
+                }
+            }
+            return HoverTarget::None;
+        }
+        if self.layout.center_body.contains(x, y)
+            && matches!(self.tabs.get(self.active_tab), Some(IdeTab::Editor { .. }))
+        {
+            return HoverTarget::EditorText;
+        }
+        HoverTarget::None
+    }
+
+    fn on_cursor_moved(&mut self, position: PhysicalPosition<f64>, config: &Config) {
+        self.cursor = position;
+        let x = position.x as f32;
+        let y = position.y as f32;
+
+        if let Some(drag) = self.panel_drag {
+            let scale = self.renderer.scale_factor() as f32;
+            let width = self.window.inner_size().width.max(1) as f32;
+            match drag {
+                PanelDrag::Left => {
+                    self.left_width_logical = (x / scale).clamp(MIN_LEFT_WIDTH, MAX_LEFT_WIDTH);
+                }
+                PanelDrag::Right => {
+                    self.right_width_logical =
+                        ((width - x) / scale).clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH);
+                }
+            }
+            self.set_cursor_icon(CursorIcon::ColResize);
+            self.relayout(config);
+            self.window.request_redraw();
+            return;
+        }
+
+        if self.editor_dragging {
+            if let Some((row, col)) = self.editor_cell_at(x, y)
+                && let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab)
+            {
+                editor.extend_selection_to(row, col);
+            }
+            self.set_cursor_icon(CursorIcon::Text);
+            self.window.request_redraw();
+            return;
+        }
+
+        let next_hover = self.compute_hover(x, y);
+        let icon = match next_hover {
+            HoverTarget::LeftDivider | HoverTarget::RightDivider => CursorIcon::ColResize,
+            HoverTarget::EditorText => CursorIcon::Text,
+            HoverTarget::None => CursorIcon::Default,
+            HoverTarget::Modal => CursorIcon::Default,
+            _ => CursorIcon::Pointer,
+        };
+        self.set_cursor_icon(icon);
+
+        // Only redraw when hover target actually changes (or inside open modals for button hover).
+        if next_hover != self.hover || next_hover == HoverTarget::Modal {
+            self.hover = next_hover;
+            self.window.request_redraw();
+        }
+    }
+
     fn active_cwd(&self) -> PathBuf {
         self.ide
             .active_task()
@@ -570,6 +829,13 @@ impl IdeWindow {
             return Some(*pane_id);
         }
         self.ide.active_task().and_then(|t| t.pane_id)
+    }
+
+    fn active_editor_path(&self) -> Option<&Path> {
+        match self.tabs.get(self.active_tab) {
+            Some(IdeTab::Editor { path, .. }) => Some(path.as_path()),
+            _ => None,
+        }
     }
 
     fn request_editor_highlight(&self, path: &Path, editor: &Editor) {
@@ -662,7 +928,6 @@ impl IdeWindow {
         } else if let Some(pane_id) = task.pane_id
             && self.terminals.contains_key(&pane_id)
         {
-            // Process is still running in the background after its tab was closed: re-open tab.
             self.tabs.push(IdeTab::Agent {
                 task_id: task.id.clone(),
                 pane_id,
@@ -688,6 +953,7 @@ impl IdeWindow {
 
         self.load_explorer_root(task.worktree_path.clone());
         self.request_diff(task.worktree_path);
+        self.update_title();
         self.relayout(config);
         self.window.request_redraw();
     }
@@ -700,6 +966,7 @@ impl IdeWindow {
         {
             self.active_tab = idx;
             self.focus_split_agent = false;
+            self.update_title();
             self.relayout(config);
             self.window.request_redraw();
             return;
@@ -713,6 +980,7 @@ impl IdeWindow {
                 });
                 self.active_tab = self.tabs.len().saturating_sub(1);
                 self.focus_split_agent = false;
+                self.update_title();
                 self.relayout(config);
                 self.window.request_redraw();
             }
@@ -735,6 +1003,7 @@ impl IdeWindow {
         }
         self.focus_split_agent = false;
         self.request_diff(cwd);
+        self.update_title();
         self.relayout(config);
         self.window.request_redraw();
     }
@@ -755,6 +1024,7 @@ impl IdeWindow {
                 title: format!("Shell {count}"),
             });
             self.active_tab = self.tabs.len().saturating_sub(1);
+            self.update_title();
             self.relayout(config);
             self.window.request_redraw();
         }
@@ -766,9 +1036,7 @@ impl IdeWindow {
         }
         let removed = self.tabs.remove(index);
         match removed {
-            // Sidebar agent sessions stay alive in background; clicking the session re-opens it.
             IdeTab::Agent { .. } => {}
-            // Standalone shell tabs are terminated when closed.
             IdeTab::Shell { pane_id, .. } => {
                 self.terminals.remove(&pane_id);
             }
@@ -777,8 +1045,21 @@ impl IdeWindow {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
+        self.editor_cache = None;
+        self.update_title();
         self.relayout(config);
         self.window.request_redraw();
+    }
+
+    fn switch_tab(&mut self, index: usize, config: &Config) {
+        if index < self.tabs.len() && index != self.active_tab {
+            self.active_tab = index;
+            self.focus_split_agent = false;
+            self.editor_cache = None;
+            self.update_title();
+            self.relayout(config);
+            self.window.request_redraw();
+        }
     }
 
     fn load_explorer_root(&mut self, root: PathBuf) {
@@ -842,14 +1123,14 @@ impl IdeWindow {
 
         let tabbar_h = ui::px(TABBAR_HEIGHT, scale);
         let footer_h = ui::px(FOOTER_HEIGHT, scale);
-        let sidebar_w = ui::px(LEFT_SIDEBAR_WIDTH, scale).min(width * 0.30);
+        let sidebar_w = ui::px(self.left_width_logical, scale).min(width * 0.36);
         let body_y = tabbar_h;
         let body_h = (height - tabbar_h - footer_h).max(1.0);
 
         let sidebar = Rect::new(0.0, body_y, sidebar_w, body_h);
         let avail_w = (width - sidebar_w).max(1.0);
-        let right_panel = if self.ide.right_panel_open && avail_w > ui::px(480.0, scale) {
-            let rw = ui::px(RIGHT_PANEL_WIDTH, scale).min(avail_w * 0.38);
+        let right_panel = if self.ide.right_panel_open && avail_w > ui::px(440.0, scale) {
+            let rw = ui::px(self.right_width_logical, scale).min(avail_w * 0.44);
             Some(Rect::new(width - rw, body_y, rw, body_h))
         } else {
             None
@@ -875,23 +1156,42 @@ impl IdeWindow {
             rect
         };
 
+        let has_agent = self.active_agent_pane().is_some();
         let btn_panel = place_right(66.0);
-        let btn_ctrl_c = place_right(54.0);
-        let btn_enter = place_right(50.0);
-        let btn_yes = place_right(40.0);
-        let btn_split = place_right(58.0);
+        let (btn_ctrl_c, btn_enter, btn_yes) = if has_agent {
+            let c = place_right(54.0);
+            let e = place_right(50.0);
+            let y = place_right(40.0);
+            (c, e, y)
+        } else {
+            (
+                Rect::new(0.0, 0.0, 0.0, 0.0),
+                Rect::new(0.0, 0.0, 0.0, 0.0),
+                Rect::new(0.0, 0.0, 0.0, 0.0),
+            )
+        };
+        let btn_split = if has_agent {
+            place_right(58.0)
+        } else {
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        };
         let btn_new_shell = place_right(62.0);
 
         let mut tx = pad;
-        let tab_limit = (btn_new_shell.x - gap).max(tx);
-        let tab_h = ui::px(28.0, scale);
+        let tab_limit = (btn_new_shell.x - gap * 2.0).max(tx);
+        let tab_h = ui::px(30.0, scale);
         let tab_y = tabbar_h - tab_h;
         let close_sz = ui::px(16.0, scale);
         let mut tab_hits = Vec::new();
         for (index, tab) in self.tabs.iter().enumerate() {
             let label = tab.label();
-            let est_w = (label.chars().count() as f32 * ui::px(7.4, scale) + ui::px(38.0, scale))
-                .clamp(ui::px(96.0, scale), ui::px(190.0, scale));
+            let extra = if matches!(tab, IdeTab::Agent { .. }) {
+                50.0
+            } else {
+                38.0
+            };
+            let est_w = (label.chars().count() as f32 * ui::px(7.4, scale) + ui::px(extra, scale))
+                .clamp(ui::px(96.0, scale), ui::px(200.0, scale));
             if tx + est_w > tab_limit {
                 break;
             }
@@ -914,8 +1214,7 @@ impl IdeWindow {
             self.tabs.get(self.active_tab),
             Some(IdeTab::Editor { .. } | IdeTab::Diff)
         );
-        let has_split_agent =
-            self.split_agent && is_editor_or_diff && self.active_agent_pane().is_some();
+        let has_split_agent = self.split_agent && is_editor_or_diff && has_agent;
         let (center_primary, center_split_agent) =
             if has_split_agent && center.width > ui::px(520.0, scale) {
                 let divider_w = ui::px(2.0, scale);
@@ -933,6 +1232,41 @@ impl IdeWindow {
             } else {
                 (center, None)
             };
+
+        let (breadcrumb, breadcrumb_save, center_body) = if is_editor_or_diff {
+            let bc_h = ui::px(BREADCRUMB_HEIGHT, scale);
+            let bc = Rect::new(
+                center_primary.x,
+                center_primary.y,
+                center_primary.width,
+                bc_h,
+            );
+            let show_save = matches!(
+                self.tabs.get(self.active_tab),
+                Some(IdeTab::Editor { editor, .. }) if editor.dirty
+            );
+            let save_w = ui::px(54.0, scale);
+            let save_h = ui::px(20.0, scale);
+            let save_rect = if show_save {
+                Rect::new(
+                    bc.right() - save_w - ui::px(10.0, scale),
+                    bc.y + ((bc_h - save_h) / 2.0).max(0.0),
+                    save_w,
+                    save_h,
+                )
+            } else {
+                Rect::new(0.0, 0.0, 0.0, 0.0)
+            };
+            let body = Rect::new(
+                center_primary.x,
+                bc.bottom(),
+                center_primary.width,
+                (center_primary.height - bc_h).max(1.0),
+            );
+            (Some(bc), save_rect, body)
+        } else {
+            (None, Rect::new(0.0, 0.0, 0.0, 0.0), center_primary)
+        };
 
         let window_rect = Rect::new(0.0, 0.0, width, height);
         let live_states = self.collect_live_states();
@@ -953,7 +1287,7 @@ impl IdeWindow {
             let body = self.ide.last_layout.right_body;
             let row_h = ui::px(28.0, scale);
             let mut cy = body.y + ui::px(6.0, scale);
-            for (idx, _) in detail.files.iter().enumerate() {
+            for (idx, _) in detail.files.iter().enumerate().skip(self.changes_scroll) {
                 if cy + row_h > body.bottom() - ui::px(6.0, scale) {
                     break;
                 }
@@ -981,7 +1315,9 @@ impl IdeWindow {
             btn_panel,
             sidebar,
             center,
-            center_primary,
+            breadcrumb,
+            breadcrumb_save,
+            center_body,
             center_split_agent,
             right_panel,
             change_rows,
@@ -994,7 +1330,7 @@ impl IdeWindow {
             self.tabs.get(self.active_tab)
         {
             let pane_id = *pane_id;
-            self.resize_terminal(pane_id, center_primary, pad_x, metrics);
+            self.resize_terminal(pane_id, center_body, pad_x, metrics);
         }
         if let Some(split_rect) = center_split_agent
             && let Some(agent_pane) = self.active_agent_pane()
@@ -1026,13 +1362,25 @@ impl IdeWindow {
         let pad = ui::px(10.0, scale);
         let digits = editor.gutter_digits();
         let gutter_w = (digits as f32 * metrics.width).ceil() + ui::px(12.0, scale);
-        let text_x = self.layout.center_primary.x + pad + gutter_w;
-        let text_y = self.layout.center_primary.y + pad;
+        let text_x = self.layout.center_body.x + pad + gutter_w;
+        let text_y = self.layout.center_body.y + pad;
         let rel_row = ((y - text_y).max(0.0) / metrics.height).floor() as usize;
         let rel_col = ((x - text_x).max(0.0) / metrics.width).floor() as usize;
         let row = (editor.scroll_row + rel_row).min(editor.lines.len().saturating_sub(1));
         let max_col = editor.lines.get(row).map_or(0, |l| l.chars().count());
         Some((row, (editor.scroll_col + rel_col).min(max_col)))
+    }
+
+    fn save_active_editor(&mut self, config: &Config) {
+        if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab) {
+            match editor.save() {
+                Ok(()) => self.ide.set_notice("Saved file", false),
+                Err(err) => self.ide.set_notice(format!("Save failed: {err:#}"), true),
+            }
+            self.update_title();
+            self.relayout(config);
+            self.window.request_redraw();
+        }
     }
 
     fn on_left_click(&mut self, config: &Config) {
@@ -1046,26 +1394,32 @@ impl IdeWindow {
             return;
         }
 
+        if let Some(drag) = self.divider_hit(x, y) {
+            self.panel_drag = Some(drag);
+            self.set_cursor_icon(CursorIcon::ColResize);
+            return;
+        }
+
         if self.layout.tabbar.contains(x, y) {
             if self.layout.btn_new_shell.contains(x, y) {
                 self.open_shell_tab(config);
                 return;
             }
-            if self.layout.btn_split.contains(x, y) {
+            if self.layout.btn_split.width > 1.0 && self.layout.btn_split.contains(x, y) {
                 self.split_agent = !self.split_agent;
                 self.relayout(config);
                 self.window.request_redraw();
                 return;
             }
-            if self.layout.btn_yes.contains(x, y) {
+            if self.layout.btn_yes.width > 1.0 && self.layout.btn_yes.contains(x, y) {
                 self.send_to_active_agent(b"y\n", "Sent 'y' + Enter");
                 return;
             }
-            if self.layout.btn_enter.contains(x, y) {
+            if self.layout.btn_enter.width > 1.0 && self.layout.btn_enter.contains(x, y) {
                 self.send_to_active_agent(b"\r", "Sent Enter");
                 return;
             }
-            if self.layout.btn_ctrl_c.contains(x, y) {
+            if self.layout.btn_ctrl_c.width > 1.0 && self.layout.btn_ctrl_c.contains(x, y) {
                 self.send_to_active_agent(&[0x03], "Sent Ctrl+C");
                 return;
             }
@@ -1082,13 +1436,15 @@ impl IdeWindow {
                     return;
                 }
                 if hit.rect.contains(x, y) {
-                    self.active_tab = hit.index;
-                    self.focus_split_agent = false;
-                    self.relayout(config);
-                    self.window.request_redraw();
+                    self.switch_tab(hit.index, config);
                     return;
                 }
             }
+            return;
+        }
+
+        if self.layout.breadcrumb_save.width > 1.0 && self.layout.breadcrumb_save.contains(x, y) {
+            self.save_active_editor(config);
             return;
         }
 
@@ -1125,7 +1481,7 @@ impl IdeWindow {
             return;
         }
 
-        if self.layout.center_primary.contains(x, y) {
+        if self.layout.center_body.contains(x, y) {
             self.focus_split_agent = false;
             if let Some((row, col)) = self.editor_cell_at(x, y) {
                 let now = Instant::now();
@@ -1166,16 +1522,27 @@ impl IdeWindow {
             return;
         }
 
-        if self.ide.right_panel_open
-            && self.ide.right_tab == IdeRightTab::Files
-            && self.ide.last_layout.right_body.contains(x, y)
-        {
-            let max_s = self.explorer.rows.len().saturating_sub(1);
-            self.ide.files_scroll =
-                (self.ide.files_scroll as isize + lines).clamp(0, max_s as isize) as usize;
-            self.relayout(config);
-            self.window.request_redraw();
-            return;
+        if self.ide.right_panel_open && self.ide.last_layout.right_body.contains(x, y) {
+            if self.ide.right_tab == IdeRightTab::Files {
+                let max_s = self.explorer.rows.len().saturating_sub(1);
+                self.ide.files_scroll =
+                    (self.ide.files_scroll as isize + lines).clamp(0, max_s as isize) as usize;
+                self.relayout(config);
+                self.window.request_redraw();
+                return;
+            }
+            if self.ide.right_tab == IdeRightTab::Changes {
+                let max_s = self
+                    .diff_detail
+                    .as_ref()
+                    .map(|d| d.files.len().saturating_sub(1))
+                    .unwrap_or(0);
+                self.changes_scroll =
+                    (self.changes_scroll as isize + lines).clamp(0, max_s as isize) as usize;
+                self.relayout(config);
+                self.window.request_redraw();
+                return;
+            }
         }
 
         if let Some(split_rect) = self.layout.center_split_agent
@@ -1190,7 +1557,7 @@ impl IdeWindow {
             return;
         }
 
-        if self.layout.center_primary.contains(x, y) {
+        if self.layout.center_body.contains(x, y) {
             match self.tabs.get_mut(self.active_tab) {
                 Some(IdeTab::Editor { editor, .. }) => {
                     let max_s = editor.lines.len().saturating_sub(1);
@@ -1269,19 +1636,53 @@ impl IdeWindow {
             && matches!(self.tabs.get(self.active_tab), Some(IdeTab::Editor { .. }));
 
         if cmd && let PhysicalKey::Code(code) = event.physical_key {
+            // Tab switching: Cmd+1..9 (macOS) / Ctrl+1..9 (Win/Linux)
+            let digit_tab = match code {
+                KeyCode::Digit1 => Some(0),
+                KeyCode::Digit2 => Some(1),
+                KeyCode::Digit3 => Some(2),
+                KeyCode::Digit4 => Some(3),
+                KeyCode::Digit5 => Some(4),
+                KeyCode::Digit6 => Some(5),
+                KeyCode::Digit7 => Some(6),
+                KeyCode::Digit8 => Some(7),
+                KeyCode::Digit9 => Some(8),
+                _ => None,
+            };
+            if let Some(idx) = digit_tab
+                && !shift
+                && !alt
+            {
+                self.switch_tab(idx, config);
+                return;
+            }
+
             match code {
-                KeyCode::KeyS if !shift && editor_focused => {
-                    if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab)
-                    {
-                        match editor.save() {
-                            Ok(()) => self.ide.set_notice("Saved file", false),
-                            Err(err) => self.ide.set_notice(format!("Save failed: {err:#}"), true),
-                        }
-                        self.window.request_redraw();
-                    }
+                KeyCode::BracketLeft if shift && !self.tabs.is_empty() => {
+                    let prev = if self.active_tab == 0 {
+                        self.tabs.len() - 1
+                    } else {
+                        self.active_tab - 1
+                    };
+                    self.switch_tab(prev, config);
                     return;
                 }
-                KeyCode::KeyW => {
+                KeyCode::BracketRight if shift && !self.tabs.is_empty() => {
+                    let next = (self.active_tab + 1) % self.tabs.len();
+                    self.switch_tab(next, config);
+                    return;
+                }
+                KeyCode::KeyB if macos || shift => {
+                    self.ide.right_panel_open = !self.ide.right_panel_open;
+                    self.relayout(config);
+                    self.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyS if !shift && editor_focused => {
+                    self.save_active_editor(config);
+                    return;
+                }
+                KeyCode::KeyW if macos || shift || editor_focused => {
                     if !self.tabs.is_empty() {
                         let idx = self.active_tab;
                         self.close_tab(idx, config);
@@ -1319,11 +1720,11 @@ impl IdeWindow {
                     };
                     if let Some(text) = cut {
                         self.clipboard_set(&text);
-                        self.after_editor_edit();
+                        self.after_editor_edit(config);
                     }
                     return;
                 }
-                KeyCode::KeyV => {
+                KeyCode::KeyV if macos || shift || editor_focused => {
                     if let Some(text) = self.clipboard_get() {
                         self.send_text_to_focused(&text);
                     }
@@ -1338,7 +1739,7 @@ impl IdeWindow {
                             editor.undo();
                         }
                     }
-                    self.after_editor_edit();
+                    self.after_editor_edit(config);
                     return;
                 }
                 KeyCode::KeyY if !macos && editor_focused => {
@@ -1346,7 +1747,7 @@ impl IdeWindow {
                     {
                         editor.redo();
                     }
-                    self.after_editor_edit();
+                    self.after_editor_edit(config);
                     return;
                 }
                 KeyCode::ArrowUp if macos && editor_focused => {
@@ -1390,7 +1791,7 @@ impl IdeWindow {
                     {
                         editor.delete_to_line_start();
                     }
-                    self.after_editor_edit();
+                    self.after_editor_edit(config);
                     return;
                 }
                 _ => {}
@@ -1413,7 +1814,7 @@ impl IdeWindow {
             Some(IdeTab::Editor { editor, .. }) => {
                 let word_mod = if macos { alt } else { ctrl || alt };
                 let metrics = self.renderer.cell_metrics();
-                let vis_rows = ((self.layout.center_primary.height - 20.0) / metrics.height)
+                let vis_rows = ((self.layout.center_body.height - 20.0) / metrics.height)
                     .floor()
                     .max(1.0) as usize;
                 let mut mutated = false;
@@ -1481,7 +1882,7 @@ impl IdeWindow {
                     }
                 }
                 if mutated {
-                    self.after_editor_edit();
+                    self.after_editor_edit(config);
                 } else {
                     self.ensure_editor_cursor_visible();
                     self.window.request_redraw();
@@ -1491,22 +1892,31 @@ impl IdeWindow {
         }
     }
 
-    fn after_editor_edit(&mut self) {
+    fn after_editor_edit(&mut self, config: &Config) {
+        let had_save = self.layout.breadcrumb_save.width > 1.0;
         self.ensure_editor_cursor_visible();
+        let now_dirty = matches!(
+            self.tabs.get(self.active_tab),
+            Some(IdeTab::Editor { editor, .. }) if editor.dirty
+        );
         if let Some(IdeTab::Editor { path, editor }) = self.tabs.get(self.active_tab)
             && editor.highlight_dirty
         {
             self.request_editor_highlight(path, editor);
+        }
+        if had_save != now_dirty {
+            self.update_title();
+            self.relayout(config);
         }
         self.window.request_redraw();
     }
 
     fn ensure_editor_cursor_visible(&mut self) {
         let metrics = self.renderer.cell_metrics();
-        let vis_rows = ((self.layout.center_primary.height - 20.0) / metrics.height)
+        let vis_rows = ((self.layout.center_body.height - 20.0) / metrics.height)
             .floor()
             .max(1.0) as usize;
-        let vis_cols = ((self.layout.center_primary.width - 70.0) / metrics.width)
+        let vis_cols = ((self.layout.center_body.width - 70.0) / metrics.width)
             .floor()
             .max(1.0) as usize;
         if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab) {
@@ -1545,9 +1955,22 @@ impl IdeWindow {
                     term.session.write(text.as_bytes());
                 }
             }
-            Some(IdeTab::Editor { editor, .. }) => {
+            Some(IdeTab::Editor { path, editor }) => {
                 editor.insert_str(text);
-                self.after_editor_edit();
+                if editor.highlight_dirty {
+                    let path = path.clone();
+                    let rev = editor.revision;
+                    let lines = editor.lines.clone();
+                    if let Some(tx) = &self.highlight_tx {
+                        let _ = tx.send(IdeHighlightRequest {
+                            path,
+                            revision: rev,
+                            lines,
+                        });
+                    }
+                }
+                self.ensure_editor_cursor_visible();
+                self.window.request_redraw();
             }
             _ => {}
         }
@@ -1960,8 +2383,12 @@ impl IdeWindow {
         let tokens = Tokens::new(ui_font, scale);
         let (cx, cy) = (self.cursor.x as f32, self.cursor.y as f32);
 
-        let mut quads = Vec::new();
-        let mut labels = Vec::new();
+        let mut quads = std::mem::take(&mut self.quad_scratch);
+        quads.clear();
+        let mut labels = std::mem::take(&mut self.label_scratch);
+        labels.clear();
+
+        let live_states = self.collect_live_states();
 
         // 1. Top Window Tab Bar
         let tb = self.layout.tabbar;
@@ -1991,13 +2418,18 @@ impl IdeWindow {
             } else if hovered {
                 theme.sidebar_hover
             } else {
-                ui::mix(theme.sidebar_background, theme.background, 0.25)
+                ui::mix(theme.sidebar_background, theme.background, 0.22)
+            };
+            let tab_height = if active {
+                hit.rect.height + 1.0
+            } else {
+                hit.rect.height - 1.0
             };
             quads.push(Quad::rounded_corners(
                 hit.rect.x,
                 hit.rect.y,
                 hit.rect.width,
-                hit.rect.height,
+                tab_height,
                 [ui::px(6.0, scale), ui::px(6.0, scale), 0.0, 0.0],
                 to_linear(bg, 1.0),
             ));
@@ -2010,12 +2442,32 @@ impl IdeWindow {
                     to_linear(theme.accent, 1.0),
                 ));
             }
-            let text_w = hit.rect.width - ui::px(30.0, scale);
+            let mut label_x = hit.rect.x + ui::px(10.0, scale);
+            if let IdeTab::Agent { task_id, .. } = tab {
+                let dot_color = match live_states.get(task_id) {
+                    Some(AgentState::Blocked(_)) | Some(AgentState::Attention) => theme.ansi[3],
+                    Some(AgentState::Error) => theme.ansi[1],
+                    Some(AgentState::Done) => theme.ansi[2],
+                    Some(AgentState::Working) => theme.accent,
+                    _ => theme.sidebar_text_dim,
+                };
+                let dot = ui::px(7.0, scale);
+                quads.push(Quad::rounded(
+                    label_x,
+                    hit.rect.y + ((hit.rect.height - dot) / 2.0).max(0.0),
+                    dot,
+                    dot,
+                    dot / 2.0,
+                    to_linear(dot_color, 1.0),
+                ));
+                label_x += dot + ui::px(6.0, scale);
+            }
+            let text_w = (hit.close_rect.x - label_x - ui::px(4.0, scale)).max(1.0);
             labels.push(Label {
                 text: tab.label(),
-                x: hit.rect.x + ui::px(10.0, scale),
+                x: label_x,
                 y: hit.rect.y + ((hit.rect.height - tokens.small) / 2.0).max(0.0),
-                width: text_w.max(1.0),
+                width: text_w,
                 font_size: tokens.small,
                 color: if active {
                     theme.foreground
@@ -2024,13 +2476,24 @@ impl IdeWindow {
                 },
                 bold: active,
             });
+            let close_hover = hit.close_rect.contains(cx, cy);
+            if close_hover {
+                quads.push(Quad::rounded(
+                    hit.close_rect.x,
+                    hit.close_rect.y,
+                    hit.close_rect.width,
+                    hit.close_rect.height,
+                    ui::px(3.0, scale),
+                    to_linear(theme.sidebar_active, 1.0),
+                ));
+            }
             labels.push(Label {
                 text: "×".to_owned(),
                 x: hit.close_rect.x + ui::px(4.0, scale),
                 y: hit.close_rect.y + ui::px(1.0, scale),
                 width: hit.close_rect.width,
                 font_size: tokens.small,
-                color: if hit.close_rect.contains(cx, cy) {
+                color: if close_hover {
                     theme.foreground
                 } else {
                     theme.sidebar_text_dim
@@ -2090,6 +2553,9 @@ impl IdeWindow {
             ),
         ];
         for (rect, label, kind, enabled) in tabbar_buttons {
+            if rect.width <= 1.0 {
+                continue;
+            }
             ui::button(
                 &mut quads,
                 &mut labels,
@@ -2106,8 +2572,8 @@ impl IdeWindow {
             );
         }
 
-        // 2. Left Sidebar + Right Inspector Panel (with real live OSC 7501 states)
-        let live_states = self.collect_live_states();
+        // 2. Left Sidebar + Right Inspector Panel
+        let active_ed_path = self.active_editor_path().map(Path::to_path_buf);
         ide_mode::draw_sidebars(
             &mut quads,
             &mut labels,
@@ -2115,13 +2581,37 @@ impl IdeWindow {
             &self.ide,
             &live_states,
             &self.explorer.rows,
+            active_ed_path.as_deref(),
             theme,
             ui_font,
             scale,
             (cx, cy),
         );
 
-        // Changes list inside right panel
+        // Highlight resizable panel dividers on hover / active drag
+        if self.panel_drag == Some(PanelDrag::Left) || self.hover == HoverTarget::LeftDivider {
+            let s = self.layout.sidebar;
+            quads.push(Quad::new(
+                s.right() - ui::px(1.5, scale),
+                s.y,
+                ui::px(3.0, scale),
+                s.height,
+                to_linear(theme.accent, 0.85),
+            ));
+        }
+        if (self.panel_drag == Some(PanelDrag::Right) || self.hover == HoverTarget::RightDivider)
+            && let Some(rp) = self.layout.right_panel
+        {
+            quads.push(Quad::new(
+                rp.x - ui::px(1.5, scale),
+                rp.y,
+                ui::px(3.0, scale),
+                rp.height,
+                to_linear(theme.accent, 0.85),
+            ));
+        }
+
+        // Changes list inside right panel (with color-coded status badge & +/- stats)
         if self.ide.right_panel_open && self.ide.right_tab == IdeRightTab::Changes {
             let body = self.ide.last_layout.right_body;
             let rpad = ui::px(10.0, scale);
@@ -2170,14 +2660,29 @@ impl IdeWindow {
                                 ),
                             ));
                         }
+                        let (badge, badge_color) = match file.status {
+                            FileStatus::Added => ("A", theme.ansi[2]),
+                            FileStatus::Deleted => ("D", theme.ansi[1]),
+                            FileStatus::Renamed => ("R", theme.ansi[6]),
+                            FileStatus::Modified => ("M", theme.ansi[3]),
+                            FileStatus::Binary => ("B", theme.sidebar_text_dim),
+                        };
+                        let text_y = hit.rect.y + ((hit.rect.height - tokens.small) / 2.0).max(0.0);
                         labels.push(Label {
-                            text: format!(
-                                "{}  (+{} -{})",
-                                file.path, file.additions, file.deletions
-                            ),
+                            text: badge.to_owned(),
                             x: hit.rect.x + ui::px(8.0, scale),
-                            y: hit.rect.y + ((hit.rect.height - tokens.small) / 2.0).max(0.0),
-                            width: (hit.rect.width - ui::px(16.0, scale)).max(1.0),
+                            y: text_y,
+                            width: ui::px(14.0, scale),
+                            font_size: tokens.small,
+                            color: badge_color,
+                            bold: true,
+                        });
+                        let stats_w = ui::px(64.0, scale);
+                        labels.push(Label {
+                            text: file.path.clone(),
+                            x: hit.rect.x + ui::px(24.0, scale),
+                            y: text_y,
+                            width: (hit.rect.width - stats_w - ui::px(28.0, scale)).max(1.0),
                             font_size: tokens.small,
                             color: if active {
                                 theme.accent
@@ -2185,6 +2690,15 @@ impl IdeWindow {
                                 theme.foreground
                             },
                             bold: active,
+                        });
+                        labels.push(Label {
+                            text: format!("+{} -{}", file.additions, file.deletions),
+                            x: hit.rect.right() - stats_w - ui::px(6.0, scale),
+                            y: text_y,
+                            width: stats_w,
+                            font_size: tokens.caption,
+                            color: theme.sidebar_text_dim,
+                            bold: false,
                         });
                     }
                 }
@@ -2201,7 +2715,81 @@ impl IdeWindow {
             }
         }
 
-        // 3. Center Workspace
+        // 3. Center Breadcrumb Bar (for Editor & Diff tabs)
+        if let Some(bc) = self.layout.breadcrumb {
+            quads.push(Quad::new(
+                bc.x,
+                bc.y,
+                bc.width,
+                bc.height,
+                to_linear(
+                    ui::mix(theme.background, theme.sidebar_background, 0.45),
+                    1.0,
+                ),
+            ));
+            quads.push(Quad::new(
+                bc.x,
+                bc.bottom() - 1.0,
+                bc.width,
+                1.0,
+                to_linear(theme.border, 0.7),
+            ));
+            let root = self.active_cwd();
+            let bc_text = match self.tabs.get(self.active_tab) {
+                Some(IdeTab::Editor { path, editor }) => {
+                    let rel = path
+                        .strip_prefix(&root)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string();
+                    let status = if editor.dirty { " · Modified" } else { "" };
+                    format!(
+                        "{rel}   ·   Ln {}, Col {}{status}",
+                        editor.cursor_row + 1,
+                        editor.cursor_col + 1
+                    )
+                }
+                Some(IdeTab::Diff) => self
+                    .diff_detail
+                    .as_ref()
+                    .and_then(|d| d.files.get(self.diff_file_index))
+                    .map(|f| format!("Diff: {}   (+{} -{})", f.path, f.additions, f.deletions))
+                    .unwrap_or_else(|| "Working Tree Diff".to_owned()),
+                _ => String::new(),
+            };
+            let bc_right = if self.layout.breadcrumb_save.width > 1.0 {
+                self.layout.breadcrumb_save.x - ui::px(8.0, scale)
+            } else {
+                bc.right() - ui::px(10.0, scale)
+            };
+            labels.push(Label {
+                text: bc_text,
+                x: bc.x + ui::px(12.0, scale),
+                y: bc.y + ((bc.height - tokens.caption) / 2.0).max(0.0),
+                width: (bc_right - bc.x - ui::px(12.0, scale)).max(1.0),
+                font_size: tokens.caption,
+                color: theme.sidebar_text_dim,
+                bold: false,
+            });
+            if self.layout.breadcrumb_save.width > 1.0 {
+                ui::button(
+                    &mut quads,
+                    &mut labels,
+                    ButtonSpec {
+                        rect: self.layout.breadcrumb_save,
+                        label: "Save",
+                        kind: ButtonKind::Primary,
+                        enabled: true,
+                        hovered: self.layout.breadcrumb_save.contains(cx, cy),
+                        focused: false,
+                    },
+                    theme,
+                    tokens,
+                );
+            }
+        }
+
+        // 4. Center Workspace
         let modal_occlusion = self
             .ide
             .has_modal_open()
@@ -2231,7 +2819,7 @@ impl IdeWindow {
                 bold: false,
             });
         } else {
-            let primary = self.layout.center_primary;
+            let body = self.layout.center_body;
             match self.tabs.get(self.active_tab) {
                 Some(IdeTab::Agent { pane_id, .. } | IdeTab::Shell { pane_id, .. }) => {
                     let pid = *pane_id;
@@ -2246,10 +2834,10 @@ impl IdeWindow {
                             term.frame.clone().unwrap()
                         };
                         let content = Rect::new(
-                            primary.x + pad_x,
-                            primary.y + 4.0,
-                            (primary.width - pad_x * 2.0).max(1.0),
-                            (primary.height - 8.0).max(1.0),
+                            body.x + pad_x,
+                            body.y + 4.0,
+                            (body.width - pad_x * 2.0).max(1.0),
+                            (body.height - 8.0).max(1.0),
                         );
                         push_frame_quads(
                             &mut quads,
@@ -2268,28 +2856,58 @@ impl IdeWindow {
                     let gutter_w = (digits as f32 * metrics.width).ceil();
                     let gutter_gap = ui::px(12.0, scale);
                     let gutter_rect = Rect::new(
-                        primary.x + pad,
-                        primary.y + pad,
+                        body.x + pad,
+                        body.y + pad,
                         gutter_w,
-                        (primary.height - pad * 2.0).max(1.0),
+                        (body.height - pad * 2.0).max(1.0),
                     );
                     let body_rect = Rect::new(
                         gutter_rect.right() + gutter_gap,
-                        primary.y + pad,
-                        (primary.right() - pad - gutter_rect.right() - gutter_gap).max(1.0),
-                        (primary.height - pad * 2.0).max(1.0),
+                        body.y + pad,
+                        (body.right() - pad - gutter_rect.right() - gutter_gap).max(1.0),
+                        (body.height - pad * 2.0).max(1.0),
                     );
-                    let gutter_frame =
-                        Arc::new(editor.build_gutter_frame(gutter_rect, digits, metrics, theme));
-                    let body_frame = Arc::new(editor.build_frame(
-                        body_rect,
-                        metrics,
-                        theme,
-                        !self.focus_split_agent,
-                    ));
+                    let cache_key = EditorCacheKey {
+                        tab_index: self.active_tab,
+                        revision: editor.revision,
+                        scroll_row: editor.scroll_row,
+                        scroll_col: editor.scroll_col,
+                        cursor_row: editor.cursor_row,
+                        cursor_col: editor.cursor_col,
+                        highlight_lines: editor.highlight.len(),
+                        highlight_dirty: editor.highlight_dirty,
+                        focused: !self.focus_split_agent,
+                        width_px: body_rect.width.round() as i32,
+                        height_px: body_rect.height.round() as i32,
+                    };
+                    let (gutter_frame, body_frame, dirty) = match &self.editor_cache {
+                        Some(cached) if cached.key == cache_key => {
+                            (cached.gutter.clone(), cached.body.clone(), false)
+                        }
+                        _ => {
+                            let gutter = Arc::new(editor.build_gutter_frame(
+                                gutter_rect,
+                                digits,
+                                metrics,
+                                theme,
+                            ));
+                            let body_f = Arc::new(editor.build_frame(
+                                body_rect,
+                                metrics,
+                                theme,
+                                !self.focus_split_agent,
+                            ));
+                            self.editor_cache = Some(EditorFrameCache {
+                                key: cache_key,
+                                gutter: gutter.clone(),
+                                body: body_f.clone(),
+                            });
+                            (gutter, body_f, true)
+                        }
+                    };
                     editor.push_overlay_quads(
                         body_rect,
-                        Rect::new(primary.x, body_rect.y, primary.width, body_rect.height),
+                        Rect::new(body.x, body_rect.y, body.width, body_rect.height),
                         body_frame.as_ref(),
                         metrics,
                         theme,
@@ -2303,16 +2921,16 @@ impl IdeWindow {
                         theme,
                         scale,
                     );
-                    owned_frames.push((EDITOR_GUTTER_LAYER_ID, gutter_rect, gutter_frame, true));
-                    owned_frames.push((EDITOR_BODY_LAYER_ID, body_rect, body_frame, true));
+                    owned_frames.push((EDITOR_GUTTER_LAYER_ID, gutter_rect, gutter_frame, dirty));
+                    owned_frames.push((EDITOR_BODY_LAYER_ID, body_rect, body_frame, dirty));
                 }
                 Some(IdeTab::Diff) => {
                     let pad = ui::px(10.0, scale);
                     let body_rect = Rect::new(
-                        primary.x + pad,
-                        primary.y + pad,
-                        (primary.width - pad * 2.0).max(1.0),
-                        (primary.height - pad * 2.0).max(1.0),
+                        body.x + pad,
+                        body.y + pad,
+                        (body.width - pad * 2.0).max(1.0),
+                        (body.height - pad * 2.0).max(1.0),
                     );
                     if let Some(file) = self
                         .diff_detail
@@ -2344,7 +2962,6 @@ impl IdeWindow {
                 None => {}
             }
 
-            // Opt-in Split Agent Terminal on the right half of center
             if let Some(split_rect) = self.layout.center_split_agent
                 && let Some(agent_pane) = self.active_agent_pane()
             {
@@ -2384,7 +3001,7 @@ impl IdeWindow {
             }
         }
 
-        // 4. Footer bar
+        // 5. Footer bar
         let ft = self.layout.footer;
         quads.push(Quad::new(
             ft.x,
@@ -2416,7 +3033,7 @@ impl IdeWindow {
                 .unwrap_or_else(|| task.status.label());
             (
                 format!(
-                    "{}  ·  {}  ·  {status}  ·  Cmd/Ctrl+S Save · Cmd/Ctrl+W Close Tab",
+                    "{}  ·  {}  ·  {status}  ·  Cmd/Ctrl+1..9 Tabs · Cmd/Ctrl+S Save · Cmd/Ctrl+W Close",
                     task.worktree_path.display(),
                     if task.uses_worktree {
                         format!("worktree {}", task.branch)
@@ -2428,7 +3045,10 @@ impl IdeWindow {
             )
         } else {
             (
-                format!("{}  ·  Agent IDE", self.default_cwd.display()),
+                format!(
+                    "{}  ·  Agent IDE  ·  Cmd/Ctrl+Shift+N New Agent · Cmd+B Panel",
+                    self.default_cwd.display()
+                ),
                 theme.sidebar_text_dim,
             )
         };
@@ -2442,7 +3062,7 @@ impl IdeWindow {
             bold: false,
         });
 
-        // 5. Opaque modal overlay (strip overlapped labels + occlude all panes)
+        // 6. Opaque modal overlay (strip overlapped labels + occlude all panes)
         if let Some(card) = modal_occlusion {
             labels.retain(|label| {
                 let lh = label.font_size * 1.35;
@@ -2488,5 +3108,12 @@ impl IdeWindow {
         if let Err(error) = self.renderer.render(&scene, theme) {
             log::error!("ide window render failed: {error:#}");
         }
+        let Scene {
+            panes: _,
+            labels,
+            quads,
+        } = scene;
+        self.label_scratch = labels;
+        self.quad_scratch = quads;
     }
 }

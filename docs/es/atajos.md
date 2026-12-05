@@ -22,7 +22,7 @@
 | Abrir Code Review | `Cmd+Shift+R` |
 | Abrir gestor Git | `Cmd+Shift+M` |
 | Abrir Agentes | `Cmd+Shift+A` |
-| Alternar modo Agent IDE (worktrees) | `Cmd+Shift+I` |
+| Abrir ventana Agent IDE | `Cmd+Shift+I` |
 | Abrir ajustes (`config.toml`) | `Cmd+Shift+P` |
 | Abrir explorador del sistema | `Cmd+Shift+O` |
 | Guardar en el editor | `Cmd+S` |
@@ -52,7 +52,7 @@
 | Abrir Code Review | `Ctrl+Shift+R` |
 | Abrir gestor Git | `Ctrl+Shift+M` |
 | Abrir Agentes | `Ctrl+Shift+A` |
-| Alternar modo Agent IDE (worktrees) | `Ctrl+Shift+I` |
+| Abrir ventana Agent IDE | `Ctrl+Shift+I` |
 | Abrir ajustes (`config.toml`) | `Ctrl+Shift+P` |
 | Abrir explorador del sistema | `Ctrl+Shift+O` |
 | Guardar en el editor | `Ctrl+S` |
@@ -153,6 +153,17 @@ maximizar el pane necesita el modificador de la aplicación:
 | Refrescar procesos | `R` o `F5` |
 | Matar proceso (doble pulsación) | `X`, `Supr` o `Backspace` |
 | Cerrar ventana | `Esc`, `Cmd/Ctrl+W` o `×` |
+
+## Agent IDE
+
+| Acción | macOS | Linux / Windows |
+|---|---|---|
+| Nueva sesión de agente | `Cmd+Shift+N` | `Ctrl+Shift+N` |
+| Cambiar a pestaña 1–9 | `Cmd+1..9` | `Ctrl+1..9` |
+| Pestaña anterior / siguiente | `Cmd+Shift+[` / `]` | `Ctrl+Shift+[` / `]` |
+| Mostrar/ocultar panel derecho | `Cmd+B` | `Ctrl+Shift+B` |
+| Guardar archivo en el editor | `Cmd+S` | `Ctrl+S` |
+| Cerrar pestaña activa (o ventana si no hay pestañas) | `Cmd+W` | `Ctrl+Shift+W` (`Ctrl+W` en el editor) |
 
 ---
 

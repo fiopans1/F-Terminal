@@ -390,7 +390,7 @@ pub fn compute_layout(
             tab_h,
         );
     }
-    y += tab_h + ui::px(8.0, scale);
+    y += tab_h + ui::px(28.0, scale);
 
     // Task rows
     let row_h = ui::px(58.0, scale);
@@ -692,6 +692,7 @@ pub fn draw_sidebars(
     state: &AgentIdeState,
     live_states: &HashMap<String, AgentState>,
     explorer_rows: &[FileRow],
+    active_editor_path: Option<&std::path::Path>,
     theme: &Theme,
     ui_font: f32,
     scale: f32,
@@ -759,11 +760,23 @@ pub fn draw_sidebars(
         });
     }
 
+    // Section caption
+    let section_y = layout.filter_tabs[0].bottom() + ui::px(8.0, scale);
+    labels.push(Label {
+        text: format!("SESSIONS ({})", layout.task_rows.len()),
+        x: layout.sidebar.x + ui::px(12.0, scale),
+        y: section_y,
+        width: (layout.sidebar.width - ui::px(24.0, scale)).max(1.0),
+        font_size: tokens.caption,
+        color: theme.sidebar_text_dim,
+        bold: true,
+    });
+
     // Task rows
     if layout.task_rows.is_empty() {
-        let empty_y = layout.filter_tabs[0].bottom() + ui::px(24.0, scale);
+        let empty_y = section_y + ui::px(22.0, scale);
         labels.push(Label {
-            text: "No agent sessions yet. Click '+ New Agent'".to_owned(),
+            text: "No sessions yet. Click '+ New Agent'.".to_owned(),
             x: layout.sidebar.x + ui::px(12.0, scale),
             y: empty_y,
             width: (layout.sidebar.width - ui::px(24.0, scale)).max(1.0),
@@ -785,7 +798,7 @@ pub fn draw_sidebars(
         } else if hovered {
             theme.sidebar_hover
         } else {
-            ui::mix(theme.sidebar_background, theme.background, 0.35)
+            ui::mix(theme.sidebar_background, theme.background, 0.32)
         };
         quads.push(quad_rounded(
             hit.rect,
@@ -796,51 +809,75 @@ pub fn draw_sidebars(
             quads.push(quad_solid(
                 Rect::new(
                     hit.rect.x,
-                    hit.rect.y + ui::px(6.0, scale),
+                    hit.rect.y + ui::px(7.0, scale),
                     ui::px(3.0, scale),
-                    hit.rect.height - ui::px(12.0, scale),
+                    hit.rect.height - ui::px(14.0, scale),
                 ),
                 to_linear(theme.accent, 1.0),
             ));
         }
 
+        // Agent badge pill
+        let badge_size = ui::px(20.0, scale);
+        let badge_rect = Rect::new(
+            hit.rect.x + ui::px(10.0, scale),
+            hit.rect.y + ui::px(9.0, scale),
+            badge_size,
+            badge_size,
+        );
         let dot_color = state_color(live_state, theme);
-        let dot_size = ui::px(8.0, scale);
+        let pill_bg = ui::mix(theme.background, dot_color, 0.24);
+        quads.push(quad_rounded(
+            badge_rect,
+            to_linear(pill_bg, 1.0),
+            ui::px(5.0, scale),
+        ));
+        labels.push(Label {
+            text: task.kind().badge().to_owned(),
+            x: badge_rect.x + ui::px(6.0, scale),
+            y: badge_rect.y + ((badge_rect.height - tokens.caption) / 2.0).max(0.0),
+            width: badge_rect.width,
+            font_size: tokens.caption,
+            color: dot_color,
+            bold: true,
+        });
+
+        // Task title
+        labels.push(Label {
+            text: task.title.clone(),
+            x: badge_rect.right() + ui::px(8.0, scale),
+            y: hit.rect.y + ui::px(10.0, scale),
+            width: (hit.rect.width - ui::px(66.0, scale)).max(1.0),
+            font_size: tokens.body,
+            color: theme.foreground,
+            bold: selected,
+        });
+
+        // Status dot + location + live state subtitle
+        let dot_size = ui::px(6.0, scale);
         quads.push(quad_rounded(
             Rect::new(
-                hit.rect.x + ui::px(10.0, scale),
-                hit.rect.y + ui::px(12.0, scale),
+                hit.rect.x + ui::px(12.0, scale),
+                hit.rect.y + ui::px(38.0, scale),
                 dot_size,
                 dot_size,
             ),
             to_linear(dot_color, 1.0),
             dot_size / 2.0,
         ));
-
-        let badge = task.kind().badge();
-        labels.push(Label {
-            text: format!("[{badge}] {}", task.title),
-            x: hit.rect.x + ui::px(24.0, scale),
-            y: hit.rect.y + ui::px(8.0, scale),
-            width: (hit.rect.width - ui::px(52.0, scale)).max(1.0),
-            font_size: tokens.body,
-            color: theme.foreground,
-            bold: selected,
-        });
-
         let state_label = live_state
             .map(AgentState::label)
             .unwrap_or_else(|| task.status.label());
         let loc_tag = if task.uses_worktree {
             format!("wt:{}", task.branch)
         } else {
-            format!("dir:{}", task.repo_name())
+            task.repo_name()
         };
         labels.push(Label {
             text: format!("{loc_tag} · {state_label}"),
-            x: hit.rect.x + ui::px(10.0, scale),
-            y: hit.rect.y + ui::px(32.0, scale),
-            width: (hit.rect.width - ui::px(20.0, scale)).max(1.0),
+            x: hit.rect.x + ui::px(24.0, scale),
+            y: hit.rect.y + ui::px(34.0, scale),
+            width: (hit.rect.width - ui::px(34.0, scale)).max(1.0),
             font_size: tokens.caption,
             color: theme.sidebar_text_dim,
             bold: false,
@@ -890,6 +927,7 @@ pub fn draw_sidebars(
             layout,
             state,
             explorer_rows,
+            active_editor_path,
             theme,
             tokens,
             scale,
@@ -906,6 +944,7 @@ fn draw_right_panel(
     layout: &IdeLayout,
     state: &AgentIdeState,
     explorer_rows: &[FileRow],
+    active_editor_path: Option<&std::path::Path>,
     theme: &Theme,
     tokens: Tokens,
     scale: f32,
@@ -996,11 +1035,31 @@ fn draw_right_panel(
                     let Some(row) = explorer_rows.get(hit.index) else {
                         continue;
                     };
-                    if hit.rect.contains(cx, cy) {
+                    let is_open_file =
+                        !row.is_dir && active_editor_path.is_some_and(|p| p == row.path.as_path());
+                    if is_open_file || hit.rect.contains(cx, cy) {
                         quads.push(quad_rounded(
                             hit.rect,
-                            to_linear(theme.sidebar_hover, 1.0),
+                            to_linear(
+                                if is_open_file {
+                                    theme.sidebar_active
+                                } else {
+                                    theme.sidebar_hover
+                                },
+                                1.0,
+                            ),
                             ui::px(4.0, scale),
+                        ));
+                    }
+                    if is_open_file {
+                        quads.push(quad_solid(
+                            Rect::new(
+                                hit.rect.x,
+                                hit.rect.y + ui::px(4.0, scale),
+                                ui::px(2.5, scale),
+                                hit.rect.height - ui::px(8.0, scale),
+                            ),
+                            to_linear(theme.accent, 1.0),
                         ));
                     }
                     let indent = (row.depth as f32) * ui::px(14.0, scale);
@@ -1015,12 +1074,14 @@ fn draw_right_panel(
                         y: hit.rect.y + ((hit.rect.height - tokens.small) / 2.0).max(0.0),
                         width: (hit.rect.width - indent - ui::px(12.0, scale)).max(1.0),
                         font_size: tokens.small,
-                        color: if row.is_dir {
+                        color: if is_open_file {
+                            theme.accent
+                        } else if row.is_dir {
                             theme.foreground
                         } else {
                             theme.sidebar_text
                         },
-                        bold: row.is_dir,
+                        bold: row.is_dir || is_open_file,
                     });
                 }
             }

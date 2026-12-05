@@ -22,7 +22,7 @@
 | Open Code Review | `Cmd+Shift+R` |
 | Open Git manager | `Cmd+Shift+M` |
 | Open Agents | `Cmd+Shift+A` |
-| Toggle Agent IDE mode (worktrees) | `Cmd+Shift+I` |
+| Open Agent IDE window | `Cmd+Shift+I` |
 | Open settings (`config.toml`) | `Cmd+Shift+P` |
 | Open system file explorer | `Cmd+Shift+O` |
 | Save in the editor | `Cmd+S` |
@@ -52,7 +52,7 @@
 | Open Code Review | `Ctrl+Shift+R` |
 | Open Git manager | `Ctrl+Shift+M` |
 | Open Agents | `Ctrl+Shift+A` |
-| Toggle Agent IDE mode (worktrees) | `Ctrl+Shift+I` |
+| Open Agent IDE window | `Ctrl+Shift+I` |
 | Open settings (`config.toml`) | `Ctrl+Shift+P` |
 | Open system file explorer | `Ctrl+Shift+O` |
 | Save in the editor | `Ctrl+S` |
@@ -153,6 +153,17 @@ Linux/Windows.
 | Refresh processes | `R` or `F5` |
 | Kill process (double press) | `X`, `Del` or `Backspace` |
 | Close window | `Esc`, `Cmd/Ctrl+W` or `×` |
+
+## Agent IDE
+
+| Action | macOS | Linux / Windows |
+|---|---|---|
+| New agent session | `Cmd+Shift+N` | `Ctrl+Shift+N` |
+| Switch to tab 1–9 | `Cmd+1..9` | `Ctrl+1..9` |
+| Previous / next tab | `Cmd+Shift+[` / `]` | `Ctrl+Shift+[` / `]` |
+| Toggle right inspector panel | `Cmd+B` | `Ctrl+Shift+B` |
+| Save file in editor | `Cmd+S` | `Ctrl+S` |
+| Close active tab (or window if none left) | `Cmd+W` | `Ctrl+Shift+W` (`Ctrl+W` in editor) |
 
 ---
 
