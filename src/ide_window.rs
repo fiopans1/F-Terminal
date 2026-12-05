@@ -33,6 +33,7 @@ use crate::git::ops::{self as git_ops, Action as GitOpsAction};
 use crate::git::worktree::{self as git_worktree, MergeStrategy};
 use crate::highlight::{self, IdeHighlightRequest, StyledSpan};
 use crate::ide_mode::{self, AgentIdeState, DiffCommentPopover, IdeAction, IdeRightTab};
+use crate::ide_search::{self, FileMatch, ProjectMatch};
 use crate::input;
 use crate::layout::Rect;
 use crate::pty::Session;
@@ -109,6 +110,7 @@ enum IdeTab {
     Editor {
         path: PathBuf,
         editor: Box<Editor>,
+        external_conflict: bool,
     },
     Diff,
 }
@@ -118,7 +120,7 @@ impl IdeTab {
         match self {
             Self::Agent { title, .. } => title.clone(),
             Self::Shell { title, .. } => format!("$ {title}"),
-            Self::Editor { path, editor } => {
+            Self::Editor { path, editor, .. } => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                 if editor.dirty {
                     format!("{name} •")
@@ -148,16 +150,54 @@ enum HoverTarget {
     TabScrollRight,
     TopButton(u8),
     BreadcrumbSave,
+    BreadcrumbOpenFile,
+    FindControl(u8),
     SidebarButton,
     SidebarFilter(usize),
     SidebarTask(usize),
     SidebarDelete(usize),
     RightTab(usize),
     RightFile(usize),
+    RightSearchResult(usize),
     RightChange(usize),
     RightButton(u8),
     EditorText,
     Modal,
+}
+
+#[derive(Clone, Debug, Default)]
+struct QuickOpenModal {
+    open: bool,
+    query: String,
+    selected: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FileFindState {
+    open: bool,
+    focused: bool,
+    query: String,
+    case_sensitive: bool,
+    matches: Vec<FileMatch>,
+    current: usize,
+}
+
+#[derive(Clone, Debug)]
+struct CloseConfirmModal {
+    tab_index: usize,
+    filename: String,
+}
+
+#[derive(Clone, Debug)]
+struct CreatePathModal {
+    is_dir: bool,
+    input: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SearchResultHit {
+    index: usize,
+    rect: Rect,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -245,12 +285,25 @@ struct WindowLayout {
     center: Rect,
     breadcrumb: Option<Rect>,
     breadcrumb_save: Rect,
+    breadcrumb_open_file: Rect,
+    find_bar: Option<Rect>,
+    find_input: Rect,
+    find_case: Rect,
+    find_prev: Rect,
+    find_next: Rect,
+    find_close: Rect,
     center_body: Rect,
     center_split_agent: Option<Rect>,
     center_term_content: Option<(PaneId, Rect)>,
     split_term_content: Option<(PaneId, Rect)>,
     right_panel: Option<Rect>,
     change_rows: Vec<ChangeRowHit>,
+    search_result_hits: Vec<SearchResultHit>,
+    overlay_card: Rect,
+    overlay_rows: Vec<Rect>,
+    overlay_btn_primary: Rect,
+    overlay_btn_secondary: Rect,
+    overlay_btn_cancel: Rect,
     footer: Rect,
 }
 
@@ -297,6 +350,25 @@ pub struct IdeWindow {
     pending_highlight_at: Option<Instant>,
     live_states_cache: HashMap<String, AgentState>,
     live_states_dirty: bool,
+    quick_open: QuickOpenModal,
+    file_find: FileFindState,
+    close_confirm: Option<CloseConfirmModal>,
+    create_path: Option<CreatePathModal>,
+    workspace_files: Vec<String>,
+    workspace_files_root: PathBuf,
+    workspace_index_gen: u64,
+    project_search_query: String,
+    project_search_focused: bool,
+    project_search_case: bool,
+    project_search_loading: bool,
+    project_search_gen: u64,
+    project_search_results: Vec<ProjectMatch>,
+    project_search_scroll: usize,
+    file_statuses: HashMap<PathBuf, crate::git::status::ChangeKind>,
+    git_status_gen: u64,
+    editor_scroll_accum_y: f32,
+    editor_scroll_accum_x: f32,
+    ui_scroll_accum: f32,
     explorer: FileExplorer,
     explorer_scan_id: u64,
     diff_detail: Option<ReviewDetail>,
@@ -373,6 +445,25 @@ impl IdeWindow {
             pending_highlight_at: None,
             live_states_cache: HashMap::new(),
             live_states_dirty: true,
+            quick_open: QuickOpenModal::default(),
+            file_find: FileFindState::default(),
+            close_confirm: None,
+            create_path: None,
+            workspace_files: Vec::new(),
+            workspace_files_root: PathBuf::new(),
+            workspace_index_gen: 0,
+            project_search_query: String::new(),
+            project_search_focused: false,
+            project_search_case: false,
+            project_search_loading: false,
+            project_search_gen: 0,
+            project_search_results: Vec::new(),
+            project_search_scroll: 0,
+            file_statuses: HashMap::new(),
+            git_status_gen: 0,
+            editor_scroll_accum_y: 0.0,
+            editor_scroll_accum_x: 0.0,
+            ui_scroll_accum: 0.0,
             explorer: FileExplorer::empty(explorer_root),
             explorer_scan_id: 0,
             diff_detail: None,
@@ -462,7 +553,7 @@ impl IdeWindow {
 
     fn flush_pending_highlight(&mut self) {
         let req = match self.tabs.get(self.active_tab) {
-            Some(IdeTab::Editor { path, editor })
+            Some(IdeTab::Editor { path, editor, .. })
                 if editor.highlight_dirty && editor_byte_len(editor) <= IDE_HIGHLIGHT_LIMIT =>
             {
                 Some(IdeHighlightRequest {
@@ -686,7 +777,9 @@ impl IdeWindow {
     pub fn on_highlight(&mut self, path: PathBuf, revision: u64, spans: Vec<Vec<StyledSpan>>) {
         let mut updated = false;
         for tab in &mut self.tabs {
-            if let IdeTab::Editor { path: p, editor } = tab
+            if let IdeTab::Editor {
+                path: p, editor, ..
+            } = tab
                 && p == &path
                 && editor.revision == revision
             {
@@ -699,6 +792,255 @@ impl IdeWindow {
             self.editor_cache = None;
             self.window.request_redraw();
         }
+    }
+
+    pub fn on_workspace_indexed(&mut self, root: PathBuf, generation: u64, files: Vec<String>) {
+        if generation != self.workspace_index_gen {
+            return;
+        }
+        self.workspace_files_root = root;
+        self.workspace_files = files;
+        if self.quick_open.open {
+            self.quick_open.selected = 0;
+            self.window.request_redraw();
+        }
+    }
+
+    pub fn on_project_search_loaded(
+        &mut self,
+        _root: PathBuf,
+        generation: u64,
+        _query: String,
+        result: Result<Vec<ProjectMatch>, String>,
+        config: &Config,
+    ) {
+        if generation != self.project_search_gen {
+            return;
+        }
+        self.project_search_loading = false;
+        match result {
+            Ok(matches) => {
+                self.project_search_results = matches;
+                self.project_search_scroll = 0;
+            }
+            Err(err) => {
+                self.project_search_results.clear();
+                self.ide.set_notice(format!("Search failed: {err}"), true);
+            }
+        }
+        self.relayout(config);
+        self.window.request_redraw();
+    }
+
+    pub fn on_git_status_loaded(
+        &mut self,
+        root: PathBuf,
+        generation: u64,
+        statuses: Vec<(PathBuf, crate::git::status::ChangeKind)>,
+    ) {
+        if generation != self.git_status_gen || self.explorer.root != root {
+            return;
+        }
+        self.file_statuses.clear();
+        for (path, status) in statuses {
+            self.file_statuses.insert(path, status);
+        }
+        self.window.request_redraw();
+    }
+
+    fn has_any_modal(&self) -> bool {
+        self.ide.has_modal_open()
+            || self.quick_open.open
+            || self.close_confirm.is_some()
+            || self.create_path.is_some()
+    }
+
+    fn request_workspace_index(&mut self, root: PathBuf) {
+        self.workspace_index_gen = self.workspace_index_gen.wrapping_add(1);
+        let generation = self.workspace_index_gen;
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new()
+            .name("ide-workspace-index".into())
+            .spawn(move || {
+                let files = ide_search::index_workspace_files(&root);
+                let _ = proxy.send_event(UserEvent::IdeWorkspaceIndexed {
+                    root,
+                    generation,
+                    files,
+                });
+            });
+    }
+
+    fn request_git_status(&mut self, root: PathBuf) {
+        self.git_status_gen = self.git_status_gen.wrapping_add(1);
+        let generation = self.git_status_gen;
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new()
+            .name("ide-git-status".into())
+            .spawn(move || {
+                let Ok(repo_root) = crate::git::repository_root(&root) else {
+                    return;
+                };
+                let Ok(snapshot) = crate::git::status::load(&repo_root) else {
+                    return;
+                };
+                let mut map: HashMap<PathBuf, crate::git::status::ChangeKind> = HashMap::new();
+                for entry in snapshot.entries {
+                    map.entry(repo_root.join(entry.path)).or_insert(entry.kind);
+                }
+                let _ = proxy.send_event(UserEvent::IdeGitStatusLoaded {
+                    root,
+                    generation,
+                    statuses: map.into_iter().collect(),
+                });
+            });
+    }
+
+    fn run_project_search(&mut self) {
+        let query = self.project_search_query.trim().to_owned();
+        self.project_search_gen = self.project_search_gen.wrapping_add(1);
+        let generation = self.project_search_gen;
+        if query.is_empty() {
+            self.project_search_loading = false;
+            self.project_search_results.clear();
+            self.project_search_scroll = 0;
+            return;
+        }
+        self.project_search_loading = true;
+        let root = self.active_cwd();
+        let case_sensitive = self.project_search_case;
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new()
+            .name("ide-project-search".into())
+            .spawn(move || {
+                let result = ide_search::search_project(&root, &query, case_sensitive, 250);
+                let _ = proxy.send_event(UserEvent::IdeProjectSearchLoaded {
+                    root,
+                    generation,
+                    query,
+                    result,
+                });
+            });
+    }
+
+    fn sync_open_editors_with_disk(&mut self, config: &Config) {
+        let mut reloaded_notice: Option<String> = None;
+        let mut highlight_reqs: Vec<IdeHighlightRequest> = Vec::new();
+        let mut changed = false;
+
+        for tab in &mut self.tabs {
+            if let IdeTab::Editor {
+                path,
+                editor,
+                external_conflict,
+            } = tab
+                && editor.disk_changed()
+            {
+                if !editor.dirty {
+                    if editor.reload_from_disk().is_ok() {
+                        *external_conflict = false;
+                        changed = true;
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                        reloaded_notice = Some(format!("Reloaded {name} (updated on disk)"));
+                        if editor_byte_len(editor) <= IDE_HIGHLIGHT_LIMIT {
+                            highlight_reqs.push(IdeHighlightRequest {
+                                path: path.clone(),
+                                revision: editor.revision,
+                                lines: editor.lines.clone(),
+                            });
+                        }
+                    }
+                } else if !*external_conflict {
+                    *external_conflict = true;
+                    changed = true;
+                }
+            }
+        }
+
+        for req in highlight_reqs {
+            self.send_highlight_request(req);
+        }
+        if let Some(msg) = reloaded_notice {
+            self.ide.set_notice(msg, false);
+        }
+        if changed {
+            self.editor_cache = None;
+            self.recompute_file_find(false);
+            self.relayout(config);
+            self.window.request_redraw();
+        }
+    }
+
+    fn recompute_file_find(&mut self, jump_to_nearest: bool) {
+        if !self.file_find.open || self.file_find.query.is_empty() {
+            self.file_find.matches.clear();
+            self.file_find.current = 0;
+            return;
+        }
+        let Some(IdeTab::Editor { editor, .. }) = self.tabs.get(self.active_tab) else {
+            self.file_find.matches.clear();
+            self.file_find.current = 0;
+            return;
+        };
+        self.file_find.matches = ide_search::find_in_lines(
+            &editor.lines,
+            &self.file_find.query,
+            self.file_find.case_sensitive,
+        );
+        if self.file_find.matches.is_empty() {
+            self.file_find.current = 0;
+            return;
+        }
+        if jump_to_nearest {
+            let cur = (editor.cursor_row, editor.cursor_col);
+            self.file_find.current = self
+                .file_find
+                .matches
+                .iter()
+                .position(|m| (m.row, m.col_start) >= cur)
+                .unwrap_or(0);
+            self.jump_to_current_find_match();
+        } else if self.file_find.current >= self.file_find.matches.len() {
+            self.file_find.current = 0;
+        }
+    }
+
+    fn jump_to_current_find_match(&mut self) {
+        let Some(m) = self.file_find.matches.get(self.file_find.current).cloned() else {
+            return;
+        };
+        if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab) {
+            editor.set_cursor(m.row, m.col_start);
+            self.center_editor_on_row(m.row);
+        }
+    }
+
+    fn step_file_find(&mut self, forward: bool) {
+        let len = self.file_find.matches.len();
+        if len == 0 {
+            return;
+        }
+        self.file_find.current = if forward {
+            (self.file_find.current + 1) % len
+        } else {
+            (self.file_find.current + len - 1) % len
+        };
+        self.jump_to_current_find_match();
+        self.window.request_redraw();
+    }
+
+    fn center_editor_on_row(&mut self, row: usize) {
+        let metrics = self.renderer.cell_metrics();
+        let scale = self.renderer.scale_factor() as f32;
+        let pad = ui::px(10.0, scale);
+        let vis_rows = ((self.layout.center_body.height - pad * 2.0) / metrics.height)
+            .floor()
+            .max(1.0) as usize;
+        if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab) {
+            let max_scroll = editor.lines.len().saturating_sub(vis_rows);
+            editor.scroll_row = row.saturating_sub(vis_rows / 3).min(max_scroll);
+        }
+        self.ensure_editor_cursor_visible();
     }
 
     pub fn on_explorer_loaded(
@@ -908,6 +1250,10 @@ impl IdeWindow {
                     self.selecting_term = None;
                     self.editor_dragging = false;
                     self.panel_drag = None;
+                } else {
+                    self.sync_open_editors_with_disk(config);
+                    let root = self.explorer.root.clone();
+                    self.request_git_status(root);
                 }
                 self.sync_terminal_focus();
             }
@@ -927,7 +1273,7 @@ impl IdeWindow {
                 self.on_key(event, config);
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                if !self.ide.has_modal_open() {
+                if !self.has_any_modal() {
                     self.send_text_to_focused(&text, config);
                 }
             }
@@ -956,7 +1302,7 @@ impl IdeWindow {
     }
 
     fn compute_hover(&self, x: f32, y: f32) -> HoverTarget {
-        if self.ide.has_modal_open() {
+        if self.has_any_modal() {
             return HoverTarget::Modal;
         }
         if let Some(drag) = self.divider_hit(x, y) {
@@ -998,6 +1344,32 @@ impl IdeWindow {
         if self.layout.breadcrumb_save.width > 1.0 && self.layout.breadcrumb_save.contains(x, y) {
             return HoverTarget::BreadcrumbSave;
         }
+        if self.layout.breadcrumb_open_file.width > 1.0
+            && self.layout.breadcrumb_open_file.contains(x, y)
+        {
+            return HoverTarget::BreadcrumbOpenFile;
+        }
+        if let Some(fb) = self.layout.find_bar
+            && fb.contains(x, y)
+        {
+            for (i, r) in [
+                self.layout.find_case,
+                self.layout.find_prev,
+                self.layout.find_next,
+                self.layout.find_close,
+            ]
+            .iter()
+            .enumerate()
+            {
+                if r.width > 1.0 && r.contains(x, y) {
+                    return HoverTarget::FindControl(i as u8);
+                }
+            }
+            if self.layout.find_input.contains(x, y) {
+                return HoverTarget::EditorText;
+            }
+            return HoverTarget::None;
+        }
         if self.layout.sidebar.contains(x, y) {
             let il = &self.ide.last_layout;
             if il.new_task_btn.contains(x, y) {
@@ -1028,6 +1400,10 @@ impl IdeWindow {
                 }
             }
             let rbtns = [
+                il.right_btn_new_file,
+                il.right_btn_new_folder,
+                il.right_btn_refresh_files,
+                il.right_search_case,
                 il.right_btn_refresh_diff,
                 il.right_btn_ask_diff,
                 il.right_btn_commit,
@@ -1041,9 +1417,17 @@ impl IdeWindow {
                     return HoverTarget::RightButton(i as u8);
                 }
             }
+            if il.right_search_input.width > 1.0 && il.right_search_input.contains(x, y) {
+                return HoverTarget::EditorText;
+            }
             for hit in &il.right_file_rows {
                 if hit.rect.contains(x, y) {
                     return HoverTarget::RightFile(hit.index);
+                }
+            }
+            for hit in &self.layout.search_result_hits {
+                if hit.rect.contains(x, y) {
+                    return HoverTarget::RightSearchResult(hit.index);
                 }
             }
             for hit in &self.layout.change_rows {
@@ -1271,6 +1655,16 @@ impl IdeWindow {
     }
 
     fn open_editor_tab(&mut self, path: PathBuf, config: &Config) {
+        self.open_editor_at(path, None, None, config);
+    }
+
+    fn open_editor_at(
+        &mut self,
+        path: PathBuf,
+        line_zero_based: Option<usize>,
+        col_zero_based: Option<usize>,
+        config: &Config,
+    ) {
         if let Some(idx) = self
             .tabs
             .iter()
@@ -1279,23 +1673,53 @@ impl IdeWindow {
             self.active_tab = idx;
             self.reveal_active_tab = true;
             self.focus_split_agent = false;
+            self.project_search_focused = false;
+            self.sync_open_editors_with_disk(config);
+            if let Some(row) = line_zero_based {
+                if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab) {
+                    let target_row = row.min(editor.lines.len().saturating_sub(1));
+                    let max_col = editor
+                        .lines
+                        .get(target_row)
+                        .map_or(0, |l| l.chars().count());
+                    let target_col = col_zero_based.unwrap_or(0).min(max_col);
+                    editor.set_cursor(target_row, target_col);
+                }
+                self.center_editor_on_row(row);
+            }
+            self.recompute_file_find(false);
             self.update_title();
             self.relayout(config);
             self.window.request_redraw();
             return;
         }
         match Editor::open(&path) {
-            Ok(editor) => {
+            Ok(mut editor) => {
+                if let Some(row) = line_zero_based {
+                    let target_row = row.min(editor.lines.len().saturating_sub(1));
+                    let max_col = editor
+                        .lines
+                        .get(target_row)
+                        .map_or(0, |l| l.chars().count());
+                    let target_col = col_zero_based.unwrap_or(0).min(max_col);
+                    editor.set_cursor(target_row, target_col);
+                }
                 self.request_editor_highlight(&path, &editor);
                 self.tabs.push(IdeTab::Editor {
                     path,
                     editor: Box::new(editor),
+                    external_conflict: false,
                 });
                 self.active_tab = self.tabs.len().saturating_sub(1);
                 self.reveal_active_tab = true;
                 self.focus_split_agent = false;
-                self.update_title();
+                self.project_search_focused = false;
                 self.relayout(config);
+                if let Some(row) = line_zero_based {
+                    self.center_editor_on_row(row);
+                }
+                self.recompute_file_find(false);
+                self.update_title();
                 self.window.request_redraw();
             }
             Err(error) => {
@@ -1350,6 +1774,29 @@ impl IdeWindow {
         if index >= self.tabs.len() {
             return;
         }
+        if let Some(IdeTab::Editor { path, editor, .. }) = self.tabs.get(index)
+            && editor.dirty
+        {
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            self.close_confirm = Some(CloseConfirmModal {
+                tab_index: index,
+                filename,
+            });
+            self.relayout(config);
+            self.window.request_redraw();
+            return;
+        }
+        self.force_close_tab(index, config);
+    }
+
+    fn force_close_tab(&mut self, index: usize, config: &Config) {
+        if index >= self.tabs.len() {
+            return;
+        }
         let removed = self.tabs.remove(index);
         match removed {
             IdeTab::Agent { .. } => {}
@@ -1363,6 +1810,7 @@ impl IdeWindow {
         }
         self.reveal_active_tab = true;
         self.editor_cache = None;
+        self.recompute_file_find(false);
         self.update_title();
         self.relayout(config);
         self.sync_scrollback_limits(config);
@@ -1394,7 +1842,10 @@ impl IdeWindow {
             self.active_tab = index;
             self.reveal_active_tab = true;
             self.focus_split_agent = false;
+            self.project_search_focused = false;
             self.editor_cache = None;
+            self.sync_open_editors_with_disk(config);
+            self.recompute_file_find(false);
             self.update_title();
             self.relayout(config);
             self.sync_scrollback_limits(config);
@@ -1406,20 +1857,24 @@ impl IdeWindow {
     fn load_explorer_root(&mut self, root: PathBuf) {
         self.explorer = FileExplorer::empty(root.clone());
         self.ide.files_scroll = 0;
+        self.file_statuses.clear();
         self.explorer_scan_id = self.explorer_scan_id.wrapping_add(1);
         let scan_id = self.explorer_scan_id;
         let proxy = self.proxy.clone();
+        let scan_root = root.clone();
         let _ = std::thread::Builder::new()
             .name("ide-win-explorer".into())
             .spawn(move || {
-                let (rows, error) = FileExplorer::scan(&root, &HashSet::new());
+                let (rows, error) = FileExplorer::scan(&scan_root, &HashSet::new());
                 let _ = proxy.send_event(UserEvent::IdeExplorerLoaded {
-                    root,
+                    root: scan_root,
                     scan_id,
                     rows,
                     error,
                 });
             });
+        self.request_workspace_index(root.clone());
+        self.request_git_status(root);
     }
 
     fn maybe_request_diff(&mut self, cwd: PathBuf) {
@@ -1595,40 +2050,105 @@ impl IdeWindow {
                 (center, None)
             };
 
-        let (breadcrumb, breadcrumb_save, center_body) = if is_editor_or_diff {
-            let bc_h = ui::px(BREADCRUMB_HEIGHT, scale);
-            let bc = Rect::new(
-                center_primary.x,
-                center_primary.y,
-                center_primary.width,
-                bc_h,
-            );
-            let show_save = matches!(
-                self.tabs.get(self.active_tab),
-                Some(IdeTab::Editor { editor, .. }) if editor.dirty
-            );
-            let save_w = ui::px(54.0, scale);
-            let save_h = ui::px(20.0, scale);
-            let save_rect = if show_save {
-                Rect::new(
-                    bc.right() - save_w - ui::px(10.0, scale),
-                    bc.y + ((bc_h - save_h) / 2.0).max(0.0),
-                    save_w,
-                    save_h,
-                )
+        let is_editor = matches!(self.tabs.get(self.active_tab), Some(IdeTab::Editor { .. }));
+        let is_diff = matches!(self.tabs.get(self.active_tab), Some(IdeTab::Diff));
+        let (breadcrumb, breadcrumb_save, breadcrumb_open_file, after_bc_rect) =
+            if is_editor_or_diff {
+                let bc_h = ui::px(BREADCRUMB_HEIGHT, scale);
+                let bc = Rect::new(
+                    center_primary.x,
+                    center_primary.y,
+                    center_primary.width,
+                    bc_h,
+                );
+                let show_save = matches!(
+                    self.tabs.get(self.active_tab),
+                    Some(IdeTab::Editor { editor, .. }) if editor.dirty
+                );
+                let save_w = ui::px(54.0, scale);
+                let save_h = ui::px(20.0, scale);
+                let save_rect = if show_save {
+                    Rect::new(
+                        bc.right() - save_w - ui::px(10.0, scale),
+                        bc.y + ((bc_h - save_h) / 2.0).max(0.0),
+                        save_w,
+                        save_h,
+                    )
+                } else {
+                    Rect::default()
+                };
+                let show_open_file = is_diff
+                    && self
+                        .diff_detail
+                        .as_ref()
+                        .and_then(|d| d.files.get(self.diff_file_index))
+                        .is_some();
+                let open_w = ui::px(76.0, scale);
+                let open_rect = if show_open_file {
+                    Rect::new(
+                        bc.right() - open_w - ui::px(10.0, scale),
+                        bc.y + ((bc_h - save_h) / 2.0).max(0.0),
+                        open_w,
+                        save_h,
+                    )
+                } else {
+                    Rect::default()
+                };
+                let body = Rect::new(
+                    center_primary.x,
+                    bc.bottom(),
+                    center_primary.width,
+                    (center_primary.height - bc_h).max(1.0),
+                );
+                (Some(bc), save_rect, open_rect, body)
             } else {
-                Rect::new(0.0, 0.0, 0.0, 0.0)
+                (None, Rect::default(), Rect::default(), center_primary)
             };
-            let body = Rect::new(
-                center_primary.x,
-                bc.bottom(),
-                center_primary.width,
-                (center_primary.height - bc_h).max(1.0),
-            );
-            (Some(bc), save_rect, body)
-        } else {
-            (None, Rect::new(0.0, 0.0, 0.0, 0.0), center_primary)
-        };
+
+        let (find_bar, find_input, find_case, find_prev, find_next, find_close, center_body) =
+            if is_editor && self.file_find.open {
+                let fb_h = ui::px(32.0, scale);
+                let fb = Rect::new(after_bc_rect.x, after_bc_rect.y, after_bc_rect.width, fb_h);
+                let fpad = ui::px(8.0, scale);
+                let fgap = ui::px(4.0, scale);
+                let fh = ui::px(22.0, scale);
+                let fy = fb.y + ((fb_h - fh) / 2.0).max(0.0);
+                let mut frx = fb.right() - fpad;
+                let close_w = ui::px(22.0, scale);
+                frx -= close_w;
+                let f_close = Rect::new(frx, fy, close_w, fh);
+                frx -= fgap + close_w;
+                let f_next = Rect::new(frx, fy, close_w, fh);
+                frx -= fgap + close_w;
+                let f_prev = Rect::new(frx, fy, close_w, fh);
+                frx -= fgap + ui::px(28.0, scale);
+                let f_case = Rect::new(frx, fy, ui::px(28.0, scale), fh);
+                let count_reserve = ui::px(64.0, scale);
+                let f_in = Rect::new(
+                    fb.x + fpad,
+                    fy,
+                    (f_case.x - count_reserve - fgap - (fb.x + fpad))
+                        .clamp(ui::px(80.0, scale), ui::px(320.0, scale)),
+                    fh,
+                );
+                let body = Rect::new(
+                    after_bc_rect.x,
+                    fb.bottom(),
+                    after_bc_rect.width,
+                    (after_bc_rect.height - fb_h).max(1.0),
+                );
+                (Some(fb), f_in, f_case, f_prev, f_next, f_close, body)
+            } else {
+                (
+                    None,
+                    Rect::default(),
+                    Rect::default(),
+                    Rect::default(),
+                    Rect::default(),
+                    Rect::default(),
+                    after_bc_rect,
+                )
+            };
 
         let window_rect = Rect::new(0.0, 0.0, width, height);
         self.ensure_live_states();
@@ -1658,12 +2178,120 @@ impl IdeWindow {
                     rect: Rect::new(
                         body.x + ui::px(6.0, scale),
                         cy,
-                        (body.width - ui::px(12.0, scale)).max(1.0),
+                        (body.width - ui::px(18.0, scale)).max(1.0),
                         row_h,
                     ),
                 });
                 cy += row_h + ui::px(2.0, scale);
             }
+        }
+
+        let mut search_result_hits = Vec::new();
+        if self.ide.right_tab == IdeRightTab::Search && !self.project_search_results.is_empty() {
+            let body = self.ide.last_layout.right_body;
+            let row_h = ui::px(42.0, scale);
+            let mut sy = body.y + ui::px(6.0, scale);
+            for (idx, _) in self
+                .project_search_results
+                .iter()
+                .enumerate()
+                .skip(self.project_search_scroll)
+            {
+                if sy + row_h > body.bottom() - ui::px(6.0, scale) {
+                    break;
+                }
+                search_result_hits.push(SearchResultHit {
+                    index: idx,
+                    rect: Rect::new(
+                        body.x + ui::px(6.0, scale),
+                        sy,
+                        (body.width - ui::px(18.0, scale)).max(1.0),
+                        row_h,
+                    ),
+                });
+                sy += row_h + ui::px(3.0, scale);
+            }
+        }
+
+        // Overlay modal geometry for Quick Open, Unsaved Close Confirm, or New File/Folder.
+        let mut overlay_card = Rect::default();
+        let mut overlay_rows = Vec::new();
+        let mut overlay_btn_primary = Rect::default();
+        let mut overlay_btn_secondary = Rect::default();
+        let mut overlay_btn_cancel = Rect::default();
+        if self.quick_open.open {
+            let card_w = ui::px(560.0, scale).min((width - ui::px(40.0, scale)).max(260.0));
+            let row_h = ui::px(30.0, scale);
+            let visible_rows = 10usize;
+            let card_h = (ui::px(78.0, scale) + visible_rows as f32 * row_h)
+                .min((height - ui::px(80.0, scale)).max(200.0));
+            overlay_card = Rect::new(
+                (width - card_w) / 2.0,
+                ui::px(64.0, scale).min((height - card_h) / 2.0).max(16.0),
+                card_w,
+                card_h,
+            );
+            let mut ry = overlay_card.y + ui::px(56.0, scale);
+            for _ in 0..visible_rows {
+                if ry + row_h > overlay_card.bottom() - ui::px(10.0, scale) {
+                    break;
+                }
+                overlay_rows.push(Rect::new(
+                    overlay_card.x + ui::px(10.0, scale),
+                    ry,
+                    (overlay_card.width - ui::px(20.0, scale)).max(1.0),
+                    row_h - ui::px(2.0, scale),
+                ));
+                ry += row_h;
+            }
+        } else if self.close_confirm.is_some() {
+            let card_w = ui::px(420.0, scale).min((width - ui::px(40.0, scale)).max(260.0));
+            let card_h = ui::px(156.0, scale);
+            overlay_card = Rect::new(
+                (width - card_w) / 2.0,
+                (height - card_h) / 2.0,
+                card_w,
+                card_h,
+            );
+            let bpad = ui::px(16.0, scale);
+            let bgap = ui::px(8.0, scale);
+            let bw = ui::px(104.0, scale);
+            let bh_m = ui::px(30.0, scale);
+            let by_m = overlay_card.bottom() - bh_m - bpad;
+            overlay_btn_primary = Rect::new(overlay_card.right() - bpad - bw, by_m, bw, bh_m);
+            overlay_btn_secondary = Rect::new(
+                overlay_btn_primary.x - bgap - ui::px(84.0, scale),
+                by_m,
+                ui::px(84.0, scale),
+                bh_m,
+            );
+            overlay_btn_cancel = Rect::new(
+                overlay_btn_secondary.x - bgap - ui::px(76.0, scale),
+                by_m,
+                ui::px(76.0, scale),
+                bh_m,
+            );
+        } else if self.create_path.is_some() {
+            let card_w = ui::px(440.0, scale).min((width - ui::px(40.0, scale)).max(260.0));
+            let card_h = ui::px(156.0, scale);
+            overlay_card = Rect::new(
+                (width - card_w) / 2.0,
+                (height - card_h) / 2.0,
+                card_w,
+                card_h,
+            );
+            let bpad = ui::px(16.0, scale);
+            let bgap = ui::px(8.0, scale);
+            let bw = ui::px(96.0, scale);
+            let bh_m = ui::px(30.0, scale);
+            let by_m = overlay_card.bottom() - bh_m - bpad;
+            overlay_btn_primary = Rect::new(overlay_card.right() - bpad - bw, by_m, bw, bh_m);
+            overlay_btn_cancel = Rect::new(
+                overlay_btn_primary.x - bgap - ui::px(76.0, scale),
+                by_m,
+                ui::px(76.0, scale),
+                bh_m,
+            );
         }
 
         let metrics = self.renderer.cell_metrics();
@@ -1697,12 +2325,25 @@ impl IdeWindow {
             center,
             breadcrumb,
             breadcrumb_save,
+            breadcrumb_open_file,
+            find_bar,
+            find_input,
+            find_case,
+            find_prev,
+            find_next,
+            find_close,
             center_body,
             center_split_agent,
             center_term_content,
             split_term_content,
             right_panel,
             change_rows,
+            search_result_hits,
+            overlay_card,
+            overlay_rows,
+            overlay_btn_primary,
+            overlay_btn_secondary,
+            overlay_btn_cancel,
             footer,
         };
 
@@ -1865,7 +2506,7 @@ impl IdeWindow {
     }
 
     fn report_mouse_motion(&mut self, position: PhysicalPosition<f64>) {
-        if self.modifiers.shift_key() || !self.window_focused || self.ide.has_modal_open() {
+        if self.modifiers.shift_key() || !self.window_focused || self.has_any_modal() {
             self.mouse_cell = None;
             return;
         }
@@ -1902,7 +2543,7 @@ impl IdeWindow {
     }
 
     fn sync_terminal_focus(&mut self) {
-        let next = if self.window_focused && !self.ide.has_modal_open() {
+        let next = if self.window_focused && !self.has_any_modal() {
             self.focused_terminal_pane().filter(|id| {
                 self.terminals
                     .get(id)
@@ -1931,6 +2572,26 @@ impl IdeWindow {
         self.focus_reported = next;
     }
 
+    fn editor_gutter_row_at(&self, x: f32, y: f32) -> Option<usize> {
+        let Some(IdeTab::Editor { editor, .. }) = self.tabs.get(self.active_tab) else {
+            return None;
+        };
+        let metrics = self.renderer.cell_metrics();
+        let scale = self.renderer.scale_factor() as f32;
+        let pad = ui::px(10.0, scale);
+        let digits = editor.gutter_digits();
+        let gutter_right = self.layout.center_body.x
+            + pad
+            + (digits as f32 * metrics.width).ceil()
+            + ui::px(8.0, scale);
+        if x > gutter_right || y < self.layout.center_body.y + pad {
+            return None;
+        }
+        let rel_row = ((y - (self.layout.center_body.y + pad)) / metrics.height).floor() as usize;
+        let row = editor.scroll_row + rel_row;
+        (row < editor.lines.len()).then_some(row)
+    }
+
     fn editor_cell_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         let Some(IdeTab::Editor { editor, .. }) = self.tabs.get(self.active_tab) else {
             return None;
@@ -1950,11 +2611,21 @@ impl IdeWindow {
     }
 
     fn save_active_editor(&mut self, config: &Config) {
-        if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab) {
+        if let Some(IdeTab::Editor {
+            editor,
+            external_conflict,
+            ..
+        }) = self.tabs.get_mut(self.active_tab)
+        {
             match editor.save() {
-                Ok(()) => self.ide.set_notice("Saved file", false),
+                Ok(()) => {
+                    *external_conflict = false;
+                    self.ide.set_notice("Saved file", false);
+                }
                 Err(err) => self.ide.set_notice(format!("Save failed: {err:#}"), true),
             }
+            let root = self.explorer.root.clone();
+            self.request_git_status(root);
             self.update_title();
             self.relayout(config);
             self.window.request_redraw();
@@ -1981,7 +2652,7 @@ impl IdeWindow {
         }
 
         if button != MouseButton::Left {
-            if !self.ide.has_modal_open() {
+            if !self.has_any_modal() {
                 if button == MouseButton::Middle && self.layout.tabbar.contains(x, y) {
                     let hits = self.layout.tab_hits.clone();
                     for hit in hits {
@@ -1999,6 +2670,60 @@ impl IdeWindow {
                         return;
                     }
                 }
+            }
+            return;
+        }
+
+        if self.quick_open.open {
+            if !self.layout.overlay_card.contains(x, y) {
+                self.quick_open.open = false;
+                self.relayout(config);
+                self.window.request_redraw();
+                return;
+            }
+            for (idx, rect) in self.layout.overlay_rows.clone().into_iter().enumerate() {
+                if rect.contains(x, y) {
+                    self.quick_open.selected = idx;
+                    self.submit_quick_open(config);
+                    return;
+                }
+            }
+            return;
+        }
+
+        if let Some(confirm) = self.close_confirm.clone() {
+            if !self.layout.overlay_card.contains(x, y)
+                || self.layout.overlay_btn_cancel.contains(x, y)
+            {
+                self.close_confirm = None;
+                self.relayout(config);
+                self.window.request_redraw();
+                return;
+            }
+            if self.layout.overlay_btn_primary.contains(x, y) {
+                self.save_and_close_tab(confirm.tab_index, config);
+                return;
+            }
+            if self.layout.overlay_btn_secondary.contains(x, y) {
+                self.close_confirm = None;
+                self.force_close_tab(confirm.tab_index, config);
+                return;
+            }
+            return;
+        }
+
+        if self.create_path.is_some() {
+            if !self.layout.overlay_card.contains(x, y)
+                || self.layout.overlay_btn_cancel.contains(x, y)
+            {
+                self.create_path = None;
+                self.relayout(config);
+                self.window.request_redraw();
+                return;
+            }
+            if self.layout.overlay_btn_primary.contains(x, y) {
+                self.submit_create_path(config);
+                return;
             }
             return;
         }
@@ -2072,9 +2797,74 @@ impl IdeWindow {
             return;
         }
 
+        if self.layout.breadcrumb_open_file.width > 1.0
+            && self.layout.breadcrumb_open_file.contains(x, y)
+        {
+            if let Some(rel) = self
+                .diff_detail
+                .as_ref()
+                .and_then(|d| d.files.get(self.diff_file_index))
+                .map(|f| f.path.clone())
+            {
+                let full = self.active_cwd().join(rel);
+                self.open_editor_tab(full, config);
+            }
+            return;
+        }
+
+        if let Some(fb) = self.layout.find_bar
+            && fb.contains(x, y)
+        {
+            self.project_search_focused = false;
+            if self.layout.find_close.contains(x, y) {
+                self.file_find.open = false;
+                self.file_find.focused = false;
+                self.file_find.matches.clear();
+                self.relayout(config);
+                self.window.request_redraw();
+                return;
+            }
+            if self.layout.find_case.contains(x, y) {
+                self.file_find.case_sensitive = !self.file_find.case_sensitive;
+                self.recompute_file_find(true);
+                self.window.request_redraw();
+                return;
+            }
+            if self.layout.find_prev.contains(x, y) {
+                self.step_file_find(false);
+                return;
+            }
+            if self.layout.find_next.contains(x, y) {
+                self.step_file_find(true);
+                return;
+            }
+            if self.layout.find_input.contains(x, y) {
+                self.file_find.focused = true;
+                self.window.request_redraw();
+            }
+            return;
+        }
+
         if let Some(rp) = self.layout.right_panel
             && rp.contains(x, y)
         {
+            self.file_find.focused = false;
+            if self.ide.right_tab == IdeRightTab::Search {
+                let hits = self.layout.search_result_hits.clone();
+                for hit in hits {
+                    if hit.rect.contains(x, y) {
+                        if let Some(m) = self.project_search_results.get(hit.index).cloned() {
+                            self.open_editor_at(
+                                m.path,
+                                Some(m.line.saturating_sub(1)),
+                                Some(m.col.saturating_sub(1)),
+                                config,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
             if self.ide.right_tab == IdeRightTab::Changes {
                 let rows = self.layout.change_rows.clone();
                 for hit in rows {
@@ -2091,6 +2881,8 @@ impl IdeWindow {
         }
 
         if self.layout.sidebar.contains(x, y) {
+            self.file_find.focused = false;
+            self.project_search_focused = false;
             let action = ide_mode::handle_click(&mut self.ide, x, y);
             self.execute_action(action, config);
             self.window.request_redraw();
@@ -2098,6 +2890,8 @@ impl IdeWindow {
         }
 
         if let Some((pane_id, is_split)) = self.terminal_at(x, y) {
+            self.file_find.focused = false;
+            self.project_search_focused = false;
             self.focus_split_agent = is_split;
             self.sync_terminal_focus();
             if self.try_terminal_mouse_press(pane_id, button, x, y) {
@@ -2118,7 +2912,6 @@ impl IdeWindow {
                         term.terminal.start_selection(point, side);
                     }
                     term.dirty = true;
-                    term.frame = None;
                 }
                 self.last_term_click = Some((now, point, pane_id));
                 self.selecting_term = Some(pane_id);
@@ -2128,8 +2921,44 @@ impl IdeWindow {
         }
 
         if self.layout.center_body.contains(x, y) {
+            self.file_find.focused = false;
+            self.project_search_focused = false;
             self.focus_split_agent = false;
             self.sync_terminal_focus();
+
+            // Click on a Diff line opens a review comment pre-tagged with `file:line`.
+            if matches!(self.tabs.get(self.active_tab), Some(IdeTab::Diff)) {
+                let scale = self.renderer.scale_factor() as f32;
+                let pad = ui::px(10.0, scale);
+                let metrics = self.renderer.cell_metrics();
+                let rel_row = ((y - (self.layout.center_body.y + pad)).max(0.0) / metrics.height)
+                    .floor() as usize;
+                let line_idx = self.diff_scroll_row + rel_row;
+                if let Some(file) = self
+                    .diff_detail
+                    .as_ref()
+                    .and_then(|d| d.files.get(self.diff_file_index))
+                {
+                    let line_number = file.lines.get(line_idx).and_then(|l| l.new.or(l.old));
+                    self.ide.diff_comment = Some(DiffCommentPopover {
+                        file_path: file.path.clone(),
+                        line_number,
+                        draft: String::new(),
+                    });
+                    self.relayout(config);
+                    self.window.request_redraw();
+                }
+                return;
+            }
+
+            if let Some(gutter_row) = self.editor_gutter_row_at(x, y) {
+                if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab) {
+                    editor.select_line(gutter_row);
+                }
+                self.window.request_redraw();
+                return;
+            }
+
             if let Some((row, col)) = self.editor_cell_at(x, y) {
                 let now = Instant::now();
                 let clicks = match self.last_editor_click {
@@ -2201,7 +3030,7 @@ impl IdeWindow {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta, config: &Config) {
-        if self.ide.has_modal_open() {
+        if self.has_any_modal() {
             return;
         }
         let x = self.cursor.x as f32;
@@ -2282,64 +3111,148 @@ impl IdeWindow {
                 if let Some(term) = self.terminals.get_mut(&pane_id) {
                     term.terminal.scroll(Scroll::Delta(whole_rows as i32));
                     term.dirty = true;
-                    term.frame = None;
                     self.window.request_redraw();
                 }
             }
             return;
         }
 
-        let lines = match delta {
-            MouseScrollDelta::LineDelta(_, dy) => -dy.round() as isize,
-            MouseScrollDelta::PixelDelta(pos) => -(pos.y / 24.0).round() as isize,
+        let metrics = self.renderer.cell_metrics();
+        let scale = (self.renderer.scale_factor() as f32).max(0.5);
+        let (dy_rows, dx_cols) = match delta {
+            MouseScrollDelta::LineDelta(dx, dy) => {
+                if self.modifiers.shift_key() && dx == 0.0 {
+                    (0.0, -dy * 4.0)
+                } else {
+                    (-dy * 3.0, -dx * 4.0)
+                }
+            }
+            MouseScrollDelta::PixelDelta(pos) => {
+                let ry = -(pos.y as f32) / metrics.height.max(1.0);
+                let rx = -(pos.x as f32) / metrics.width.max(1.0);
+                if self.modifiers.shift_key() && rx.abs() < 0.01 {
+                    (0.0, ry * 2.0)
+                } else {
+                    (ry, rx)
+                }
+            }
         };
+
+        // Smooth fractional scroll for Center Editor & Diff (vertical + horizontal).
+        if self.layout.center_body.contains(x, y) {
+            self.editor_scroll_accum_y += dy_rows;
+            self.editor_scroll_accum_x += dx_cols;
+            let step_y = self.editor_scroll_accum_y.trunc() as isize;
+            let step_x = self.editor_scroll_accum_x.trunc() as isize;
+            self.editor_scroll_accum_y -= step_y as f32;
+            self.editor_scroll_accum_x -= step_x as f32;
+            if step_y == 0 && step_x == 0 {
+                return;
+            }
+            let pad = ui::px(10.0, scale);
+            let vis_rows = ((self.layout.center_body.height - pad * 2.0) / metrics.height)
+                .floor()
+                .max(1.0) as usize;
+            let mut changed = false;
+            match self.tabs.get_mut(self.active_tab) {
+                Some(IdeTab::Editor { editor, .. }) => {
+                    let max_r = editor
+                        .lines
+                        .len()
+                        .saturating_sub(vis_rows.min(editor.lines.len()));
+                    let next_r =
+                        (editor.scroll_row as isize + step_y).clamp(0, max_r as isize) as usize;
+                    let next_c = (editor.scroll_col as isize + step_x).max(0) as usize;
+                    if next_r != editor.scroll_row || next_c != editor.scroll_col {
+                        editor.scroll_row = next_r;
+                        editor.scroll_col = next_c;
+                        changed = true;
+                    }
+                }
+                Some(IdeTab::Diff) => {
+                    let total = self
+                        .diff_detail
+                        .as_ref()
+                        .and_then(|d| d.files.get(self.diff_file_index))
+                        .map(|f| f.lines.len())
+                        .unwrap_or(0);
+                    let max_r = total.saturating_sub(vis_rows.min(total));
+                    let next_r =
+                        (self.diff_scroll_row as isize + step_y).clamp(0, max_r as isize) as usize;
+                    let next_c = (self.diff_scroll_col as isize + step_x).max(0) as usize;
+                    if next_r != self.diff_scroll_row || next_c != self.diff_scroll_col {
+                        self.diff_scroll_row = next_r;
+                        self.diff_scroll_col = next_c;
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+            if changed {
+                self.window.request_redraw();
+            }
+            return;
+        }
+
+        // Smooth fractional scroll for Left Sidebar and Right Inspector panels.
+        self.ui_scroll_accum += dy_rows;
+        let lines = self.ui_scroll_accum.trunc() as isize;
+        self.ui_scroll_accum -= lines as f32;
         if lines == 0 {
             return;
         }
 
-        if self.ide.right_panel_open && self.ide.last_layout.right_body.contains(x, y) {
-            if self.ide.right_tab == IdeRightTab::Files {
-                let max_s = self.explorer.rows.len().saturating_sub(1);
-                self.ide.files_scroll =
-                    (self.ide.files_scroll as isize + lines).clamp(0, max_s as isize) as usize;
+        if self.layout.sidebar.contains(x, y) {
+            self.ensure_live_states();
+            let total = self.ide.filtered_tasks(&self.live_states_cache).len();
+            let max_s = total.saturating_sub(1);
+            let next = (self.ide.scroll as isize + lines).clamp(0, max_s as isize) as usize;
+            if next != self.ide.scroll {
+                self.ide.scroll = next;
                 self.relayout(config);
                 self.window.request_redraw();
-                return;
             }
-            if self.ide.right_tab == IdeRightTab::Changes {
-                let max_s = self
-                    .diff_detail
-                    .as_ref()
-                    .map(|d| d.files.len().saturating_sub(1))
-                    .unwrap_or(0);
-                self.changes_scroll =
-                    (self.changes_scroll as isize + lines).clamp(0, max_s as isize) as usize;
-                self.relayout(config);
-                self.window.request_redraw();
-                return;
-            }
+            return;
         }
 
-        if self.layout.center_body.contains(x, y) {
-            match self.tabs.get_mut(self.active_tab) {
-                Some(IdeTab::Editor { editor, .. }) => {
-                    let max_s = editor.lines.len().saturating_sub(1);
-                    editor.scroll_row =
-                        (editor.scroll_row as isize + lines).clamp(0, max_s as isize) as usize;
+        if self.ide.right_panel_open && self.ide.last_layout.right_body.contains(x, y) {
+            match self.ide.right_tab {
+                IdeRightTab::Files => {
+                    let max_s = self.explorer.rows.len().saturating_sub(1);
+                    let next =
+                        (self.ide.files_scroll as isize + lines).clamp(0, max_s as isize) as usize;
+                    if next != self.ide.files_scroll {
+                        self.ide.files_scroll = next;
+                        self.relayout(config);
+                        self.window.request_redraw();
+                    }
                 }
-                Some(IdeTab::Diff) => {
+                IdeRightTab::Search => {
+                    let max_s = self.project_search_results.len().saturating_sub(1);
+                    let next = (self.project_search_scroll as isize + lines)
+                        .clamp(0, max_s as isize) as usize;
+                    if next != self.project_search_scroll {
+                        self.project_search_scroll = next;
+                        self.relayout(config);
+                        self.window.request_redraw();
+                    }
+                }
+                IdeRightTab::Changes => {
                     let max_s = self
                         .diff_detail
                         .as_ref()
-                        .and_then(|d| d.files.get(self.diff_file_index))
-                        .map(|f| f.lines.len().saturating_sub(1))
+                        .map(|d| d.files.len().saturating_sub(1))
                         .unwrap_or(0);
-                    self.diff_scroll_row =
-                        (self.diff_scroll_row as isize + lines).clamp(0, max_s as isize) as usize;
+                    let next =
+                        (self.changes_scroll as isize + lines).clamp(0, max_s as isize) as usize;
+                    if next != self.changes_scroll {
+                        self.changes_scroll = next;
+                        self.relayout(config);
+                        self.window.request_redraw();
+                    }
                 }
-                _ => {}
+                IdeRightTab::Git => {}
             }
-            self.window.request_redraw();
         }
     }
 
@@ -2359,21 +3272,110 @@ impl IdeWindow {
         }
     }
 
-    fn on_key(&mut self, event: KeyEvent, config: &Config) {
-        if event.state != ElementState::Pressed {
+    fn submit_quick_open(&mut self, config: &Config) {
+        let query = self.quick_open.query.trim().to_owned();
+        if let Some(rest) = query.strip_prefix(':') {
+            if let Ok(line_num) = rest.trim().parse::<usize>()
+                && line_num > 0
+                && let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab)
+            {
+                let row = (line_num - 1).min(editor.lines.len().saturating_sub(1));
+                editor.set_cursor(row, 0);
+                self.quick_open.open = false;
+                self.center_editor_on_row(row);
+                self.relayout(config);
+                self.window.request_redraw();
+                return;
+            }
+            self.quick_open.open = false;
+            self.relayout(config);
+            self.window.request_redraw();
             return;
         }
+        let ranked = ide_search::rank_files(&self.workspace_files, &query, 10);
+        let picked = ranked
+            .get(self.quick_open.selected)
+            .or_else(|| ranked.first())
+            .map(|s| (*s).to_owned());
+        self.quick_open.open = false;
+        if let Some(rel) = picked {
+            let base = if self.workspace_files_root.is_dir() {
+                self.workspace_files_root.clone()
+            } else {
+                self.active_cwd()
+            };
+            self.open_editor_tab(base.join(rel), config);
+        } else {
+            self.relayout(config);
+            self.window.request_redraw();
+        }
+    }
 
-        if self.ide.has_modal_open() {
-            if let Some(action) = ide_mode::handle_modal_key(
-                &mut self.ide,
-                event.physical_key,
-                &event.logical_key,
-                event.text.as_deref(),
-            ) {
-                self.execute_action(action, config);
+    fn save_and_close_tab(&mut self, index: usize, config: &Config) {
+        self.close_confirm = None;
+        if let Some(IdeTab::Editor {
+            editor,
+            external_conflict,
+            ..
+        }) = self.tabs.get_mut(index)
+        {
+            if let Err(err) = editor.save() {
+                self.ide.set_notice(format!("Save failed: {err:#}"), true);
+                self.relayout(config);
                 self.window.request_redraw();
+                return;
             }
+            *external_conflict = false;
+        }
+        let root = self.explorer.root.clone();
+        self.request_git_status(root);
+        self.force_close_tab(index, config);
+    }
+
+    fn submit_create_path(&mut self, config: &Config) {
+        let Some(modal) = self.create_path.take() else {
+            return;
+        };
+        let raw = modal.input.trim();
+        if raw.is_empty() {
+            self.relayout(config);
+            self.window.request_redraw();
+            return;
+        }
+        let base = self.active_cwd();
+        let target = base.join(raw);
+        let result = if modal.is_dir {
+            std::fs::create_dir_all(&target)
+        } else {
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if target.exists() {
+                Ok(())
+            } else {
+                std::fs::write(&target, "")
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.load_explorer_root(base);
+                if modal.is_dir {
+                    self.ide.set_notice(format!("Created folder {raw}"), false);
+                } else {
+                    self.open_editor_tab(target, config);
+                    self.ide.set_notice(format!("Opened {raw}"), false);
+                }
+            }
+            Err(err) => {
+                self.ide.set_notice(format!("Create failed: {err}"), true);
+            }
+        }
+        self.relayout(config);
+        self.window.request_redraw();
+    }
+
+    fn on_key(&mut self, event: KeyEvent, config: &Config) {
+        if event.state != ElementState::Pressed {
             return;
         }
 
@@ -2387,6 +3389,250 @@ impl IdeWindow {
         } else {
             ctrl && !super_key
         };
+
+        // 1. Quick Open / Go to Line modal
+        if self.quick_open.open {
+            if cmd && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV)) {
+                if let Some(clip) = self.clipboard_get() {
+                    for ch in clip.chars().filter(|c| !c.is_control()) {
+                        self.quick_open.query.push(ch);
+                    }
+                    self.quick_open.selected = 0;
+                    self.window.request_redraw();
+                }
+                return;
+            }
+            let count = ide_search::rank_files(&self.workspace_files, &self.quick_open.query, 10)
+                .len()
+                .max(1);
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.quick_open.open = false;
+                    self.relayout(config);
+                    self.window.request_redraw();
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.submit_quick_open(config);
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    self.quick_open.selected = (self.quick_open.selected + 1) % count;
+                    self.window.request_redraw();
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    self.quick_open.selected = (self.quick_open.selected + count - 1) % count;
+                    self.window.request_redraw();
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.quick_open.query.pop();
+                    self.quick_open.selected = 0;
+                    self.window.request_redraw();
+                }
+                _ => {
+                    if !(cmd || (ctrl && !alt))
+                        && let Some(t) = &event.text
+                    {
+                        for ch in t.chars().filter(|c| !c.is_control()) {
+                            self.quick_open.query.push(ch);
+                        }
+                        self.quick_open.selected = 0;
+                        self.window.request_redraw();
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2. Unsaved-changes confirmation modal
+        if let Some(confirm) = self.close_confirm.clone() {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.close_confirm = None;
+                    self.relayout(config);
+                    self.window.request_redraw();
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.save_and_close_tab(confirm.tab_index, config);
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("d") => {
+                    self.close_confirm = None;
+                    self.force_close_tab(confirm.tab_index, config);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 3. New File / Folder modal
+        if self.create_path.is_some() {
+            if cmd && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV)) {
+                if let Some(clip) = self.clipboard_get()
+                    && let Some(modal) = &mut self.create_path
+                {
+                    for ch in clip.chars().filter(|c| !c.is_control()) {
+                        modal.input.push(ch);
+                    }
+                    self.window.request_redraw();
+                }
+                return;
+            }
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.create_path = None;
+                    self.relayout(config);
+                    self.window.request_redraw();
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.submit_create_path(config);
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(modal) = &mut self.create_path {
+                        modal.input.pop();
+                    }
+                    self.window.request_redraw();
+                }
+                _ => {
+                    if !(cmd || (ctrl && !alt))
+                        && let Some(t) = &event.text
+                        && let Some(modal) = &mut self.create_path
+                    {
+                        for ch in t.chars().filter(|c| !c.is_control()) {
+                            modal.input.push(ch);
+                        }
+                        self.window.request_redraw();
+                    }
+                }
+            }
+            return;
+        }
+
+        // 4. ide_mode modals (NewTask / GitPr / DiffComment) — now with Cmd/Ctrl+V paste!
+        if self.ide.has_modal_open() {
+            if cmd && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV)) {
+                if let Some(clip) = self.clipboard_get()
+                    && ide_mode::paste_into_modal(&mut self.ide, &clip)
+                {
+                    self.window.request_redraw();
+                }
+                return;
+            }
+            if let Some(action) = ide_mode::handle_modal_key(
+                &mut self.ide,
+                event.physical_key,
+                &event.logical_key,
+                event.text.as_deref(),
+            ) {
+                self.execute_action(action, config);
+                self.window.request_redraw();
+            }
+            return;
+        }
+
+        // Cross-platform Go to Line: Ctrl+G
+        if ctrl
+            && !alt
+            && !super_key
+            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyG))
+        {
+            self.quick_open.open = true;
+            self.quick_open.query = ":".to_owned();
+            self.quick_open.selected = 0;
+            self.file_find.focused = false;
+            self.project_search_focused = false;
+            self.relayout(config);
+            self.window.request_redraw();
+            return;
+        }
+
+        // 5. Focused In-File Find input bar
+        if self.file_find.open && self.file_find.focused {
+            if cmd && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV)) {
+                if let Some(clip) = self.clipboard_get() {
+                    for ch in clip.chars().filter(|c| !c.is_control()) {
+                        self.file_find.query.push(ch);
+                    }
+                    self.recompute_file_find(true);
+                    self.window.request_redraw();
+                }
+                return;
+            }
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.file_find.open = false;
+                    self.file_find.focused = false;
+                    self.file_find.matches.clear();
+                    self.relayout(config);
+                    self.window.request_redraw();
+                    return;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.step_file_find(!shift);
+                    return;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.file_find.query.pop();
+                    self.recompute_file_find(true);
+                    self.window.request_redraw();
+                    return;
+                }
+                _ => {
+                    if !(cmd || (ctrl && !alt))
+                        && let Some(t) = &event.text
+                    {
+                        for ch in t.chars().filter(|c| !c.is_control()) {
+                            self.file_find.query.push(ch);
+                        }
+                        self.recompute_file_find(true);
+                        self.window.request_redraw();
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 6. Focused Project Search input in right panel
+        if self.project_search_focused
+            && self.ide.right_panel_open
+            && self.ide.right_tab == IdeRightTab::Search
+        {
+            if cmd && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV)) {
+                if let Some(clip) = self.clipboard_get() {
+                    for ch in clip.chars().filter(|c| !c.is_control()) {
+                        self.project_search_query.push(ch);
+                    }
+                    self.window.request_redraw();
+                }
+                return;
+            }
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.project_search_focused = false;
+                    self.window.request_redraw();
+                    return;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.run_project_search();
+                    self.window.request_redraw();
+                    return;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.project_search_query.pop();
+                    self.window.request_redraw();
+                    return;
+                }
+                _ => {
+                    if !(cmd || (ctrl && !alt))
+                        && let Some(t) = &event.text
+                    {
+                        for ch in t.chars().filter(|c| !c.is_control()) {
+                            self.project_search_query.push(ch);
+                        }
+                        self.window.request_redraw();
+                        return;
+                    }
+                }
+            }
+        }
+
         let editor_focused = !self.focus_split_agent
             && matches!(self.tabs.get(self.active_tab), Some(IdeTab::Editor { .. }));
 
@@ -2413,6 +3659,77 @@ impl IdeWindow {
             }
 
             match code {
+                KeyCode::KeyP if !shift => {
+                    self.quick_open.open = true;
+                    self.quick_open.query.clear();
+                    self.quick_open.selected = 0;
+                    self.file_find.focused = false;
+                    self.project_search_focused = false;
+                    let cwd = self.active_cwd();
+                    if self.workspace_files_root != cwd || self.workspace_files.is_empty() {
+                        self.request_workspace_index(cwd);
+                    }
+                    self.relayout(config);
+                    self.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyF if shift => {
+                    self.ide.right_panel_open = true;
+                    self.ide.right_tab = IdeRightTab::Search;
+                    self.project_search_focused = true;
+                    self.file_find.focused = false;
+                    self.relayout(config);
+                    self.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyF if !shift && editor_focused => {
+                    self.file_find.open = true;
+                    self.file_find.focused = true;
+                    self.project_search_focused = false;
+                    if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get(self.active_tab)
+                        && let Some(sel) = editor.selected_text()
+                        && !sel.contains('\n')
+                        && sel.len() <= 80
+                    {
+                        self.file_find.query = sel;
+                    }
+                    self.recompute_file_find(true);
+                    self.relayout(config);
+                    self.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyJ if shift => {
+                    if self.active_agent_pane().is_some() {
+                        if !self.split_agent {
+                            self.split_agent = true;
+                            self.focus_split_agent = true;
+                        } else {
+                            self.focus_split_agent = !self.focus_split_agent;
+                        }
+                        self.relayout(config);
+                        self.sync_terminal_focus();
+                        self.window.request_redraw();
+                    }
+                    return;
+                }
+                KeyCode::Slash if !shift && editor_focused => {
+                    if let Some(IdeTab::Editor { path, editor, .. }) =
+                        self.tabs.get_mut(self.active_tab)
+                    {
+                        let prefix = ide_search::line_comment_prefix(path);
+                        editor.toggle_line_comment(prefix);
+                    }
+                    self.after_editor_edit(config);
+                    return;
+                }
+                KeyCode::KeyD if shift && editor_focused => {
+                    if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab)
+                    {
+                        editor.duplicate_line();
+                    }
+                    self.after_editor_edit(config);
+                    return;
+                }
                 KeyCode::BracketLeft if shift && !self.tabs.is_empty() => {
                     let prev = if self.active_tab == 0 {
                         self.tabs.len() - 1
@@ -2594,7 +3911,25 @@ impl IdeWindow {
                     .max(1.0) as usize;
                 let mut mutated = false;
                 match &event.logical_key {
-                    Key::Named(NamedKey::Escape) => editor.clear_selection(),
+                    Key::Named(NamedKey::Escape) => {
+                        if self.file_find.open {
+                            self.file_find.open = false;
+                            self.file_find.focused = false;
+                            self.file_find.matches.clear();
+                            self.relayout(config);
+                            self.window.request_redraw();
+                            return;
+                        }
+                        editor.clear_selection();
+                    }
+                    Key::Named(NamedKey::ArrowUp) if alt && !cmd && !ctrl => {
+                        editor.move_lines_up();
+                        mutated = true;
+                    }
+                    Key::Named(NamedKey::ArrowDown) if alt && !cmd && !ctrl => {
+                        editor.move_lines_down();
+                        mutated = true;
+                    }
                     Key::Named(NamedKey::ArrowUp) => editor.move_up_selecting(shift),
                     Key::Named(NamedKey::ArrowDown) => editor.move_down_selecting(shift),
                     Key::Named(NamedKey::ArrowLeft) if word_mod => {
@@ -2624,7 +3959,7 @@ impl IdeWindow {
                         mutated = true;
                     }
                     Key::Named(NamedKey::Backspace) => {
-                        editor.backspace();
+                        editor.backspace_smart();
                         mutated = true;
                     }
                     Key::Named(NamedKey::Delete) => {
@@ -2647,7 +3982,12 @@ impl IdeWindow {
                         let shortcut_mod = cmd || (ctrl && !alt);
                         if !shortcut_mod && let Some(text) = &event.text {
                             let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-                            if !clean.is_empty() {
+                            if clean.chars().count() == 1 {
+                                if let Some(ch) = clean.chars().next() {
+                                    editor.insert_char_smart(ch);
+                                    mutated = true;
+                                }
+                            } else if !clean.is_empty() {
                                 editor.insert_str(&clean);
                                 mutated = true;
                             }
@@ -2655,9 +3995,40 @@ impl IdeWindow {
                     }
                 }
                 if mutated {
+                    self.recompute_file_find(false);
                     self.after_editor_edit(config);
                 } else {
                     self.ensure_editor_cursor_visible();
+                    self.window.request_redraw();
+                }
+            }
+            Some(IdeTab::Diff) => {
+                let metrics = self.renderer.cell_metrics();
+                let scale = self.renderer.scale_factor() as f32;
+                let pad = ui::px(10.0, scale);
+                let vis_rows = ((self.layout.center_body.height - pad * 2.0) / metrics.height)
+                    .floor()
+                    .max(1.0) as usize;
+                let total = self
+                    .diff_detail
+                    .as_ref()
+                    .and_then(|d| d.files.get(self.diff_file_index))
+                    .map(|f| f.lines.len())
+                    .unwrap_or(0);
+                let max_s = total.saturating_sub(vis_rows.min(total));
+                let next = match &event.logical_key {
+                    Key::Named(NamedKey::ArrowDown) => (self.diff_scroll_row + 1).min(max_s),
+                    Key::Named(NamedKey::ArrowUp) => self.diff_scroll_row.saturating_sub(1),
+                    Key::Named(NamedKey::PageDown) => (self.diff_scroll_row + vis_rows).min(max_s),
+                    Key::Named(NamedKey::PageUp) => self.diff_scroll_row.saturating_sub(vis_rows),
+                    Key::Named(NamedKey::Home) => 0,
+                    Key::Named(NamedKey::End) => max_s,
+                    Key::Character(c) if c == "j" => (self.diff_scroll_row + 1).min(max_s),
+                    Key::Character(c) if c == "k" => self.diff_scroll_row.saturating_sub(1),
+                    _ => self.diff_scroll_row,
+                };
+                if next != self.diff_scroll_row {
+                    self.diff_scroll_row = next;
                     self.window.request_redraw();
                 }
             }
@@ -2775,11 +4146,42 @@ impl IdeWindow {
             IdeAction::SetRightTab(tab) => {
                 self.ide.right_tab = tab;
                 self.ide.right_panel_open = true;
+                self.project_search_focused = tab == IdeRightTab::Search;
                 if tab == IdeRightTab::Changes {
                     let cwd = self.active_cwd();
                     self.request_diff(cwd);
                 }
                 self.relayout(config);
+            }
+            IdeAction::NewFilePrompt => {
+                self.create_path = Some(CreatePathModal {
+                    is_dir: false,
+                    input: String::new(),
+                });
+                self.relayout(config);
+            }
+            IdeAction::NewFolderPrompt => {
+                self.create_path = Some(CreatePathModal {
+                    is_dir: true,
+                    input: String::new(),
+                });
+                self.relayout(config);
+            }
+            IdeAction::RefreshFiles => {
+                let cwd = self.active_cwd();
+                self.load_explorer_root(cwd);
+                self.ide.set_notice("Refreshed workspace files", false);
+                self.relayout(config);
+            }
+            IdeAction::FocusProjectSearch => {
+                self.project_search_focused = true;
+                self.file_find.focused = false;
+            }
+            IdeAction::ToggleProjectSearchCase => {
+                self.project_search_case = !self.project_search_case;
+                if !self.project_search_query.trim().is_empty() {
+                    self.run_project_search();
+                }
             }
             IdeAction::SelectTask(task_id) => {
                 self.select_task(&task_id, config);
@@ -3433,6 +4835,7 @@ impl IdeWindow {
             &self.ide,
             &self.live_states_cache,
             &self.explorer.rows,
+            &self.file_statuses,
             active_ed_path.as_deref(),
             theme,
             ui_font,
@@ -3461,6 +4864,157 @@ impl IdeWindow {
                 rp.height,
                 to_linear(theme.accent, 0.85),
             ));
+        }
+
+        // Project Search panel inside right inspector
+        if self.ide.right_panel_open && self.ide.right_tab == IdeRightTab::Search {
+            let il = &self.ide.last_layout;
+            let input_rect = il.right_search_input;
+            if input_rect.width > 1.0 {
+                quads.push(Quad::rounded(
+                    input_rect.x,
+                    input_rect.y,
+                    input_rect.width,
+                    input_rect.height,
+                    ui::px(4.0, scale),
+                    to_linear(theme.background, 1.0),
+                ));
+                let border_c = if self.project_search_focused {
+                    theme.accent
+                } else {
+                    theme.border
+                };
+                quads.push(Quad::new(
+                    input_rect.x,
+                    input_rect.bottom() - ui::px(1.5, scale),
+                    input_rect.width,
+                    ui::px(1.5, scale),
+                    to_linear(border_c, 1.0),
+                ));
+                let display = if self.project_search_query.is_empty() {
+                    if self.project_search_focused {
+                        "Type & press Enter…".to_owned()
+                    } else {
+                        "Search workspace (Enter)…".to_owned()
+                    }
+                } else if self.project_search_focused {
+                    format!("{}|", self.project_search_query)
+                } else {
+                    self.project_search_query.clone()
+                };
+                labels.push(Label {
+                    text: display,
+                    x: input_rect.x + ui::px(7.0, scale),
+                    y: input_rect.y + ((input_rect.height - tokens.small) / 2.0).max(0.0),
+                    width: (input_rect.width - ui::px(14.0, scale)).max(1.0),
+                    font_size: tokens.small,
+                    color: if self.project_search_query.is_empty() {
+                        theme.sidebar_text_dim
+                    } else {
+                        theme.foreground
+                    },
+                    bold: false,
+                });
+            }
+            if il.right_search_case.width > 1.0 {
+                ui::button(
+                    &mut quads,
+                    &mut labels,
+                    ButtonSpec {
+                        rect: il.right_search_case,
+                        label: "Aa",
+                        kind: if self.project_search_case {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Secondary
+                        },
+                        enabled: true,
+                        hovered: il.right_search_case.contains(cx, cy),
+                        focused: false,
+                    },
+                    theme,
+                    tokens,
+                );
+            }
+            let body = il.right_body;
+            let rpad = ui::px(10.0, scale);
+            if self.project_search_loading {
+                labels.push(Label {
+                    text: "Searching workspace…".to_owned(),
+                    x: body.x + rpad,
+                    y: body.y + ui::px(14.0, scale),
+                    width: (body.width - rpad * 2.0).max(1.0),
+                    font_size: tokens.small,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+            } else if self.project_search_results.is_empty() {
+                let msg = if self.project_search_query.trim().is_empty() {
+                    "Press Cmd/Ctrl+Shift+F or type above and hit Enter."
+                } else {
+                    "No matches found."
+                };
+                labels.push(Label {
+                    text: msg.to_owned(),
+                    x: body.x + rpad,
+                    y: body.y + ui::px(14.0, scale),
+                    width: (body.width - rpad * 2.0).max(1.0),
+                    font_size: tokens.small,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+            } else {
+                for hit in &self.layout.search_result_hits {
+                    let Some(m) = self.project_search_results.get(hit.index) else {
+                        continue;
+                    };
+                    if hit.rect.contains(cx, cy) {
+                        quads.push(Quad::rounded(
+                            hit.rect.x,
+                            hit.rect.y,
+                            hit.rect.width,
+                            hit.rect.height,
+                            ui::px(4.0, scale),
+                            to_linear(theme.sidebar_hover, 1.0),
+                        ));
+                    }
+                    labels.push(Label {
+                        text: format!("{}:{}", m.rel_path, m.line),
+                        x: hit.rect.x + ui::px(6.0, scale),
+                        y: hit.rect.y + ui::px(4.0, scale),
+                        width: (hit.rect.width - ui::px(12.0, scale)).max(1.0),
+                        font_size: tokens.caption,
+                        color: theme.accent,
+                        bold: true,
+                    });
+                    labels.push(Label {
+                        text: m.preview.clone(),
+                        x: hit.rect.x + ui::px(6.0, scale),
+                        y: hit.rect.y + ui::px(20.0, scale),
+                        width: (hit.rect.width - ui::px(12.0, scale)).max(1.0),
+                        font_size: tokens.caption,
+                        color: theme.sidebar_text,
+                        bold: false,
+                    });
+                }
+                if self.project_search_results.len() > self.layout.search_result_hits.len() {
+                    let track = Rect::new(
+                        body.right() - ui::px(6.0, scale),
+                        body.y + ui::px(6.0, scale),
+                        ui::px(4.0, scale),
+                        (body.height - ui::px(12.0, scale)).max(1.0),
+                    );
+                    ui::scrollbar(
+                        &mut quads,
+                        track,
+                        self.project_search_scroll,
+                        self.layout.search_result_hits.len(),
+                        self.project_search_results.len(),
+                        theme,
+                        scale,
+                    );
+                }
+            }
         }
 
         // Changes list inside right panel (with color-coded status badge & +/- stats)
@@ -3553,6 +5107,23 @@ impl IdeWindow {
                             bold: false,
                         });
                     }
+                    if detail.files.len() > self.layout.change_rows.len() {
+                        let track = Rect::new(
+                            body.right() - ui::px(6.0, scale),
+                            body.y + ui::px(6.0, scale),
+                            ui::px(4.0, scale),
+                            (body.height - ui::px(12.0, scale)).max(1.0),
+                        );
+                        ui::scrollbar(
+                            &mut quads,
+                            track,
+                            self.changes_scroll,
+                            self.layout.change_rows.len(),
+                            detail.files.len(),
+                            theme,
+                            scale,
+                        );
+                    }
                 }
             } else {
                 labels.push(Label {
@@ -3588,13 +5159,22 @@ impl IdeWindow {
             ));
             let root = self.active_cwd();
             let bc_text = match self.tabs.get(self.active_tab) {
-                Some(IdeTab::Editor { path, editor }) => {
+                Some(IdeTab::Editor {
+                    path,
+                    editor,
+                    external_conflict,
+                }) => {
                     let rel = path
                         .strip_prefix(&root)
                         .unwrap_or(path)
                         .display()
                         .to_string();
-                    let status = if editor.dirty { " · Modified" } else { "" };
+                    let status = match (editor.dirty, *external_conflict) {
+                        (true, true) => " · Modified · Changed on disk",
+                        (true, false) => " · Modified",
+                        (false, true) => " · Changed on disk",
+                        (false, false) => "",
+                    };
                     format!(
                         "{rel}   ·   Ln {}, Col {}{status}",
                         editor.cursor_row + 1,
@@ -3605,12 +5185,19 @@ impl IdeWindow {
                     .diff_detail
                     .as_ref()
                     .and_then(|d| d.files.get(self.diff_file_index))
-                    .map(|f| format!("Diff: {}   (+{} -{})", f.path, f.additions, f.deletions))
+                    .map(|f| {
+                        format!(
+                            "Diff: {}   (+{} -{})   ·   Click any line to comment to Agent",
+                            f.path, f.additions, f.deletions
+                        )
+                    })
                     .unwrap_or_else(|| "Working Tree Diff".to_owned()),
                 _ => String::new(),
             };
             let bc_right = if self.layout.breadcrumb_save.width > 1.0 {
                 self.layout.breadcrumb_save.x - ui::px(8.0, scale)
+            } else if self.layout.breadcrumb_open_file.width > 1.0 {
+                self.layout.breadcrumb_open_file.x - ui::px(8.0, scale)
             } else {
                 bc.right() - ui::px(10.0, scale)
             };
@@ -3639,13 +5226,152 @@ impl IdeWindow {
                     tokens,
                 );
             }
+            if self.layout.breadcrumb_open_file.width > 1.0 {
+                ui::button(
+                    &mut quads,
+                    &mut labels,
+                    ButtonSpec {
+                        rect: self.layout.breadcrumb_open_file,
+                        label: "Open File",
+                        kind: ButtonKind::Secondary,
+                        enabled: true,
+                        hovered: self.layout.breadcrumb_open_file.contains(cx, cy),
+                        focused: false,
+                    },
+                    theme,
+                    tokens,
+                );
+            }
+        }
+
+        // 3b. In-File Find Bar (Cmd/Ctrl+F)
+        if let Some(fb) = self.layout.find_bar {
+            quads.push(Quad::new(
+                fb.x,
+                fb.y,
+                fb.width,
+                fb.height,
+                to_linear(
+                    ui::mix(theme.sidebar_background, theme.background, 0.35),
+                    1.0,
+                ),
+            ));
+            quads.push(Quad::new(
+                fb.x,
+                fb.bottom() - 1.0,
+                fb.width,
+                1.0,
+                to_linear(theme.border, 0.8),
+            ));
+            let fin = self.layout.find_input;
+            quads.push(Quad::rounded(
+                fin.x,
+                fin.y,
+                fin.width,
+                fin.height,
+                ui::px(4.0, scale),
+                to_linear(theme.background, 1.0),
+            ));
+            quads.push(Quad::new(
+                fin.x,
+                fin.bottom() - ui::px(1.5, scale),
+                fin.width,
+                ui::px(1.5, scale),
+                to_linear(
+                    if self.file_find.focused {
+                        theme.accent
+                    } else {
+                        theme.border
+                    },
+                    1.0,
+                ),
+            ));
+            let q_disp = if self.file_find.query.is_empty() {
+                "Find in file…".to_owned()
+            } else if self.file_find.focused {
+                format!("{}|", self.file_find.query)
+            } else {
+                self.file_find.query.clone()
+            };
+            labels.push(Label {
+                text: q_disp,
+                x: fin.x + ui::px(7.0, scale),
+                y: fin.y + ((fin.height - tokens.small) / 2.0).max(0.0),
+                width: (fin.width - ui::px(14.0, scale)).max(1.0),
+                font_size: tokens.small,
+                color: if self.file_find.query.is_empty() {
+                    theme.sidebar_text_dim
+                } else {
+                    theme.foreground
+                },
+                bold: false,
+            });
+            let count_text = if self.file_find.query.is_empty() {
+                String::new()
+            } else if self.file_find.matches.is_empty() {
+                "0/0".to_owned()
+            } else {
+                format!(
+                    "{}/{}",
+                    self.file_find.current + 1,
+                    self.file_find.matches.len()
+                )
+            };
+            if !count_text.is_empty() {
+                labels.push(Label {
+                    text: count_text,
+                    x: fin.right() + ui::px(8.0, scale),
+                    y: fb.y + ((fb.height - tokens.caption) / 2.0).max(0.0),
+                    width: ui::px(56.0, scale),
+                    font_size: tokens.caption,
+                    color: if self.file_find.matches.is_empty() {
+                        theme.ansi[1]
+                    } else {
+                        theme.sidebar_text_dim
+                    },
+                    bold: false,
+                });
+            }
+            for (rect, lbl, kind) in [
+                (
+                    self.layout.find_case,
+                    "Aa",
+                    if self.file_find.case_sensitive {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                ),
+                (self.layout.find_prev, "‹", ButtonKind::Secondary),
+                (self.layout.find_next, "›", ButtonKind::Secondary),
+                (self.layout.find_close, "×", ButtonKind::Ghost),
+            ] {
+                ui::button(
+                    &mut quads,
+                    &mut labels,
+                    ButtonSpec {
+                        rect,
+                        label: lbl,
+                        kind,
+                        enabled: true,
+                        hovered: rect.contains(cx, cy),
+                        focused: false,
+                    },
+                    theme,
+                    tokens,
+                );
+            }
         }
 
         // 4. Center Workspace
-        let modal_occlusion = self
-            .ide
-            .has_modal_open()
-            .then_some(self.ide.last_layout.modal_card);
+        let modal_occlusion =
+            if self.quick_open.open || self.close_confirm.is_some() || self.create_path.is_some() {
+                Some(self.layout.overlay_card)
+            } else if self.ide.has_modal_open() {
+                Some(self.ide.last_layout.modal_card)
+            } else {
+                None
+            };
 
         let pad_x = self.renderer.physical(config.padding_left.max(8.0));
         let mut owned_frames: Vec<OwnedPaneLayer> = Vec::new();
@@ -3799,6 +5525,17 @@ impl IdeWindow {
                         theme,
                         &mut quads,
                     );
+                    if self.file_find.open && !self.file_find.matches.is_empty() {
+                        editor.push_search_match_quads(
+                            body_rect,
+                            body_frame.as_ref(),
+                            metrics,
+                            theme,
+                            &self.file_find.matches,
+                            self.file_find.current,
+                            &mut quads,
+                        );
+                    }
                     push_frame_quads(
                         &mut quads,
                         body_rect,
@@ -3807,6 +5544,23 @@ impl IdeWindow {
                         theme,
                         scale,
                     );
+                    if editor.lines.len() > body_frame.rows.len() {
+                        let track = Rect::new(
+                            body.right() - ui::px(7.0, scale),
+                            body_rect.y,
+                            ui::px(5.0, scale),
+                            body_rect.height,
+                        );
+                        ui::scrollbar(
+                            &mut quads,
+                            track,
+                            editor.scroll_row,
+                            body_frame.rows.len(),
+                            editor.lines.len(),
+                            theme,
+                            scale,
+                        );
+                    }
                     owned_frames.push(OwnedPaneLayer {
                         id: EDITOR_GUTTER_LAYER_ID,
                         content: gutter_rect,
@@ -3868,6 +5622,23 @@ impl IdeWindow {
                                 (frame, true)
                             }
                         };
+                        if file.lines.len() > frame.rows.len() {
+                            let track = Rect::new(
+                                body.right() - ui::px(7.0, scale),
+                                body_rect.y,
+                                ui::px(5.0, scale),
+                                body_rect.height,
+                            );
+                            ui::scrollbar(
+                                &mut quads,
+                                track,
+                                self.diff_scroll_row,
+                                frame.rows.len(),
+                                file.lines.len(),
+                                theme,
+                                scale,
+                            );
+                        }
                         owned_frames.push(OwnedPaneLayer {
                             id: DIFF_BODY_LAYER_ID,
                             content: body_rect,
@@ -3954,7 +5725,7 @@ impl IdeWindow {
                 .unwrap_or_else(|| task.status.label());
             (
                 format!(
-                    "{}  ·  {}  ·  {status}  ·  Cmd/Ctrl+1..9 Tabs · Cmd/Ctrl+S Save · Cmd/Ctrl+W Close",
+                    "{}  ·  {}  ·  {status}  ·  Cmd/Ctrl+P Files · Cmd/Ctrl+F Find · Cmd/Ctrl+Shift+F Search · Ctrl+G Line",
                     task.worktree_path.display(),
                     if task.uses_worktree {
                         format!("worktree {}", task.branch)
@@ -3967,7 +5738,7 @@ impl IdeWindow {
         } else {
             (
                 format!(
-                    "{}  ·  Agent IDE  ·  Cmd/Ctrl+Shift+N New Agent · Cmd+B Panel",
+                    "{}  ·  Agent IDE  ·  Cmd/Ctrl+P Quick Open · Cmd/Ctrl+Shift+F Search · Cmd/Ctrl+Shift+N New Agent",
                     self.default_cwd.display()
                 ),
                 theme.sidebar_text_dim,
@@ -3994,17 +5765,54 @@ impl IdeWindow {
             });
             let size = self.window.inner_size();
             let window_rect = Rect::new(0.0, 0.0, size.width as f32, size.height as f32);
-            ide_mode::draw_modals(
-                &mut quads,
-                &mut labels,
-                &self.ide.last_layout,
-                &self.ide,
-                window_rect,
-                theme,
-                ui_font,
-                scale,
-                (cx, cy),
-            );
+            if self.quick_open.open {
+                self.draw_quick_open_modal(
+                    &mut quads,
+                    &mut labels,
+                    window_rect,
+                    card,
+                    theme,
+                    tokens,
+                    scale,
+                    (cx, cy),
+                );
+            } else if let Some(confirm) = self.close_confirm.clone() {
+                self.draw_close_confirm_modal(
+                    &mut quads,
+                    &mut labels,
+                    window_rect,
+                    card,
+                    &confirm,
+                    theme,
+                    tokens,
+                    scale,
+                    (cx, cy),
+                );
+            } else if let Some(create) = self.create_path.clone() {
+                self.draw_create_path_modal(
+                    &mut quads,
+                    &mut labels,
+                    window_rect,
+                    card,
+                    &create,
+                    theme,
+                    tokens,
+                    scale,
+                    (cx, cy),
+                );
+            } else if self.ide.has_modal_open() {
+                ide_mode::draw_modals(
+                    &mut quads,
+                    &mut labels,
+                    &self.ide.last_layout,
+                    &self.ide,
+                    window_rect,
+                    theme,
+                    ui_font,
+                    scale,
+                    (cx, cy),
+                );
+            }
         }
 
         let scene_panes: Vec<PaneLayer<'_>> = owned_frames
@@ -4037,6 +5845,384 @@ impl IdeWindow {
         self.label_scratch = labels;
         self.quad_scratch = quads;
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_quick_open_modal(
+        &self,
+        quads: &mut Vec<Quad>,
+        labels: &mut Vec<Label>,
+        window_rect: Rect,
+        card: Rect,
+        theme: &crate::term::color::Theme,
+        tokens: Tokens,
+        scale: f32,
+        cursor: (f32, f32),
+    ) {
+        let (cx, cy) = cursor;
+        draw_modal_shell(quads, window_rect, card, theme, scale);
+
+        let pad = ui::px(12.0, scale);
+        let input_rect = Rect::new(
+            card.x + pad,
+            card.y + pad,
+            (card.width - pad * 2.0).max(1.0),
+            ui::px(32.0, scale),
+        );
+        quads.push(Quad::rounded(
+            input_rect.x,
+            input_rect.y,
+            input_rect.width,
+            input_rect.height,
+            ui::px(5.0, scale),
+            to_linear(theme.background, 1.0),
+        ));
+        quads.push(Quad::new(
+            input_rect.x,
+            input_rect.bottom() - ui::px(1.5, scale),
+            input_rect.width,
+            ui::px(1.5, scale),
+            to_linear(theme.accent, 1.0),
+        ));
+        let query_disp = if self.quick_open.query.is_empty() {
+            "Quick Open: type filename or :line to jump…".to_owned()
+        } else {
+            format!("{}|", self.quick_open.query)
+        };
+        labels.push(Label {
+            text: query_disp,
+            x: input_rect.x + ui::px(10.0, scale),
+            y: input_rect.y + ((input_rect.height - tokens.body) / 2.0).max(0.0),
+            width: (input_rect.width - ui::px(20.0, scale)).max(1.0),
+            font_size: tokens.body,
+            color: if self.quick_open.query.is_empty() {
+                theme.sidebar_text_dim
+            } else {
+                theme.foreground
+            },
+            bold: false,
+        });
+
+        let trimmed = self.quick_open.query.trim();
+        if let Some(rest) = trimmed.strip_prefix(':') {
+            let msg = match rest.trim().parse::<usize>() {
+                Ok(n) if n > 0 => format!("Press Enter to jump to line {n}"),
+                _ => "Type a line number (e.g. :42) and press Enter".to_owned(),
+            };
+            if let Some(row_rect) = self.layout.overlay_rows.first() {
+                quads.push(Quad::rounded(
+                    row_rect.x,
+                    row_rect.y,
+                    row_rect.width,
+                    row_rect.height,
+                    ui::px(4.0, scale),
+                    to_linear(theme.sidebar_active, 1.0),
+                ));
+                labels.push(Label {
+                    text: msg,
+                    x: row_rect.x + ui::px(10.0, scale),
+                    y: row_rect.y + ((row_rect.height - tokens.small) / 2.0).max(0.0),
+                    width: (row_rect.width - ui::px(20.0, scale)).max(1.0),
+                    font_size: tokens.small,
+                    color: theme.accent,
+                    bold: true,
+                });
+            }
+            return;
+        }
+
+        let ranked = ide_search::rank_files(
+            &self.workspace_files,
+            trimmed,
+            self.layout.overlay_rows.len(),
+        );
+        if ranked.is_empty() {
+            if let Some(row_rect) = self.layout.overlay_rows.first() {
+                labels.push(Label {
+                    text: if self.workspace_files.is_empty() {
+                        "Indexing workspace files…".to_owned()
+                    } else {
+                        "No matching files.".to_owned()
+                    },
+                    x: row_rect.x + ui::px(10.0, scale),
+                    y: row_rect.y + ((row_rect.height - tokens.small) / 2.0).max(0.0),
+                    width: (row_rect.width - ui::px(20.0, scale)).max(1.0),
+                    font_size: tokens.small,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+            }
+            return;
+        }
+
+        for (idx, rel) in ranked.into_iter().enumerate() {
+            let Some(&row_rect) = self.layout.overlay_rows.get(idx) else {
+                break;
+            };
+            let selected = idx == self.quick_open.selected;
+            let hovered = row_rect.contains(cx, cy);
+            if selected || hovered {
+                quads.push(Quad::rounded(
+                    row_rect.x,
+                    row_rect.y,
+                    row_rect.width,
+                    row_rect.height,
+                    ui::px(4.0, scale),
+                    to_linear(
+                        if selected {
+                            theme.sidebar_active
+                        } else {
+                            theme.sidebar_hover
+                        },
+                        1.0,
+                    ),
+                ));
+            }
+            if selected {
+                quads.push(Quad::new(
+                    row_rect.x,
+                    row_rect.y + ui::px(4.0, scale),
+                    ui::px(2.5, scale),
+                    row_rect.height - ui::px(8.0, scale),
+                    to_linear(theme.accent, 1.0),
+                ));
+            }
+            let (file_name, parent) = match rel.rsplit_once('/') {
+                Some((dir, name)) => (name, Some(dir)),
+                None => (rel, None),
+            };
+            let name_w = (row_rect.width * 0.45).max(ui::px(110.0, scale));
+            labels.push(Label {
+                text: file_name.to_owned(),
+                x: row_rect.x + ui::px(10.0, scale),
+                y: row_rect.y + ((row_rect.height - tokens.small) / 2.0).max(0.0),
+                width: name_w,
+                font_size: tokens.small,
+                color: if selected {
+                    theme.foreground
+                } else {
+                    theme.sidebar_text
+                },
+                bold: selected,
+            });
+            if let Some(dir) = parent {
+                labels.push(Label {
+                    text: dir.to_owned(),
+                    x: row_rect.x + ui::px(14.0, scale) + name_w,
+                    y: row_rect.y + ((row_rect.height - tokens.caption) / 2.0).max(0.0),
+                    width: (row_rect.width - name_w - ui::px(24.0, scale)).max(1.0),
+                    font_size: tokens.caption,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_close_confirm_modal(
+        &self,
+        quads: &mut Vec<Quad>,
+        labels: &mut Vec<Label>,
+        window_rect: Rect,
+        card: Rect,
+        confirm: &CloseConfirmModal,
+        theme: &crate::term::color::Theme,
+        tokens: Tokens,
+        scale: f32,
+        cursor: (f32, f32),
+    ) {
+        let (cx, cy) = cursor;
+        draw_modal_shell(quads, window_rect, card, theme, scale);
+        let pad = ui::px(18.0, scale);
+        labels.push(Label {
+            text: format!("Save changes to {}?", confirm.filename),
+            x: card.x + pad,
+            y: card.y + pad,
+            width: (card.width - pad * 2.0).max(1.0),
+            font_size: tokens.section,
+            color: theme.foreground,
+            bold: true,
+        });
+        labels.push(Label {
+            text: "Your unsaved edits will be lost if you discard them. (Enter: Save · D: Discard · Esc: Cancel)".to_owned(),
+            x: card.x + pad,
+            y: card.y + pad + ui::px(30.0, scale),
+            width: (card.width - pad * 2.0).max(1.0),
+            font_size: tokens.small,
+            color: theme.sidebar_text_dim,
+            bold: false,
+        });
+        for (rect, label, kind) in [
+            (self.layout.overlay_btn_cancel, "Cancel", ButtonKind::Ghost),
+            (
+                self.layout.overlay_btn_secondary,
+                "Discard",
+                ButtonKind::Danger,
+            ),
+            (
+                self.layout.overlay_btn_primary,
+                "Save & Close",
+                ButtonKind::Primary,
+            ),
+        ] {
+            ui::button(
+                quads,
+                labels,
+                ButtonSpec {
+                    rect,
+                    label,
+                    kind,
+                    enabled: true,
+                    hovered: rect.contains(cx, cy),
+                    focused: false,
+                },
+                theme,
+                tokens,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_create_path_modal(
+        &self,
+        quads: &mut Vec<Quad>,
+        labels: &mut Vec<Label>,
+        window_rect: Rect,
+        card: Rect,
+        create: &CreatePathModal,
+        theme: &crate::term::color::Theme,
+        tokens: Tokens,
+        scale: f32,
+        cursor: (f32, f32),
+    ) {
+        let (cx, cy) = cursor;
+        draw_modal_shell(quads, window_rect, card, theme, scale);
+        let pad = ui::px(18.0, scale);
+        labels.push(Label {
+            text: if create.is_dir {
+                "New Folder (relative path)".to_owned()
+            } else {
+                "New File (relative path)".to_owned()
+            },
+            x: card.x + pad,
+            y: card.y + pad,
+            width: (card.width - pad * 2.0).max(1.0),
+            font_size: tokens.section,
+            color: theme.foreground,
+            bold: true,
+        });
+        let input_rect = Rect::new(
+            card.x + pad,
+            card.y + pad + ui::px(34.0, scale),
+            (card.width - pad * 2.0).max(1.0),
+            ui::px(32.0, scale),
+        );
+        quads.push(Quad::rounded(
+            input_rect.x,
+            input_rect.y,
+            input_rect.width,
+            input_rect.height,
+            ui::px(5.0, scale),
+            to_linear(theme.background, 1.0),
+        ));
+        quads.push(Quad::new(
+            input_rect.x,
+            input_rect.bottom() - ui::px(1.5, scale),
+            input_rect.width,
+            ui::px(1.5, scale),
+            to_linear(theme.accent, 1.0),
+        ));
+        let disp = if create.input.is_empty() {
+            if create.is_dir {
+                "e.g. src/components".to_owned()
+            } else {
+                "e.g. src/utils.rs".to_owned()
+            }
+        } else {
+            format!("{}|", create.input)
+        };
+        labels.push(Label {
+            text: disp,
+            x: input_rect.x + ui::px(10.0, scale),
+            y: input_rect.y + ((input_rect.height - tokens.small) / 2.0).max(0.0),
+            width: (input_rect.width - ui::px(20.0, scale)).max(1.0),
+            font_size: tokens.small,
+            color: if create.input.is_empty() {
+                theme.sidebar_text_dim
+            } else {
+                theme.foreground
+            },
+            bold: false,
+        });
+        for (rect, label, kind) in [
+            (self.layout.overlay_btn_cancel, "Cancel", ButtonKind::Ghost),
+            (
+                self.layout.overlay_btn_primary,
+                "Create",
+                ButtonKind::Primary,
+            ),
+        ] {
+            ui::button(
+                quads,
+                labels,
+                ButtonSpec {
+                    rect,
+                    label,
+                    kind,
+                    enabled: true,
+                    hovered: rect.contains(cx, cy),
+                    focused: false,
+                },
+                theme,
+                tokens,
+            );
+        }
+    }
+}
+
+fn draw_modal_shell(
+    quads: &mut Vec<Quad>,
+    window_rect: Rect,
+    card: Rect,
+    theme: &crate::term::color::Theme,
+    scale: f32,
+) {
+    quads.push(Quad::new(
+        window_rect.x,
+        window_rect.y,
+        window_rect.width,
+        window_rect.height,
+        [0.0, 0.0, 0.0, 0.48],
+    ));
+    let radius = ui::px(10.0, scale);
+    // Soft elevated shadow rings (zero extra GPU textures).
+    for (spread, alpha) in [(ui::px(10.0, scale), 0.12), (ui::px(5.0, scale), 0.22)] {
+        quads.push(Quad::rounded(
+            card.x - spread,
+            card.y - spread * 0.4,
+            card.width + spread * 2.0,
+            card.height + spread * 1.8,
+            radius + spread * 0.5,
+            [0.0, 0.0, 0.0, alpha],
+        ));
+    }
+    let surface = ui::mix(theme.sidebar_background, theme.background, 0.18);
+    quads.push(Quad::rounded(
+        card.x - 1.0,
+        card.y - 1.0,
+        card.width + 2.0,
+        card.height + 2.0,
+        radius + 1.0,
+        to_linear(theme.border, 1.0),
+    ));
+    quads.push(Quad::rounded(
+        card.x,
+        card.y,
+        card.width,
+        card.height,
+        radius,
+        to_linear(surface, 1.0),
+    ));
 }
 
 fn editor_byte_len(editor: &Editor) -> usize {

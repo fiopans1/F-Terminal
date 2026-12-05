@@ -12,6 +12,7 @@ use crate::git::worktree::MergeStrategy;
 use crate::git::{Snapshot, StatusSnapshot};
 use crate::git_status::GitStatus;
 use crate::highlight::StyledSpan;
+use crate::ide_search::ProjectMatch;
 use crate::menu::Action;
 use crate::review::{ReviewDetail, ReviewList};
 use crate::shell::TerminalProfile;
@@ -79,6 +80,25 @@ pub enum UserEvent {
         path: PathBuf,
         revision: u64,
         spans: Vec<Vec<StyledSpan>>,
+    },
+    /// Workspace file list indexed for Quick Open (`Cmd/Ctrl+P`) in Agent IDE.
+    IdeWorkspaceIndexed {
+        root: PathBuf,
+        generation: u64,
+        files: Vec<String>,
+    },
+    /// Project-wide grep results for Find in Project (`Cmd/Ctrl+Shift+F`) in Agent IDE.
+    IdeProjectSearchLoaded {
+        root: PathBuf,
+        generation: u64,
+        query: String,
+        result: Result<Vec<ProjectMatch>, String>,
+    },
+    /// Lightweight Git file statuses for decorating the Agent IDE file tree.
+    IdeGitStatusLoaded {
+        root: PathBuf,
+        generation: u64,
+        statuses: Vec<(PathBuf, crate::git::status::ChangeKind)>,
     },
     /// Result of creating an isolated worktree task in the background.
     AgentTaskCreated { result: Result<AgentTask, String> },

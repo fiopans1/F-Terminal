@@ -22,18 +22,20 @@ const NOTICE_TTL: Duration = Duration::from_secs(6);
 pub enum IdeRightTab {
     #[default]
     Files,
+    Search,
     Changes,
     Git,
 }
 
 impl IdeRightTab {
-    pub const ALL: [Self; 3] = [Self::Files, Self::Changes, Self::Git];
+    pub const ALL: [Self; 4] = [Self::Files, Self::Search, Self::Changes, Self::Git];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Files => "Files",
-            Self::Changes => "Changes",
-            Self::Git => "Git / PR",
+            Self::Search => "Search",
+            Self::Changes => "Diff",
+            Self::Git => "Git",
         }
     }
 }
@@ -299,10 +301,15 @@ pub struct IdeLayout {
     // Right IDE Inspector Panel
     pub right_panel: Option<Rect>,
     pub right_tab_bar: Rect,
-    pub right_tabs: [Rect; 3],
+    pub right_tabs: [Rect; 4],
     pub right_subbar: Rect,
     pub right_body: Rect,
     pub right_file_rows: Vec<IdeFileRowHit>,
+    pub right_btn_new_file: Rect,
+    pub right_btn_new_folder: Rect,
+    pub right_btn_refresh_files: Rect,
+    pub right_search_input: Rect,
+    pub right_search_case: Rect,
     pub right_btn_ask_diff: Rect,
     pub right_btn_refresh_diff: Rect,
     pub right_btn_commit: Rect,
@@ -337,6 +344,11 @@ pub enum IdeAction {
     SetFilter(TaskFilter),
     SetRightTab(IdeRightTab),
     ClickExplorerRow(usize),
+    NewFilePrompt,
+    NewFolderPrompt,
+    RefreshFiles,
+    FocusProjectSearch,
+    ToggleProjectSearchCase,
     RefreshDiff,
     OpenDiffComment,
     SubmitDiffComment(String),
@@ -425,9 +437,9 @@ pub fn compute_layout(
     if let Some(rp) = right_panel_area {
         let tab_bar_h = ui::px(36.0, scale);
         layout.right_tab_bar = Rect::new(rp.x, rp.y, rp.width, tab_bar_h);
-        let rpad = ui::px(10.0, scale);
-        let rgap = ui::px(6.0, scale);
-        let rtw = ((rp.width - rpad * 2.0 - rgap * 2.0) / 3.0).max(1.0);
+        let rpad = ui::px(8.0, scale);
+        let rgap = ui::px(4.0, scale);
+        let rtw = ((rp.width - rpad * 2.0 - rgap * 3.0) / 4.0).max(1.0);
         let rth = ui::px(26.0, scale);
         let rty = rp.y + ((tab_bar_h - rth) / 2.0).max(0.0);
         for (i, slot) in layout.right_tabs.iter_mut().enumerate() {
@@ -447,6 +459,19 @@ pub fn compute_layout(
         let sub_btn_y = layout.right_subbar.y + ((subbar_h - sub_btn_h) / 2.0).max(0.0);
         match state.right_tab {
             IdeRightTab::Files => {
+                let mut rx = rp.right() - rpad;
+                let refresh_w = ui::px(26.0, scale);
+                rx -= refresh_w;
+                layout.right_btn_refresh_files = Rect::new(rx, sub_btn_y, refresh_w, sub_btn_h);
+                rx -= rgap;
+                let dir_w = ui::px(48.0, scale);
+                rx -= dir_w;
+                layout.right_btn_new_folder = Rect::new(rx, sub_btn_y, dir_w, sub_btn_h);
+                rx -= rgap;
+                let file_w = ui::px(50.0, scale);
+                rx -= file_w;
+                layout.right_btn_new_file = Rect::new(rx, sub_btn_y, file_w, sub_btn_h);
+
                 let file_row_h = ui::px(24.0, scale);
                 let mut fy = layout.right_body.y + ui::px(6.0, scale);
                 for (idx, _) in explorer_rows.iter().enumerate().skip(state.files_scroll) {
@@ -458,12 +483,23 @@ pub fn compute_layout(
                         rect: Rect::new(
                             layout.right_body.x + ui::px(6.0, scale),
                             fy,
-                            (layout.right_body.width - ui::px(12.0, scale)).max(1.0),
+                            (layout.right_body.width - ui::px(18.0, scale)).max(1.0),
                             file_row_h,
                         ),
                     });
                     fy += file_row_h;
                 }
+            }
+            IdeRightTab::Search => {
+                let case_w = ui::px(28.0, scale);
+                layout.right_search_case =
+                    Rect::new(rp.right() - rpad - case_w, sub_btn_y, case_w, sub_btn_h);
+                layout.right_search_input = Rect::new(
+                    rp.x + rpad,
+                    sub_btn_y,
+                    (layout.right_search_case.x - rgap - (rp.x + rpad)).max(1.0),
+                    sub_btn_h,
+                );
             }
             IdeRightTab::Changes => {
                 layout.right_btn_refresh_diff =
@@ -692,6 +728,7 @@ pub fn draw_sidebars(
     state: &AgentIdeState,
     live_states: &HashMap<String, AgentState>,
     explorer_rows: &[FileRow],
+    file_statuses: &HashMap<PathBuf, crate::git::status::ChangeKind>,
     active_editor_path: Option<&std::path::Path>,
     theme: &Theme,
     ui_font: f32,
@@ -761,9 +798,10 @@ pub fn draw_sidebars(
     }
 
     // Section caption
+    let total_filtered = state.filtered_tasks(live_states).len();
     let section_y = layout.filter_tabs[0].bottom() + ui::px(8.0, scale);
     labels.push(Label {
-        text: format!("SESSIONS ({})", layout.task_rows.len()),
+        text: format!("SESSIONS ({total_filtered})"),
         x: layout.sidebar.x + ui::px(12.0, scale),
         y: section_y,
         width: (layout.sidebar.width - ui::px(24.0, scale)).max(1.0),
@@ -919,6 +957,26 @@ pub fn draw_sidebars(
         }
     }
 
+    // Left sidebar scrollbar when task list overflows
+    if total_filtered > layout.task_rows.len() && !layout.task_rows.is_empty() {
+        let track_top = section_y + ui::px(20.0, scale);
+        let track = Rect::new(
+            layout.sidebar.right() - ui::px(6.0, scale),
+            track_top,
+            ui::px(4.0, scale),
+            (layout.sidebar.bottom() - track_top - ui::px(8.0, scale)).max(1.0),
+        );
+        ui::scrollbar(
+            quads,
+            track,
+            state.scroll,
+            layout.task_rows.len(),
+            total_filtered,
+            theme,
+            scale,
+        );
+    }
+
     if let Some(rp) = layout.right_panel {
         draw_right_panel(
             quads,
@@ -927,6 +985,7 @@ pub fn draw_sidebars(
             layout,
             state,
             explorer_rows,
+            file_statuses,
             active_editor_path,
             theme,
             tokens,
@@ -944,6 +1003,7 @@ fn draw_right_panel(
     layout: &IdeLayout,
     state: &AgentIdeState,
     explorer_rows: &[FileRow],
+    file_statuses: &HashMap<PathBuf, crate::git::status::ChangeKind>,
     active_editor_path: Option<&std::path::Path>,
     theme: &Theme,
     tokens: Tokens,
@@ -1005,20 +1065,45 @@ fn draw_right_panel(
 
     match state.right_tab {
         IdeRightTab::Files => {
-            let root_label = state
+            let root_name = state
                 .active_task()
-                .map(|t| t.worktree_path.display().to_string())
-                .unwrap_or_else(|| "Workspace files".to_owned());
+                .and_then(|t| t.worktree_path.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("Workspace");
+            let label_max =
+                (layout.right_btn_new_file.x - layout.right_subbar.x - rpad * 1.5).max(1.0);
             labels.push(Label {
-                text: root_label,
+                text: root_name.to_owned(),
                 x: layout.right_subbar.x + rpad,
                 y: layout.right_subbar.y
                     + ((layout.right_subbar.height - tokens.caption) / 2.0).max(0.0),
-                width: (layout.right_subbar.width - rpad * 2.0).max(1.0),
+                width: label_max,
                 font_size: tokens.caption,
                 color: theme.sidebar_text_dim,
-                bold: false,
+                bold: true,
             });
+            for (rect, text) in [
+                (layout.right_btn_new_file, "+File"),
+                (layout.right_btn_new_folder, "+Dir"),
+                (layout.right_btn_refresh_files, "↻"),
+            ] {
+                if rect.width > 1.0 {
+                    ui::button(
+                        quads,
+                        labels,
+                        ButtonSpec {
+                            rect,
+                            label: text,
+                            kind: ButtonKind::Ghost,
+                            enabled: true,
+                            hovered: rect.contains(cx, cy),
+                            focused: false,
+                        },
+                        theme,
+                        tokens,
+                    );
+                }
+            }
 
             if layout.right_file_rows.is_empty() {
                 labels.push(Label {
@@ -1062,29 +1147,85 @@ fn draw_right_panel(
                             to_linear(theme.accent, 1.0),
                         ));
                     }
+                    let git_badge = (!row.is_dir)
+                        .then(|| file_statuses.get(&row.path))
+                        .flatten()
+                        .map(|st| {
+                            let color = match st {
+                                crate::git::status::ChangeKind::Modified
+                                | crate::git::status::ChangeKind::TypeChanged => theme.ansi[3],
+                                crate::git::status::ChangeKind::Added
+                                | crate::git::status::ChangeKind::Untracked => theme.ansi[2],
+                                crate::git::status::ChangeKind::Deleted
+                                | crate::git::status::ChangeKind::Unmerged => theme.ansi[1],
+                                crate::git::status::ChangeKind::Renamed
+                                | crate::git::status::ChangeKind::Copied => theme.ansi[6],
+                            };
+                            (st.code(), color)
+                        });
+                    let badge_reserve = if git_badge.is_some() {
+                        ui::px(18.0, scale)
+                    } else {
+                        0.0
+                    };
                     let indent = (row.depth as f32) * ui::px(14.0, scale);
                     let prefix = if row.is_dir {
                         if row.expanded { "▾ " } else { "▸ " }
                     } else {
                         "  "
                     };
+                    let name_color = if is_open_file {
+                        theme.accent
+                    } else if let Some((_, c)) = git_badge {
+                        ui::mix(theme.foreground, c, 0.45)
+                    } else if row.is_dir {
+                        theme.foreground
+                    } else {
+                        theme.sidebar_text
+                    };
                     labels.push(Label {
                         text: format!("{prefix}{}", row.name),
                         x: hit.rect.x + ui::px(6.0, scale) + indent,
                         y: hit.rect.y + ((hit.rect.height - tokens.small) / 2.0).max(0.0),
-                        width: (hit.rect.width - indent - ui::px(12.0, scale)).max(1.0),
+                        width: (hit.rect.width - indent - badge_reserve - ui::px(12.0, scale))
+                            .max(1.0),
                         font_size: tokens.small,
-                        color: if is_open_file {
-                            theme.accent
-                        } else if row.is_dir {
-                            theme.foreground
-                        } else {
-                            theme.sidebar_text
-                        },
+                        color: name_color,
                         bold: row.is_dir || is_open_file,
                     });
+                    if let Some((badge, color)) = git_badge {
+                        labels.push(Label {
+                            text: badge.to_owned(),
+                            x: hit.rect.right() - ui::px(15.0, scale),
+                            y: hit.rect.y + ((hit.rect.height - tokens.caption) / 2.0).max(0.0),
+                            width: ui::px(14.0, scale),
+                            font_size: tokens.caption,
+                            color,
+                            bold: true,
+                        });
+                    }
+                }
+                if explorer_rows.len() > layout.right_file_rows.len() {
+                    let track = Rect::new(
+                        layout.right_body.right() - ui::px(6.0, scale),
+                        layout.right_body.y + ui::px(6.0, scale),
+                        ui::px(4.0, scale),
+                        (layout.right_body.height - ui::px(12.0, scale)).max(1.0),
+                    );
+                    ui::scrollbar(
+                        quads,
+                        track,
+                        state.files_scroll,
+                        layout.right_file_rows.len(),
+                        explorer_rows.len(),
+                        theme,
+                        scale,
+                    );
                 }
             }
+        }
+        IdeRightTab::Search => {
+            // Search input & results are drawn by IdeWindow so it owns the live query & matches.
         }
         IdeRightTab::Changes => {
             ui::button(
@@ -1900,10 +2041,33 @@ pub fn handle_click(state: &mut AgentIdeState, x: f32, y: f32) -> IdeAction {
         }
         match state.right_tab {
             IdeRightTab::Files => {
+                if layout.right_btn_new_file.width > 1.0 && layout.right_btn_new_file.contains(x, y)
+                {
+                    return IdeAction::NewFilePrompt;
+                }
+                if layout.right_btn_new_folder.width > 1.0
+                    && layout.right_btn_new_folder.contains(x, y)
+                {
+                    return IdeAction::NewFolderPrompt;
+                }
+                if layout.right_btn_refresh_files.width > 1.0
+                    && layout.right_btn_refresh_files.contains(x, y)
+                {
+                    return IdeAction::RefreshFiles;
+                }
                 for hit in &layout.right_file_rows {
                     if hit.rect.contains(x, y) {
                         return IdeAction::ClickExplorerRow(hit.index);
                     }
+                }
+            }
+            IdeRightTab::Search => {
+                if layout.right_search_input.width > 1.0 && layout.right_search_input.contains(x, y)
+                {
+                    return IdeAction::FocusProjectSearch;
+                }
+                if layout.right_search_case.width > 1.0 && layout.right_search_case.contains(x, y) {
+                    return IdeAction::ToggleProjectSearchCase;
                 }
             }
             IdeRightTab::Changes => {
@@ -2032,6 +2196,32 @@ pub fn handle_modal_key(
     }
 
     Some(IdeAction::None)
+}
+
+/// Paste plain text into the currently focused IDE modal input field.
+pub fn paste_into_modal(state: &mut AgentIdeState, text: &str) -> bool {
+    let target: Option<&mut String> = if state.new_task.open {
+        Some(match state.new_task.active_field {
+            NewTaskField::Title => &mut state.new_task.title,
+            NewTaskField::Directory => &mut state.new_task.directory,
+            NewTaskField::Prompt => &mut state.new_task.prompt,
+        })
+    } else if state.git_pr.open && state.git_pr.mode != GitPrModalMode::Merge {
+        Some(&mut state.git_pr.input)
+    } else if let Some(comment) = &mut state.diff_comment {
+        Some(&mut comment.draft)
+    } else {
+        None
+    };
+    let Some(buf) = target else {
+        return false;
+    };
+    for ch in text.chars() {
+        if !ch.is_control() {
+            buf.push(ch);
+        }
+    }
+    true
 }
 
 fn submit_git_pr(state: &mut AgentIdeState) -> IdeAction {

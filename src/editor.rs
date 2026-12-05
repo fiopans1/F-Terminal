@@ -1257,7 +1257,316 @@ impl Editor {
         }
     }
 
-    /// Push selection highlight and subtle active-line quads for the visible editor viewport.
+    /// Reload buffer contents from disk (used when an agent modifies a clean open file).
+    pub fn reload_from_disk(&mut self) -> Result<()> {
+        let fresh = Self::open(&self.path)?;
+        self.lines = fresh.lines;
+        self.disk_modified = fresh.disk_modified;
+        self.dirty = false;
+        self.selection_anchor = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.undo_bytes = 0;
+        self.saved_state_id = None;
+        self.coalesce_broken = true;
+        self.cursor_row = self.cursor_row.min(self.lines.len().saturating_sub(1));
+        let max_col = self.lines.get(self.cursor_row).map_or(0, |l| char_len(l));
+        self.cursor_col = self.cursor_col.min(max_col);
+        self.scroll_row = self.scroll_row.min(self.lines.len().saturating_sub(1));
+        self.highlight.clear();
+        self.highlight_dirty = true;
+        self.last_edit_multiline = true;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Toggle a line-comment prefix (e.g. `"//"`, `"#"`, `"--"`) on the current
+    /// line or every line touched by the selection.
+    pub fn toggle_line_comment(&mut self, prefix: &str) {
+        let (first_row, last_row) = match self.selection_range() {
+            Some((start, end)) => {
+                let last = if end.col == 0 && end.row > start.row {
+                    end.row - 1
+                } else {
+                    end.row
+                };
+                (start.row, last)
+            }
+            None => (self.cursor_row, self.cursor_row),
+        };
+        let all_commented = (first_row..=last_row)
+            .filter(|&r| !self.lines[r].trim().is_empty())
+            .all(|r| self.lines[r].trim_start().starts_with(prefix));
+
+        let mut replacement = String::new();
+        let mut cursor_delta = 0isize;
+        let prefix_with_space = format!("{prefix} ");
+        for (offset, row) in (first_row..=last_row).enumerate() {
+            if offset > 0 {
+                replacement.push('\n');
+            }
+            let line = &self.lines[row];
+            let indent = line.len() - line.trim_start().len();
+            if all_commented {
+                let rest = &line[indent..];
+                if let Some(stripped) = rest.strip_prefix(&prefix_with_space) {
+                    replacement.push_str(&line[..indent]);
+                    replacement.push_str(stripped);
+                    if row == self.cursor_row {
+                        cursor_delta = -(prefix_with_space.chars().count() as isize);
+                    }
+                } else if let Some(stripped) = rest.strip_prefix(prefix) {
+                    replacement.push_str(&line[..indent]);
+                    replacement.push_str(stripped);
+                    if row == self.cursor_row {
+                        cursor_delta = -(prefix.chars().count() as isize);
+                    }
+                } else {
+                    replacement.push_str(line);
+                }
+            } else if line.trim().is_empty() {
+                replacement.push_str(line);
+            } else {
+                replacement.push_str(&line[..indent]);
+                replacement.push_str(&prefix_with_space);
+                replacement.push_str(&line[indent..]);
+                if row == self.cursor_row {
+                    cursor_delta = prefix_with_space.chars().count() as isize;
+                }
+            }
+        }
+
+        let range_start = Pos::new(first_row, 0);
+        let range_end = Pos::new(last_row, char_len(&self.lines[last_row]));
+        let after_col = (self.cursor_col as isize + cursor_delta).max(0) as usize;
+        let after_cursor = Pos::new(self.cursor_row, after_col);
+        self.record_edit_with_selection(
+            range_start,
+            range_end,
+            &replacement,
+            EditKind::Other,
+            after_cursor,
+            None,
+        );
+    }
+
+    /// Duplicate the active line (or selected lines) directly underneath.
+    pub fn duplicate_line(&mut self) {
+        let (first_row, last_row) = match self.selection_range() {
+            Some((start, end)) => (start.row, end.row),
+            None => (self.cursor_row, self.cursor_row),
+        };
+        let mut block = String::new();
+        for line in &self.lines[first_row..=last_row] {
+            block.push('\n');
+            block.push_str(line);
+        }
+        let insert_at = Pos::new(last_row, char_len(&self.lines[last_row]));
+        let count = last_row - first_row + 1;
+        let after_cursor = Pos::new(self.cursor_row + count, self.cursor_col);
+        self.record_edit_with_selection(
+            insert_at,
+            insert_at,
+            &block,
+            EditKind::Other,
+            after_cursor,
+            None,
+        );
+    }
+
+    /// Swap the current line (or selected line block) up by one line (`Alt+Up`).
+    pub fn move_lines_up(&mut self) {
+        let (first_row, last_row) = match self.selection_range() {
+            Some((start, end)) => (start.row, end.row),
+            None => (self.cursor_row, self.cursor_row),
+        };
+        if first_row == 0 {
+            return;
+        }
+        let prev = first_row - 1;
+        let mut replacement = String::new();
+        for line in &self.lines[first_row..=last_row] {
+            replacement.push_str(line);
+            replacement.push('\n');
+        }
+        replacement.push_str(&self.lines[prev]);
+        let start = Pos::new(prev, 0);
+        let end = Pos::new(last_row, char_len(&self.lines[last_row]));
+        let after_cursor = Pos::new(self.cursor_row - 1, self.cursor_col);
+        let after_anchor = self
+            .selection_anchor
+            .map(|a| Pos::new(a.row.saturating_sub(1), a.col));
+        self.record_edit_with_selection(
+            start,
+            end,
+            &replacement,
+            EditKind::Other,
+            after_cursor,
+            after_anchor,
+        );
+    }
+
+    /// Swap the current line (or selected line block) down by one line (`Alt+Down`).
+    pub fn move_lines_down(&mut self) {
+        let (first_row, last_row) = match self.selection_range() {
+            Some((start, end)) => (start.row, end.row),
+            None => (self.cursor_row, self.cursor_row),
+        };
+        if last_row + 1 >= self.lines.len() {
+            return;
+        }
+        let next = last_row + 1;
+        let mut replacement = String::new();
+        replacement.push_str(&self.lines[next]);
+        for line in &self.lines[first_row..=last_row] {
+            replacement.push('\n');
+            replacement.push_str(line);
+        }
+        let start = Pos::new(first_row, 0);
+        let end = Pos::new(next, char_len(&self.lines[next]));
+        let after_cursor = Pos::new(self.cursor_row + 1, self.cursor_col);
+        let after_anchor = self.selection_anchor.map(|a| Pos::new(a.row + 1, a.col));
+        self.record_edit_with_selection(
+            start,
+            end,
+            &replacement,
+            EditKind::Other,
+            after_cursor,
+            after_anchor,
+        );
+    }
+
+    /// Insert a single typed character with smart auto-closing pairs (`()[]{}"'\``)
+    /// and closing-delimiter skip-over.
+    pub fn insert_char_smart(&mut self, ch: char) {
+        if self.selection_range().is_none() {
+            let line = self
+                .lines
+                .get(self.cursor_row)
+                .map(String::as_str)
+                .unwrap_or("");
+            let next_ch = line.chars().nth(self.cursor_col);
+            // Skip over an already-present closing delimiter instead of duplicating it.
+            if matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`') && next_ch == Some(ch) {
+                self.cursor_col += 1;
+                return;
+            }
+            if let Some(close) = matching_closer(ch) {
+                let can_pair = next_ch.is_none_or(|n| {
+                    n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
+                });
+                let prev_ch = self
+                    .cursor_col
+                    .checked_sub(1)
+                    .and_then(|c| line.chars().nth(c));
+                let quote_ok = !matches!(ch, '"' | '\'' | '`')
+                    || prev_ch.is_none_or(|p| !p.is_alphanumeric() && p != '_');
+                if can_pair && quote_ok {
+                    let pair = format!("{ch}{close}");
+                    let pos = self.cursor();
+                    self.record_edit_with_selection(
+                        pos,
+                        pos,
+                        &pair,
+                        EditKind::Other,
+                        Pos::new(pos.row, pos.col + 1),
+                        None,
+                    );
+                    return;
+                }
+            }
+        }
+        let mut buf = [0u8; 4];
+        self.insert_str(ch.encode_utf8(&mut buf));
+    }
+
+    /// Backspace that also removes the matching closing delimiter when deleting
+    /// an empty pair like `(|)`, `[|]`, `{|}`, `"|"`.
+    pub fn backspace_smart(&mut self) {
+        if self.selection_range().is_none()
+            && self.cursor_col > 0
+            && let Some(line) = self.lines.get(self.cursor_row)
+        {
+            let prev = line.chars().nth(self.cursor_col - 1);
+            let next = line.chars().nth(self.cursor_col);
+            if let (Some(open), Some(close)) = (prev, next)
+                && matching_closer(open) == Some(close)
+            {
+                let start = Pos::new(self.cursor_row, self.cursor_col - 1);
+                let end = Pos::new(self.cursor_row, self.cursor_col + 1);
+                self.record_edit_with_selection(start, end, "", EditKind::Other, start, None);
+                return;
+            }
+        }
+        self.backspace();
+    }
+
+    /// Find the matching bracket position for a bracket under or immediately before
+    /// the cursor (bounded ±200 lines so large files stay O(1) per frame).
+    pub fn matching_bracket(&self) -> Option<(Pos, Pos)> {
+        let line = self.lines.get(self.cursor_row)?;
+        let chars: Vec<char> = line.chars().collect();
+        let candidates = [
+            self.cursor_col.checked_sub(1),
+            (self.cursor_col < chars.len()).then_some(self.cursor_col),
+        ];
+        for col in candidates.into_iter().flatten() {
+            let ch = *chars.get(col)?;
+            let origin = Pos::new(self.cursor_row, col);
+            match ch {
+                '(' | '[' | '{' => {
+                    let close = matching_closer(ch)?;
+                    let max_row = (self.cursor_row + 200).min(self.lines.len().saturating_sub(1));
+                    let mut depth = 0usize;
+                    for r in self.cursor_row..=max_row {
+                        let start_c = if r == self.cursor_row { col } else { 0 };
+                        for (c, item) in self.lines[r].chars().enumerate().skip(start_c) {
+                            if item == ch {
+                                depth += 1;
+                            } else if item == close {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    return Some((origin, Pos::new(r, c)));
+                                }
+                            }
+                        }
+                    }
+                }
+                ')' | ']' | '}' => {
+                    let open = matching_opener(ch)?;
+                    let min_row = self.cursor_row.saturating_sub(200);
+                    let mut depth = 0usize;
+                    for r in (min_row..=self.cursor_row).rev() {
+                        let row_chars: Vec<char> = self.lines[r].chars().collect();
+                        let end_c = if r == self.cursor_row {
+                            col
+                        } else {
+                            row_chars.len().saturating_sub(1)
+                        };
+                        if row_chars.is_empty() {
+                            continue;
+                        }
+                        for c in (0..=end_c.min(row_chars.len() - 1)).rev() {
+                            let item = row_chars[c];
+                            if item == ch {
+                                depth += 1;
+                            } else if item == open {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    return Some((origin, Pos::new(r, c)));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Push selection highlight, indent guides, matching-bracket highlights, and
+    /// subtle active-line quads for the visible editor viewport.
     pub fn push_overlay_quads(
         &self,
         content: Rect,
@@ -1278,6 +1587,56 @@ impl Editor {
                 metrics.height,
                 to_linear(theme.sidebar_hover, 0.35),
             ));
+        }
+
+        // Subtle 1px indent guides every 4 spaces of leading whitespace.
+        let guide_color = to_linear(theme.border, 0.42);
+        for row_index in 0..visible_rows {
+            let line_index = self.scroll_row + row_index;
+            let Some(line) = self.lines.get(line_index) else {
+                break;
+            };
+            let leading = line.bytes().take_while(|&b| b == b' ').count();
+            let mut col = 4usize;
+            while col < leading {
+                if col >= self.scroll_col && col < self.scroll_col + visible_cols {
+                    let gx = content.x + (col - self.scroll_col) as f32 * metrics.width;
+                    let gy = content.y + row_index as f32 * metrics.height;
+                    quads.push(Quad::new(gx, gy, 1.0, metrics.height, guide_color));
+                }
+                col += 4;
+            }
+        }
+
+        // Matching bracket highlight pair.
+        if let Some((a, b)) = self.matching_bracket() {
+            let bracket_bg = to_linear(theme.accent, 0.24);
+            let bracket_bar = to_linear(theme.accent, 0.85);
+            for pos in [a, b] {
+                if pos.row >= self.scroll_row
+                    && pos.row < self.scroll_row + visible_rows
+                    && pos.col >= self.scroll_col
+                    && pos.col < self.scroll_col + visible_cols
+                {
+                    let bx = content.x + (pos.col - self.scroll_col) as f32 * metrics.width;
+                    let by = content.y + (pos.row - self.scroll_row) as f32 * metrics.height;
+                    quads.push(Quad::rounded(
+                        bx,
+                        by,
+                        metrics.width,
+                        metrics.height,
+                        2.0,
+                        bracket_bg,
+                    ));
+                    quads.push(Quad::new(
+                        bx,
+                        by + metrics.height - 2.0,
+                        metrics.width,
+                        2.0,
+                        bracket_bar,
+                    ));
+                }
+            }
         }
 
         let Some((start, end)) = self.selection_range() else {
@@ -1319,6 +1678,80 @@ impl Editor {
                 selection_color,
             ));
         }
+    }
+
+    /// Push highlight quads for in-file search matches visible in the viewport.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_search_match_quads(
+        &self,
+        content: Rect,
+        frame: &Frame,
+        metrics: CellMetrics,
+        theme: &Theme,
+        matches: &[crate::ide_search::FileMatch],
+        current_index: usize,
+        quads: &mut Vec<Quad>,
+    ) {
+        let visible_rows = frame.rows.len();
+        let visible_cols = frame.cols;
+        let other_bg = to_linear(theme.ansi[3], 0.24);
+        let active_bg = to_linear(theme.ansi[3], 0.52);
+        let active_bar = to_linear(theme.accent, 0.95);
+        for (idx, m) in matches.iter().enumerate() {
+            if m.row < self.scroll_row || m.row >= self.scroll_row + visible_rows {
+                continue;
+            }
+            if m.col_end <= self.scroll_col {
+                continue;
+            }
+            let vis_start = m.col_start.saturating_sub(self.scroll_col);
+            let vis_end = m.col_end.saturating_sub(self.scroll_col).min(visible_cols);
+            if vis_end <= vis_start {
+                continue;
+            }
+            let mx = content.x + vis_start as f32 * metrics.width;
+            let my = content.y + (m.row - self.scroll_row) as f32 * metrics.height;
+            let mw = (vis_end - vis_start) as f32 * metrics.width;
+            let is_current = idx == current_index;
+            quads.push(Quad::rounded(
+                mx,
+                my,
+                mw,
+                metrics.height,
+                2.0,
+                if is_current { active_bg } else { other_bg },
+            ));
+            if is_current {
+                quads.push(Quad::new(
+                    mx,
+                    my + metrics.height - 2.0,
+                    mw,
+                    2.0,
+                    active_bar,
+                ));
+            }
+        }
+    }
+}
+
+fn matching_closer(ch: char) -> Option<char> {
+    match ch {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '`' => Some('`'),
+        _ => None,
+    }
+}
+
+fn matching_opener(ch: char) -> Option<char> {
+    match ch {
+        ')' => Some('('),
+        ']' => Some('['),
+        '}' => Some('{'),
+        _ => None,
     }
 }
 

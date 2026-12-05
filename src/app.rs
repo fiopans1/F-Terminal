@@ -662,6 +662,37 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::IdeWorkspaceIndexed {
+                root,
+                generation,
+                files,
+            } => {
+                if let Some(ide) = &mut self.ide {
+                    ide.on_workspace_indexed(root, generation, files);
+                }
+                return;
+            }
+            UserEvent::IdeProjectSearchLoaded {
+                root,
+                generation,
+                query,
+                result,
+            } => {
+                if let Some(ide) = &mut self.ide {
+                    ide.on_project_search_loaded(root, generation, query, result, &self.config);
+                }
+                return;
+            }
+            UserEvent::IdeGitStatusLoaded {
+                root,
+                generation,
+                statuses,
+            } => {
+                if let Some(ide) = &mut self.ide {
+                    ide.on_git_status_loaded(root, generation, statuses);
+                }
+                return;
+            }
             UserEvent::AgentTaskCreated { result } => {
                 if let Some(ide) = &mut self.ide {
                     ide.on_agent_task_created(result, &self.config);
@@ -1095,6 +1126,9 @@ impl ApplicationHandler<UserEvent> for App {
             | UserEvent::IdeExplorerLoaded { .. }
             | UserEvent::IdeDiffLoaded { .. }
             | UserEvent::IdeHighlight { .. }
+            | UserEvent::IdeWorkspaceIndexed { .. }
+            | UserEvent::IdeProjectSearchLoaded { .. }
+            | UserEvent::IdeGitStatusLoaded { .. }
             | UserEvent::AgentTaskCreated { .. }
             | UserEvent::AgentTaskDeleted { .. }
             | UserEvent::AgentTaskMerged { .. }

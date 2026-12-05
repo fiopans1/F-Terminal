@@ -291,3 +291,41 @@ fn editing_clears_stale_highlight_on_edited_line_and_shifts_following_lines() {
 
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn toggle_comment_duplicate_move_autopair_and_bracket_matching() {
+    let path = scratch_file("fn demo() {\n    let x = 1;\n}");
+    let mut editor = Editor::open(&path).unwrap();
+
+    // Matching bracket from '{' at end of line 0 to '}' at line 2 col 0.
+    editor.set_cursor(0, 10);
+    assert_eq!(
+        editor.matching_bracket(),
+        Some((Pos::new(0, 10), Pos::new(2, 0)))
+    );
+
+    // Toggle line comment on line 1 preserves indentation and reverses cleanly.
+    editor.set_cursor(1, 4);
+    editor.toggle_line_comment("//");
+    assert_eq!(editor.lines[1], "    // let x = 1;");
+    editor.toggle_line_comment("//");
+    assert_eq!(editor.lines[1], "    let x = 1;");
+
+    // Duplicate line and move up/down.
+    editor.duplicate_line();
+    assert_eq!(editor.lines.len(), 4);
+    assert_eq!(editor.lines[2], "    let x = 1;");
+    editor.move_lines_up();
+    assert_eq!(editor.cursor_row, 1);
+    editor.move_lines_down();
+    assert_eq!(editor.cursor_row, 2);
+
+    // Smart auto-closing pair, skip-over, and paired backspace.
+    editor.set_cursor(1, editor.lines[1].len());
+    editor.insert_char_smart('(');
+    assert!(editor.lines[1].ends_with("()"));
+    editor.backspace_smart();
+    assert!(!editor.lines[1].ends_with(')'));
+
+    fs::remove_file(path).unwrap();
+}
