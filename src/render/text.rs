@@ -161,9 +161,9 @@ pub struct TextPipeline {
     font_size: f32,
 }
 
-const MEASURE_CACHE_LIMIT: usize = 512;
-const LABEL_CACHE_LIMIT: usize = 512;
-const SWASH_RESET_INTERVAL: u32 = 256;
+const MEASURE_CACHE_LIMIT: usize = 256;
+const LABEL_CACHE_LIMIT: usize = 256;
+const SWASH_RESET_INTERVAL: u32 = 128;
 
 /// Basic shaping is cheaper and keeps the terminal grid aligned, but it
 /// deliberately skips font fallback. Any non-ASCII row may need a symbol,
@@ -270,6 +270,7 @@ impl TextPipeline {
             .fold(0.0, f32::max);
         if self.measure_cache.len() >= MEASURE_CACHE_LIMIT {
             self.measure_cache.clear();
+            self.measure_cache.shrink_to(MEASURE_CACHE_LIMIT / 2);
         }
         self.measure_cache.insert(
             hash,
@@ -299,7 +300,7 @@ impl TextPipeline {
         let metrics = {
             let mut shared = self.shared.borrow_mut();
             // Drop rasterized glyph bitmaps from the old DPI/font size so
-            // `swash_cache` never accumulates stale sizes across zoom/monitor changes.
+            // caches never accumulate stale sizes across zoom/monitor changes.
             shared.swash_cache = SwashCache::new();
             shared.swash_trims = 0;
             let family = shared.family.clone();
@@ -461,9 +462,11 @@ impl TextPipeline {
             ghost_layouts.push((left, top, width, ghost.color));
         }
 
-        if label_cache.len() >= LABEL_CACHE_LIMIT {
+        if label_cache.len() >= LABEL_CACHE_LIMIT || label_buffers.len() >= LABEL_CACHE_LIMIT {
             label_cache.clear();
             label_buffers.clear();
+            label_cache.shrink_to(LABEL_CACHE_LIMIT / 2);
+            label_buffers.shrink_to(LABEL_CACHE_LIMIT / 2);
         }
         let mut label_indices = Vec::with_capacity(scene.labels.len());
         for label in &scene.labels {
@@ -614,13 +617,33 @@ impl TextPipeline {
         if let Some(bundle) = shared.atlases.get_mut(&self.format) {
             bundle.atlas.trim();
         }
-        // Periodically reset `swash_cache` so unused Unicode/emoji bitmaps from
-        // long-running sessions do not grow CPU memory indefinitely.
+        // Periodically reset `swash_cache` so unused rasterized glyph bitmaps
+        // do not grow CPU RAM over long sessions.
         shared.swash_trims = shared.swash_trims.wrapping_add(1);
         if shared.swash_trims >= SWASH_RESET_INTERVAL {
             shared.swash_trims = 0;
             shared.swash_cache = SwashCache::new();
         }
+    }
+
+    /// Release disposable CPU/GPU text caches when a window becomes occluded
+    /// or hidden. Buffers are rebuilt transparently on the next visible frame.
+    pub fn release_idle_caches(&mut self) {
+        self.pane_buffers.clear();
+        self.pane_buffers.shrink_to_fit();
+        self.measure_cache.clear();
+        self.measure_cache.shrink_to_fit();
+        self.label_cache.clear();
+        self.label_cache.shrink_to_fit();
+        self.label_buffers.clear();
+        self.label_buffers.shrink_to_fit();
+
+        let mut shared = self.shared.borrow_mut();
+        if let Some(bundle) = shared.atlases.get_mut(&self.format) {
+            bundle.atlas.trim();
+        }
+        shared.swash_cache = SwashCache::new();
+        shared.swash_trims = 0;
     }
 }
 

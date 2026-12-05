@@ -101,6 +101,7 @@ pub fn index_path() -> Vec<String> {
     }
 
     commands.sort_unstable();
+    commands.shrink_to_fit();
     commands
 }
 

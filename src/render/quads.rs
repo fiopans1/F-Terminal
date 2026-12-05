@@ -75,6 +75,8 @@ struct Globals {
 }
 
 const CAPACITY: usize = 1024;
+const SHRINK_THRESHOLD: usize = CAPACITY * 4;
+const SHRINK_IDLE_FRAMES: u32 = 64;
 
 /// Instanced colored-rectangle renderer used for cell backgrounds, cursor,
 /// selection and (later) the tab bar and split dividers.
@@ -86,6 +88,7 @@ pub struct QuadRenderer {
     vertex_buffer: wgpu::Buffer,
     capacity: usize,
     count: u32,
+    low_usage_frames: u32,
 }
 
 impl QuadRenderer {
@@ -189,6 +192,7 @@ impl QuadRenderer {
             vertex_buffer,
             capacity: CAPACITY,
             count: 0,
+            low_usage_frames: 0,
         }
     }
 
@@ -227,6 +231,20 @@ impl QuadRenderer {
             let capacity = self.instances.len().next_power_of_two();
             self.vertex_buffer = create_instance_buffer(device, capacity);
             self.capacity = capacity;
+            self.low_usage_frames = 0;
+        } else if self.capacity > SHRINK_THRESHOLD && self.instances.len() < self.capacity / 4 {
+            self.low_usage_frames = self.low_usage_frames.saturating_add(1);
+            if self.low_usage_frames >= SHRINK_IDLE_FRAMES {
+                let target = self.instances.len().next_power_of_two().max(CAPACITY);
+                if target < self.capacity {
+                    self.vertex_buffer = create_instance_buffer(device, target);
+                    self.capacity = target;
+                    self.instances.shrink_to(target);
+                }
+                self.low_usage_frames = 0;
+            }
+        } else {
+            self.low_usage_frames = 0;
         }
 
         queue.write_buffer(
@@ -245,6 +263,20 @@ impl QuadRenderer {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.draw(0..6, 0..self.count);
+    }
+
+    /// Release oversized GPU/CPU instance buffers when the window is idle/hidden.
+    pub fn shrink_to_base(&mut self, device: &wgpu::Device) {
+        self.instances.clear();
+        self.count = 0;
+        self.low_usage_frames = 0;
+        if self.capacity > CAPACITY {
+            self.vertex_buffer = create_instance_buffer(device, CAPACITY);
+            self.capacity = CAPACITY;
+        }
+        if self.instances.capacity() > CAPACITY {
+            self.instances.shrink_to(CAPACITY);
+        }
     }
 }
 

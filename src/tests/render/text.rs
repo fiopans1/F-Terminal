@@ -534,3 +534,56 @@ fn shared_text_atlas_survives_alternating_window_renders() {
         90
     )));
 }
+
+#[test]
+fn release_idle_caches_drops_buffers_and_rebuilds_cleanly() {
+    let (device, queue) = test_device();
+    let config = Config::default();
+    let theme = Theme::foundry();
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let mut pipeline = TextPipeline::new_isolated(&device, &queue, format, 1.0, &config);
+
+    let frame = test_frame("memory test", &theme);
+    let scene = Scene {
+        panes: vec![PaneLayer {
+            id: 1,
+            content: Rect::new(4.0, 4.0, 180.0, 60.0),
+            frame: &frame,
+            dirty: true,
+            dirty_rows: None,
+            scroll_shift: 0,
+            ghost: None,
+            text_occlusion: None,
+            dimmed: false,
+        }],
+        labels: vec![Label {
+            text: "Idle label".into(),
+            x: 8.0,
+            y: 32.0,
+            width: 180.0,
+            font_size: 13.0,
+            color: theme.foreground,
+            bold: false,
+        }],
+        quads: Vec::new(),
+    };
+    let target = Target {
+        width: 200,
+        height: 60,
+        format,
+    };
+
+    let before = render_pipeline(&mut pipeline, &device, &queue, &scene, &theme, target);
+    assert!(has_ink(&read_texture(&device, &queue, &before, 200, 60)));
+    assert!(!pipeline.pane_buffers.is_empty());
+    assert!(!pipeline.label_buffers.is_empty());
+
+    pipeline.release_idle_caches();
+    assert!(pipeline.pane_buffers.is_empty());
+    assert!(pipeline.label_buffers.is_empty());
+    assert!(pipeline.label_cache.is_empty());
+    assert!(pipeline.measure_cache.is_empty());
+
+    let after = render_pipeline(&mut pipeline, &device, &queue, &scene, &theme, target);
+    assert!(has_ink(&read_texture(&device, &queue, &after, 200, 60)));
+}

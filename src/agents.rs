@@ -548,13 +548,14 @@ fn scan(
     system: &mut System,
     request: &AgentWatchRequest,
 ) -> (Vec<DetectedAgent>, Vec<DetectedAgent>) {
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::OnlyIfNotSet)
-            .with_exe(UpdateKind::OnlyIfNotSet),
-    );
+    if !request.include_external && request.roots.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Pass 1: fetch lightweight process topology (PID, parent, name) without
+    // allocating full command lines or executable paths for hundreds of
+    // unrelated OS processes.
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
 
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (pid, process) in system.processes() {
@@ -571,6 +572,47 @@ fn scan(
         .iter()
         .map(|(pane, pid)| (*pid, *pane))
         .collect();
+
+    // Collect only the PIDs whose `cmd`/`exe` could matter: all descendants of
+    // F-Terminal panes plus (only when listing external agents) processes whose
+    // name matches a known agent binary or interpreter wrapper.
+    let mut inspect_pids: Vec<Pid> = Vec::new();
+    let mut inspect_seen: HashSet<u32> = HashSet::new();
+    for &root in roots.keys() {
+        let mut stack = vec![root];
+        while let Some(pid) = stack.pop() {
+            if !inspect_seen.insert(pid) {
+                continue;
+            }
+            inspect_pids.push(Pid::from_u32(pid));
+            if let Some(kids) = children.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+    }
+    if request.include_external {
+        for (pid, process) in system.processes() {
+            let pid_u32 = pid.as_u32();
+            if inspect_seen.contains(&pid_u32) {
+                continue;
+            }
+            let name = process.name().to_string_lossy().to_ascii_lowercase();
+            if kind_from_binary(&name).is_some() || is_wrapper_name(&name) {
+                inspect_seen.insert(pid_u32);
+                inspect_pids.push(*pid);
+            }
+        }
+    }
+
+    if !inspect_pids.is_empty() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&inspect_pids),
+            false,
+            ProcessRefreshKind::nothing()
+                .with_cmd(UpdateKind::OnlyIfNotSet)
+                .with_exe(UpdateKind::OnlyIfNotSet),
+        );
+    }
 
     let mut panes = Vec::new();
     let mut inside: HashSet<u32> = HashSet::new();
@@ -609,7 +651,7 @@ fn scan(
     if request.include_external {
         for (pid, process) in system.processes() {
             let pid = pid.as_u32();
-            if inside.contains(&pid) || roots.contains_key(&pid) {
+            if inside.contains(&pid) || roots.contains_key(&pid) || !inspect_seen.contains(&pid) {
                 continue;
             }
             if let Some(kind) = detect_process(process, false) {

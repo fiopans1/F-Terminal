@@ -1239,6 +1239,9 @@ impl IdeWindow {
                 self.relayout(config);
                 self.window.request_redraw();
             }
+            WindowEvent::Occluded(true) => {
+                self.renderer.release_idle_caches();
+            }
             WindowEvent::Occluded(false) => {
                 self.window.request_redraw();
             }
@@ -5008,8 +5011,8 @@ impl IdeWindow {
                         &mut quads,
                         track,
                         self.project_search_scroll,
-                        self.layout.search_result_hits.len(),
                         self.project_search_results.len(),
+                        self.layout.search_result_hits.len(),
                         theme,
                         scale,
                     );
@@ -5118,8 +5121,8 @@ impl IdeWindow {
                             &mut quads,
                             track,
                             self.changes_scroll,
-                            self.layout.change_rows.len(),
                             detail.files.len(),
+                            self.layout.change_rows.len(),
                             theme,
                             scale,
                         );
@@ -5555,8 +5558,8 @@ impl IdeWindow {
                             &mut quads,
                             track,
                             editor.scroll_row,
-                            body_frame.rows.len(),
                             editor.lines.len(),
+                            body_frame.rows.len(),
                             theme,
                             scale,
                         );
@@ -5633,8 +5636,8 @@ impl IdeWindow {
                                 &mut quads,
                                 track,
                                 self.diff_scroll_row,
-                                frame.rows.len(),
                                 file.lines.len(),
+                                frame.rows.len(),
                                 theme,
                                 scale,
                             );
@@ -5840,9 +5843,17 @@ impl IdeWindow {
         }
         let Scene {
             panes: _,
-            labels,
-            quads,
+            mut labels,
+            mut quads,
         } = scene;
+        if labels.capacity() > 2048 {
+            labels.clear();
+            labels.shrink_to(512);
+        }
+        if quads.capacity() > 8192 {
+            quads.clear();
+            quads.shrink_to(2048);
+        }
         self.label_scratch = labels;
         self.quad_scratch = quads;
     }

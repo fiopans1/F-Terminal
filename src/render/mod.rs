@@ -66,7 +66,10 @@ async fn create_gpu(
         .context("no compatible GPU adapter found")?;
 
     let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor::default())
+        .request_device(&wgpu::DeviceDescriptor {
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        })
         .await
         .context("failed to create the wgpu device")?;
 
@@ -222,7 +225,7 @@ impl Renderer {
             present_mode,
             alpha_mode: capabilities.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(gpu.device.as_ref(), &surface_config);
@@ -310,6 +313,12 @@ impl Renderer {
     /// Recompute the terminal cell metrics after `font_size` changes.
     pub fn refresh_font_metrics(&mut self, config: &Config) {
         self.text.set_scale_factor(self.scale_factor, config);
+    }
+
+    /// Release disposable CPU/GPU scratch caches while the window is hidden or occluded.
+    pub fn release_idle_caches(&mut self) {
+        self.text.release_idle_caches();
+        self.quads.shrink_to_base(self.gpu.device.as_ref());
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {

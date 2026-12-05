@@ -322,6 +322,7 @@ impl GitWindow {
                 self.renderer.set_scale_factor(scale_factor, config);
                 self.window.request_redraw();
             }
+            WindowEvent::Occluded(true) => self.renderer.release_idle_caches(),
             WindowEvent::Occluded(false) => self.window.request_redraw(),
             WindowEvent::RedrawRequested => self.draw(config),
             WindowEvent::ModifiersChanged(modifiers) => {
