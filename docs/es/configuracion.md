@@ -17,12 +17,13 @@ macOS, `$XDG_CACHE_HOME/f-terminal` o `~/.cache/f-terminal` en Linux,
 `%LOCALAPPDATA%\f-terminal\cache` en Windows); `F_TERMINAL_CACHE_DIR` permite
 cambiarlo.
 
-`Cmd+Shift+P` / `Ctrl+Shift+P` abre el `config.toml` en el editor integrado. Los
-cambios se aplican en caliente en cuanto se guarda el fichero: tema, tamaños de
-letra, márgenes, scrollback, perfil de shell por defecto, agentes y el resto de
-opciones de comportamiento. Los cambios estructurales —`font_family` y
-`render.mode`— siguen necesitando reiniciar la app; el resto se aplica sin
-perder las sesiones abiertas.
+`Cmd+,` / `Ctrl+,` abre el `config.toml` en el editor integrado (también accesible
+desde la Paleta de Comandos con `Cmd+Shift+P` / `Ctrl+Shift+P`, que además incluye
+selector de temas con vista previa en vivo). Los cambios se aplican en caliente en
+cuanto se guarda el fichero: tema, tamaños de letra, márgenes, scrollback, perfil
+de shell por defecto, agentes y el resto de opciones de comportamiento. Los cambios
+estructurales —`font_family` y `render.mode`— siguen necesitando reiniciar la app;
+el resto se aplica sin perder las sesiones abiertas.
 
 Si el TOML no se puede leer o parsear durante una recarga, se conserva la
 configuración anterior (no se restablecen los valores por defecto) y se escribe

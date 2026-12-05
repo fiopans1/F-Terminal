@@ -23,7 +23,8 @@
 | Open Git manager | `Cmd+Shift+M` |
 | Open Agents | `Cmd+Shift+A` |
 | Open Agent IDE window | `Cmd+Shift+I` |
-| Open settings (`config.toml`) | `Cmd+Shift+P` |
+| Open Command Palette & live theme switcher | `Cmd+Shift+P` |
+| Open settings (`config.toml`) | `Cmd+,` |
 | Open system file explorer | `Cmd+Shift+O` |
 | Save in the editor | `Cmd+S` |
 | Close editor | `Esc` or `Cmd+W` |
@@ -53,7 +54,8 @@
 | Open Git manager | `Ctrl+Shift+M` |
 | Open Agents | `Ctrl+Shift+A` |
 | Open Agent IDE window | `Ctrl+Shift+I` |
-| Open settings (`config.toml`) | `Ctrl+Shift+P` |
+| Open Command Palette & live theme switcher | `Ctrl+Shift+P` |
+| Open settings (`config.toml`) | `Ctrl+,` |
 | Open system file explorer | `Ctrl+Shift+O` |
 | Save in the editor | `Ctrl+S` |
 | Close editor | `Esc` or `Ctrl+W` |
@@ -158,10 +160,18 @@ Linux/Windows.
 
 | Action | macOS | Linux / Windows |
 |---|---|---|
+| Quick Open (fuzzy file finder or `:line`) | `Cmd+P` | `Ctrl+P` |
+| Go to line | `Ctrl+G` | `Ctrl+G` |
+| Find in current file | `Cmd+F` | `Ctrl+F` |
+| Find in project | `Cmd+Shift+F` | `Ctrl+Shift+F` |
 | New agent session | `Cmd+Shift+N` | `Ctrl+Shift+N` |
+| Toggle / focus split agent terminal | `Cmd+Shift+J` | `Ctrl+Shift+J` |
 | Switch to tab 1–9 | `Cmd+1..9` | `Ctrl+1..9` |
 | Previous / next tab | `Cmd+Shift+[` / `]` | `Ctrl+Shift+[` / `]` |
 | Toggle right inspector panel | `Cmd+B` | `Ctrl+Shift+B` |
+| Toggle line / selection comment | `Cmd+/` | `Ctrl+/` |
+| Duplicate line or selection | `Cmd+Shift+D` | `Ctrl+Shift+D` |
+| Move line(s) up / down | `Alt+↑` / `Alt+↓` | `Alt+↑` / `Alt+↓` |
 | Save file in editor | `Cmd+S` | `Ctrl+S` |
 | Close active tab (or window if none left) | `Cmd+W` | `Ctrl+Shift+W` (`Ctrl+W` in editor) |
 

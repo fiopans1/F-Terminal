@@ -16,12 +16,31 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
   Qwen, Crush y Amp, además de presets personalizados en `[agents.presets.*]`),
   modo carpeta directa o **Git worktree aislado** opcional (`[agents].worktree_dir`,
   `branch_prefix`, `worktree_setup_command`), barra superior de pestañas
-  cerrables (ocultando agentes sin matar su PTY en segundo plano), editor central
-  con resaltado de sintaxis, números de línea y barra breadcrumb, paneles
-  laterales redimensionables con árbol de archivos, cambios con estadísticas
-  `+add/-del`, diff integrado con comentarios al agente, commit/merge (`Merge`,
-  `Squash`, `Rebase & FF`) y creación de Pull Requests / Merge Requests en
-  GitHub y GitLab en un clic.
+  desplazable horizontalmente y cerrable (ocultando agentes sin matar su PTY en
+  segundo plano), **Quick Open** (`Cmd/Ctrl+P`) con búsqueda difusa y `:línea`,
+  **Ir a línea** (`Ctrl+G`), **Buscar en archivo** (`Cmd/Ctrl+F`) y **Buscar en
+  proyecto** (`Cmd/Ctrl+Shift+F`), modal de confirmación ante cambios sin guardar,
+  recarga automática de archivos modificados en disco por agentes, creación de
+  archivos y carpetas (`+File`/`+Dir`) e insignias de estado Git en el árbol,
+  editor central con resaltado de sintaxis, guías de indentación, emparejado de
+  paréntesis/llaves, autocierre de pares, comentar/duplicar/mover líneas,
+  selección desde el margen de líneas y desplazamiento suave en ambos ejes, diff
+  interactivo con comentarios en cualquier línea y botón **Open File**,
+  commit/merge (`Merge`, `Squash`, `Rebase & FF`) y creación de Pull Requests /
+  Merge Requests en GitHub y GitLab en un clic.
+- **Paleta de Comandos y selector de temas en vivo** (`Cmd+Shift+P` en macOS;
+  `Ctrl+Shift+P` en Linux/Windows) en la ventana principal con vista previa
+  instantánea de los 10 temas integrados y persistencia automática en `config.toml`;
+  los ajustes directos pasan a `Cmd+,` / `Ctrl+,`.
+- **Experiencia de usuario renovada en la terminal principal**: atenuación sutil
+  de panes inactivos con cursor hueco en layouts divididos, divisores de split con
+  resaltado al pasar el cursor y cursores de redimensionado, barra de scrollback
+  interactiva con chip flotante `↓ N lines` para volver al final, barra de título
+  con accesos rápidos (`Cmd`, `Git`, `Review`, `Agents` con indicador de atención
+  e `IDE`), tarjetas redondeadas en la barra lateral con indicador de pestañas
+  fijadas y botón `×` solo al pasar el cursor, pie de pane interactivo con ruta
+  actual, estado Git y estado de agente en vivo, notificaciones *toast* unificadas
+  y pulso visual breve en `BEL`.
 - El editor integrado incluye un margen izquierdo con números de línea (con
   resaltado de la línea activa y selección de línea al hacer clic), selección de
   texto (ratón, doble/triple clic, `Shift+flechas`/`Home`/`End`/`PgUp`/`PgDn`,
@@ -72,6 +91,8 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 - El resaltado de Python cierra los comentarios `#` al final de cada línea, así
   que dejan de colorear el resto del archivo. `.py3`, `.pyw` y `.pyi` también
   usan la gramática de Python.
+- La barra de búsqueda del scrollback ahora ocluye correctamente el texto de la
+  terminal subyacente e incorpora botones interactivos de anterior, siguiente y cierre.
 - El texto de la terminal y el editor se actualiza al recuperarse de un
   fotograma omitido.
 
@@ -87,7 +108,13 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 - El explorador calcula una sola vez la clave de ordenación de cada entrada.
   Los panes en el mismo *worktree* comparten el cálculo del estado Git en
   cada sondeo.
-- Se reutilizan los búferes de salida del PTY durante ráfagas prolongadas.
+- Se reutilizan los búferes de salida del PTY durante ráfagas prolongadas y se
+  encogen tras picos de tráfico; las gramáticas de resaltado de sintaxis se
+  comparten a nivel de proceso (`OnceLock`), las cachés de medición y etiquetas
+  evitan asignaciones por búsqueda, la caché de bitmaps `swash` se acota
+  periódicamente, el modo Agent IDE usa renderizado incremental por filas y
+  scrollback reducido en pestañas ocultas, y el rastreador de procesos evita
+  re-leer líneas de comandos en cada ciclo.
 
 ## 0.0.5 - 2026-11-30
 

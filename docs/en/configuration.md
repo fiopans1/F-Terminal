@@ -17,11 +17,13 @@ font index is stored in the system cache directory
 `~/.cache/f-terminal` on Linux, `%LOCALAPPDATA%\f-terminal\cache` on Windows);
 `F_TERMINAL_CACHE_DIR` lets you change it.
 
-`Cmd+Shift+P` / `Ctrl+Shift+P` opens `config.toml` in the built-in editor.
-Changes are applied live as soon as the file is saved: theme, font sizes,
-margins, scrollback, default shell profile, agents and the rest of the behavior
-options. Structural changes —`font_family` and `render.mode`— still require
-restarting the app; everything else is applied without losing open sessions.
+`Cmd+,` / `Ctrl+,` opens `config.toml` in the built-in editor (also accessible
+from the Command Palette with `Cmd+Shift+P` / `Ctrl+Shift+P`, which includes a
+live-preview theme switcher). Changes are applied live as soon as the file is
+saved: theme, font sizes, margins, scrollback, default shell profile, agents and
+the rest of the behavior options. Structural changes —`font_family` and
+`render.mode`— still require restarting the app; everything else is applied
+without losing open sessions.
 
 If the TOML cannot be read or parsed during a reload, the previous
 configuration is kept (it does not reset to defaults) and a warning is written

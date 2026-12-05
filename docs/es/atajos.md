@@ -23,7 +23,8 @@
 | Abrir gestor Git | `Cmd+Shift+M` |
 | Abrir Agentes | `Cmd+Shift+A` |
 | Abrir ventana Agent IDE | `Cmd+Shift+I` |
-| Abrir ajustes (`config.toml`) | `Cmd+Shift+P` |
+| Abrir Paleta de Comandos y selector de temas | `Cmd+Shift+P` |
+| Abrir ajustes (`config.toml`) | `Cmd+,` |
 | Abrir explorador del sistema | `Cmd+Shift+O` |
 | Guardar en el editor | `Cmd+S` |
 | Cerrar editor | `Esc` o `Cmd+W` |
@@ -53,7 +54,8 @@
 | Abrir gestor Git | `Ctrl+Shift+M` |
 | Abrir Agentes | `Ctrl+Shift+A` |
 | Abrir ventana Agent IDE | `Ctrl+Shift+I` |
-| Abrir ajustes (`config.toml`) | `Ctrl+Shift+P` |
+| Abrir Paleta de Comandos y selector de temas | `Ctrl+Shift+P` |
+| Abrir ajustes (`config.toml`) | `Ctrl+,` |
 | Abrir explorador del sistema | `Ctrl+Shift+O` |
 | Guardar en el editor | `Ctrl+S` |
 | Cerrar editor | `Esc` o `Ctrl+W` |
@@ -158,10 +160,18 @@ maximizar el pane necesita el modificador de la aplicación:
 
 | Acción | macOS | Linux / Windows |
 |---|---|---|
+| Quick Open (abrir archivo por búsqueda difusa o `:línea`) | `Cmd+P` | `Ctrl+P` |
+| Ir a línea | `Ctrl+G` | `Ctrl+G` |
+| Buscar en el archivo activo | `Cmd+F` | `Ctrl+F` |
+| Buscar en todo el proyecto | `Cmd+Shift+F` | `Ctrl+Shift+F` |
 | Nueva sesión de agente | `Cmd+Shift+N` | `Ctrl+Shift+N` |
+| Mostrar / enfocar terminal dividida del agente | `Cmd+Shift+J` | `Ctrl+Shift+J` |
 | Cambiar a pestaña 1–9 | `Cmd+1..9` | `Ctrl+1..9` |
 | Pestaña anterior / siguiente | `Cmd+Shift+[` / `]` | `Ctrl+Shift+[` / `]` |
 | Mostrar/ocultar panel derecho | `Cmd+B` | `Ctrl+Shift+B` |
+| Comentar / descomentar línea o selección | `Cmd+/` | `Ctrl+/` |
+| Duplicar línea o selección | `Cmd+Shift+D` | `Ctrl+Shift+D` |
+| Mover línea(s) arriba / abajo | `Alt+↑` / `Alt+↓` | `Alt+↑` / `Alt+↓` |
 | Guardar archivo en el editor | `Cmd+S` | `Ctrl+S` |
 | Cerrar pestaña activa (o ventana si no hay pestañas) | `Cmd+W` | `Ctrl+Shift+W` (`Ctrl+W` en el editor) |
 
