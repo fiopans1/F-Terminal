@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
@@ -23,7 +23,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-use crate::agents::{self, AgentState};
+use crate::agents::{self, AgentState, InstalledAgent};
 use crate::config::Config;
 use crate::diff_view;
 use crate::editor::Editor;
@@ -40,7 +40,7 @@ use crate::render::quads::Quad;
 use crate::render::scene::{Label, PaneLayer, Scene};
 use crate::render::{CellMetrics, Renderer};
 use crate::review::{self, FileStatus, ReviewDetail, ReviewKind, ReviewSummary};
-use crate::shell::{ShellCatalog, TerminalProfile};
+use crate::shell::TerminalProfile;
 use crate::tasks::{AgentTask, TaskStatus};
 use crate::term::color::to_linear;
 use crate::term::frame::{Frame, push_frame_quads};
@@ -80,6 +80,14 @@ struct MouseGrab {
     pane: PaneId,
     buttons: Vec<MouseButton>,
     cell: (usize, usize),
+}
+
+struct IdeSpawnResult {
+    pane_id: PaneId,
+    grid: GridSize,
+    initial_command: Option<String>,
+    initial_prompt: Option<String>,
+    result: anyhow::Result<Session>,
 }
 
 enum IdeTab {
@@ -208,6 +216,10 @@ pub struct IdeWindow {
     proxy: EventLoopProxy<UserEvent>,
     shell_profile: TerminalProfile,
     highlight_tx: Option<Sender<IdeHighlightRequest>>,
+    spawn_tx: Sender<IdeSpawnResult>,
+    spawn_rx: Receiver<IdeSpawnResult>,
+    pending_spawns: HashSet<PaneId>,
+    installed_agents_cache: Option<Vec<InstalledAgent>>,
     modifiers: ModifiersState,
     window_focused: bool,
     focus_reported: Option<PaneId>,
@@ -255,28 +267,29 @@ impl IdeWindow {
         window: Arc<Window>,
         renderer: Renderer,
         initial_cwd: PathBuf,
-        config: &Config,
+        shell_profile: TerminalProfile,
+        _config: &Config,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
         window.set_ime_allowed(true);
-        let catalog = ShellCatalog::detect(config.shell.as_deref());
-        let shell_profile = catalog.default_profile().clone();
-        let highlight_tx = highlight::spawn_ide_worker(proxy.clone());
-
-        let mut ide = AgentIdeState::load();
-        ide.store.reconcile_worktrees();
+        let (spawn_tx, spawn_rx) = mpsc::channel();
+        let ide = AgentIdeState::load();
 
         let explorer_root = ide
             .active_task()
             .map(|t| t.worktree_path.clone())
             .unwrap_or_else(|| initial_cwd.clone());
 
-        let mut this = Self {
+        Self {
             window,
             renderer,
             proxy,
             shell_profile,
-            highlight_tx,
+            highlight_tx: None,
+            spawn_tx,
+            spawn_rx,
+            pending_spawns: HashSet::new(),
+            installed_agents_cache: None,
             modifiers: ModifiersState::empty(),
             window_focused: true,
             focus_reported: None,
@@ -317,9 +330,7 @@ impl IdeWindow {
             pty_scratch: Vec::new(),
             quad_scratch: Vec::new(),
             label_scratch: Vec::new(),
-        };
-        this.relayout(config);
-        this
+        }
     }
 
     pub fn window_id(&self) -> WindowId {
@@ -337,26 +348,109 @@ impl IdeWindow {
     pub fn apply_config(&mut self, config: &Config) {
         self.renderer.refresh_font_metrics(config);
         self.editor_cache = None;
+        self.installed_agents_cache = None;
         self.relayout(config);
         self.window.request_redraw();
     }
 
     pub fn reveal(&mut self, config: &Config) {
+        // Compute initial layout first so async PTY spawns get accurate cols/rows.
         self.relayout(config);
-        self.draw(config);
-        self.window.set_visible(true);
-        self.draw(config);
-        self.focus();
 
         if let Some(active_id) = self.ide.store.active_task_id.clone() {
             self.select_task(&active_id, config);
         } else {
             let root = self.active_cwd();
-            self.load_explorer_root(root.clone());
-            self.request_diff(root);
+            self.load_explorer_root(root);
         }
         self.update_title();
-        self.window.request_redraw();
+
+        // Only pre-paint while hidden on Windows to avoid its white-flash bug.
+        // On macOS, calling `nextDrawable` on a hidden `CAMetalLayer` can stall
+        // before the window is mapped.
+        #[cfg(windows)]
+        {
+            self.draw(config);
+            self.window.set_visible(true);
+            self.draw(config);
+        }
+        #[cfg(not(windows))]
+        {
+            self.window.set_visible(true);
+            let live_scale = self.window.scale_factor();
+            if (self.renderer.scale_factor() - live_scale).abs() > f64::EPSILON {
+                self.renderer.set_scale_factor(live_scale, config);
+                self.renderer.resize(self.window.inner_size());
+                self.relayout(config);
+            }
+            self.draw(config);
+        }
+        self.focus();
+    }
+
+    fn save_store_async(&self) {
+        let store = self.ide.store.clone();
+        let _ = std::thread::Builder::new()
+            .name("ide-save-tasks".into())
+            .spawn(move || {
+                if let Err(error) = store.save() {
+                    log::warn!("failed to save Agent IDE tasks: {error:#}");
+                }
+            });
+    }
+
+    pub fn drain_pty_spawns(&mut self, config: &Config) {
+        let mut changed = false;
+        while let Ok(spawned) = self.spawn_rx.try_recv() {
+            let pane_id = spawned.pane_id;
+            let still_wanted = self.pending_spawns.remove(&pane_id);
+            if !still_wanted {
+                continue;
+            }
+            match spawned.result {
+                Ok(mut session) => {
+                    let _ = session.start_reader();
+                    if let Some(cmd) = spawned.initial_command
+                        && !cmd.trim().is_empty()
+                    {
+                        let line = format!("{}\r", cmd.trim());
+                        session.write(line.as_bytes());
+                    }
+                    if let Some(prompt) = spawned.initial_prompt
+                        && !prompt.trim().is_empty()
+                    {
+                        let line = format!("{}\n", prompt.trim());
+                        session.write(line.as_bytes());
+                    }
+                    let terminal = Terminal::new(
+                        spawned.grid,
+                        EventProxy::new(pane_id, self.proxy.clone()),
+                        config.scrollback_lines,
+                    );
+                    self.terminals.insert(
+                        pane_id,
+                        IdeTerminal {
+                            terminal,
+                            session,
+                            grid: spawned.grid,
+                            dirty: true,
+                            frame: None,
+                        },
+                    );
+                    changed = true;
+                }
+                Err(error) => {
+                    self.ide
+                        .set_notice(format!("Failed to spawn terminal: {error:#}"), true);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.relayout(config);
+            self.sync_terminal_focus();
+            self.window.request_redraw();
+        }
     }
 
     fn update_title(&self) {
@@ -496,14 +590,8 @@ impl IdeWindow {
                 let prompt = task.prompt.clone();
                 let wt = task.worktree_path.clone();
                 let cmd = config.agents.launch_command(&kind);
-                if let Some(pane_id) = self.spawn_pty_pane(&wt, cmd.as_deref(), config) {
+                if let Some(pane_id) = self.spawn_pty_pane(&wt, cmd.as_deref(), prompt.as_deref()) {
                     task.pane_id = Some(pane_id);
-                    if let Some(p) = prompt
-                        && let Some(term) = self.terminals.get(&pane_id)
-                    {
-                        let line = format!("{p}\n");
-                        term.session.write(line.as_bytes());
-                    }
                     let task_id = task.id.clone();
                     self.tabs.push(IdeTab::Agent {
                         task_id,
@@ -514,9 +602,9 @@ impl IdeWindow {
                     self.focus_split_agent = false;
                 }
                 self.ide.store.insert(task);
-                let _ = self.ide.store.save();
+                self.save_store_async();
                 self.load_explorer_root(wt.clone());
-                self.request_diff(wt);
+                self.maybe_request_diff(wt);
                 self.ide
                     .set_notice(format!("Session '{title}' ready"), false);
             }
@@ -539,7 +627,7 @@ impl IdeWindow {
         match result {
             Ok(msg) => {
                 self.ide.store.remove(task_id);
-                let _ = self.ide.store.save();
+                self.save_store_async();
                 self.ide.set_notice(msg, false);
             }
             Err(error) => {
@@ -564,7 +652,7 @@ impl IdeWindow {
                     task.status = TaskStatus::Merged;
                     task.updated_at = crate::tasks::unix_now_secs();
                 }
-                let _ = self.ide.store.save();
+                self.save_store_async();
                 self.ide.set_notice(msg, false);
             }
             Err(error) => {
@@ -582,7 +670,7 @@ impl IdeWindow {
                     task.status = TaskStatus::ReadyForReview;
                     task.updated_at = crate::tasks::unix_now_secs();
                 }
-                let _ = self.ide.store.save();
+                self.save_store_async();
                 self.ide.set_notice(msg, false);
                 let cwd = self.active_cwd();
                 self.request_diff(cwd);
@@ -608,7 +696,7 @@ impl IdeWindow {
                     task.pr_url = Some(url.clone());
                     task.updated_at = crate::tasks::unix_now_secs();
                 }
-                let _ = self.ide.store.save();
+                self.save_store_async();
                 self.ide
                     .set_notice(format!("Created {} · {}", change.id_label(), url), false);
             }
@@ -634,6 +722,9 @@ impl IdeWindow {
                 self.renderer.set_scale_factor(scale_factor, config);
                 self.editor_cache = None;
                 self.relayout(config);
+                self.window.request_redraw();
+            }
+            WindowEvent::Occluded(false) => {
                 self.window.request_redraw();
             }
             WindowEvent::Focused(focused) => {
@@ -879,11 +970,17 @@ impl IdeWindow {
         }
     }
 
-    fn request_editor_highlight(&self, path: &Path, editor: &Editor) {
-        let Some(tx) = &self.highlight_tx else {
-            return;
-        };
-        let _ = tx.send(IdeHighlightRequest {
+    fn send_highlight_request(&mut self, request: IdeHighlightRequest) {
+        if self.highlight_tx.is_none() {
+            self.highlight_tx = highlight::spawn_ide_worker(self.proxy.clone());
+        }
+        if let Some(tx) = &self.highlight_tx {
+            let _ = tx.send(request);
+        }
+    }
+
+    fn request_editor_highlight(&mut self, path: &Path, editor: &Editor) {
+        self.send_highlight_request(IdeHighlightRequest {
             path: path.to_path_buf(),
             revision: editor.revision,
             lines: editor.lines.clone(),
@@ -894,7 +991,7 @@ impl IdeWindow {
         &mut self,
         cwd: &Path,
         initial_command: Option<&str>,
-        config: &Config,
+        initial_prompt: Option<&str>,
     ) -> Option<PaneId> {
         if !cwd.is_dir() {
             self.ide
@@ -905,53 +1002,39 @@ impl IdeWindow {
         self.next_pane_id += 1;
 
         let metrics = self.renderer.cell_metrics();
-        let area = if self.layout.center.width > 10.0 {
+        let area = if self.layout.center_body.width > 10.0 {
+            self.layout.center_body
+        } else if self.layout.center.width > 10.0 {
             self.layout.center
         } else {
             Rect::new(0.0, 0.0, 900.0, 600.0)
         };
         let cols = (area.width / metrics.width).floor().max(20.0) as usize;
         let rows = (area.height / metrics.height).floor().max(10.0) as usize;
-
-        let mut session = match Session::spawn(
-            pane_id,
-            rows,
-            cols,
-            self.proxy.clone(),
-            &self.shell_profile,
-            cwd,
-        ) {
-            Ok(session) => session,
-            Err(error) => {
-                self.ide
-                    .set_notice(format!("Failed to spawn terminal: {error:#}"), true);
-                return None;
-            }
-        };
-        let _ = session.start_reader();
-        if let Some(cmd) = initial_command
-            && !cmd.trim().is_empty()
-        {
-            let line = format!("{}\r", cmd.trim());
-            session.write(line.as_bytes());
-        }
-
         let grid = GridSize { cols, lines: rows };
-        let terminal = Terminal::new(
-            grid,
-            EventProxy::new(pane_id, self.proxy.clone()),
-            config.scrollback_lines,
-        );
-        self.terminals.insert(
-            pane_id,
-            IdeTerminal {
-                terminal,
-                session,
-                grid,
-                dirty: true,
-                frame: None,
-            },
-        );
+
+        self.pending_spawns.insert(pane_id);
+        let tx = self.spawn_tx.clone();
+        let proxy = self.proxy.clone();
+        let profile = self.shell_profile.clone();
+        let cwd_buf = cwd.to_path_buf();
+        let cmd_owned = initial_command.map(ToOwned::to_owned);
+        let prompt_owned = initial_prompt.map(ToOwned::to_owned);
+
+        let _ = std::thread::Builder::new()
+            .name(format!("ide-pty-spawn-{}", pane_id.0))
+            .spawn(move || {
+                let result = Session::spawn(pane_id, rows, cols, proxy.clone(), &profile, &cwd_buf);
+                let _ = tx.send(IdeSpawnResult {
+                    pane_id,
+                    grid,
+                    initial_command: cmd_owned,
+                    initial_prompt: prompt_owned,
+                    result,
+                });
+                let _ = proxy.send_event(UserEvent::IdePtySpawnReady);
+            });
+
         Some(pane_id)
     }
 
@@ -959,8 +1042,10 @@ impl IdeWindow {
         let Some(task) = self.ide.store.get(task_id).cloned() else {
             return;
         };
-        self.ide.store.active_task_id = Some(task.id.clone());
-        let _ = self.ide.store.save();
+        if self.ide.store.active_task_id.as_deref() != Some(task.id.as_str()) {
+            self.ide.store.active_task_id = Some(task.id.clone());
+            self.save_store_async();
+        }
 
         if let Some(idx) = self
             .tabs
@@ -969,7 +1054,7 @@ impl IdeWindow {
         {
             self.active_tab = idx;
         } else if let Some(pane_id) = task.pane_id
-            && self.terminals.contains_key(&pane_id)
+            && (self.terminals.contains_key(&pane_id) || self.pending_spawns.contains(&pane_id))
         {
             self.tabs.push(IdeTab::Agent {
                 task_id: task.id.clone(),
@@ -980,8 +1065,7 @@ impl IdeWindow {
         } else {
             let kind = task.kind();
             let cmd = config.agents.launch_command(&kind);
-            if let Some(pane_id) = self.spawn_pty_pane(&task.worktree_path, cmd.as_deref(), config)
-            {
+            if let Some(pane_id) = self.spawn_pty_pane(&task.worktree_path, cmd.as_deref(), None) {
                 if let Some(stored) = self.ide.store.get_mut(task_id) {
                     stored.pane_id = Some(pane_id);
                 }
@@ -995,7 +1079,7 @@ impl IdeWindow {
         }
 
         self.load_explorer_root(task.worktree_path.clone());
-        self.request_diff(task.worktree_path);
+        self.maybe_request_diff(task.worktree_path);
         self.update_title();
         self.relayout(config);
         self.window.request_redraw();
@@ -1054,7 +1138,7 @@ impl IdeWindow {
     fn open_shell_tab(&mut self, config: &Config) {
         let cwd = self.active_cwd();
         let task_id = self.ide.store.active_task_id.clone().unwrap_or_default();
-        if let Some(pane_id) = self.spawn_pty_pane(&cwd, None, config) {
+        if let Some(pane_id) = self.spawn_pty_pane(&cwd, None, None) {
             let count = self
                 .tabs
                 .iter()
@@ -1096,6 +1180,7 @@ impl IdeWindow {
     }
 
     fn remove_terminal(&mut self, pane_id: PaneId) {
+        self.pending_spawns.remove(&pane_id);
         self.terminals.remove(&pane_id);
         self.scroll_accumulators.remove(&pane_id);
         if self.mouse_grab.as_ref().is_some_and(|g| g.pane == pane_id) {
@@ -1141,6 +1226,17 @@ impl IdeWindow {
                     error,
                 });
             });
+    }
+
+    fn maybe_request_diff(&mut self, cwd: PathBuf) {
+        let wants_diff = (self.ide.right_panel_open && self.ide.right_tab == IdeRightTab::Changes)
+            || matches!(self.tabs.get(self.active_tab), Some(IdeTab::Diff));
+        if wants_diff {
+            self.request_diff(cwd);
+        } else {
+            self.diff_detail = None;
+            self.diff_loading = false;
+        }
     }
 
     fn request_diff(&mut self, cwd: PathBuf) {
@@ -2315,10 +2411,18 @@ impl IdeWindow {
             self.tabs.get(self.active_tab),
             Some(IdeTab::Editor { editor, .. }) if editor.dirty
         );
-        if let Some(IdeTab::Editor { path, editor }) = self.tabs.get(self.active_tab)
-            && editor.highlight_dirty
-        {
-            self.request_editor_highlight(path, editor);
+        let highlight_req = match self.tabs.get(self.active_tab) {
+            Some(IdeTab::Editor { path, editor }) if editor.highlight_dirty => {
+                Some(IdeHighlightRequest {
+                    path: path.clone(),
+                    revision: editor.revision,
+                    lines: editor.lines.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(req) = highlight_req {
+            self.send_highlight_request(req);
         }
         if had_save != now_dirty {
             self.update_title();
@@ -2385,6 +2489,9 @@ impl IdeWindow {
             Some(IdeTab::Editor { path, editor }) => {
                 editor.insert_str(text);
                 if editor.highlight_dirty {
+                    if self.highlight_tx.is_none() {
+                        self.highlight_tx = highlight::spawn_ide_worker(self.proxy.clone());
+                    }
                     let path = path.clone();
                     let rev = editor.revision;
                     let lines = editor.lines.clone();
@@ -2480,10 +2587,13 @@ impl IdeWindow {
             }
             IdeAction::OpenNewTask => {
                 let cwd = self.active_cwd();
-                let git_branch = crate::git::repository_root(&cwd).ok().map(|root| {
-                    git_worktree::current_branch(&root).unwrap_or_else(|_| "main".into())
-                });
-                let available = agents::discover_installed_agents(&config.agents.presets);
+                let git_branch = fast_git_branch(&cwd);
+                let available = self
+                    .installed_agents_cache
+                    .get_or_insert_with(|| {
+                        agents::discover_installed_agents(&config.agents.presets)
+                    })
+                    .clone();
                 self.ide.new_task.open_for(
                     cwd,
                     git_branch,
@@ -3252,8 +3362,9 @@ impl IdeWindow {
         } else {
             let body = self.layout.center_body;
             match self.tabs.get(self.active_tab) {
-                Some(IdeTab::Agent { pane_id, .. } | IdeTab::Shell { pane_id, .. }) => {
+                Some(tab @ (IdeTab::Agent { pane_id, .. } | IdeTab::Shell { pane_id, .. })) => {
                     let pid = *pane_id;
+                    let tab_label = tab.label();
                     if let Some(term) = self.terminals.get_mut(&pid) {
                         let dirty = term.dirty || term.frame.is_none();
                         let frame = if dirty {
@@ -3274,6 +3385,16 @@ impl IdeWindow {
                             scale,
                         );
                         owned_frames.push((pid.0, content, frame, dirty));
+                    } else if self.pending_spawns.contains(&pid) {
+                        labels.push(Label {
+                            text: format!("Starting {tab_label}…"),
+                            x: body.x + ui::px(20.0, scale),
+                            y: body.y + ui::px(20.0, scale),
+                            width: (body.width - ui::px(40.0, scale)).max(1.0),
+                            font_size: tokens.body,
+                            color: theme.sidebar_text_dim,
+                            bold: false,
+                        });
                     }
                 }
                 Some(IdeTab::Editor { editor, .. }) => {
@@ -3563,6 +3684,36 @@ fn pixel_to_terminal_cell(
     let col = ((local_x / metrics.width).floor() as usize).min(grid.cols - 1);
     let row = ((local_y / metrics.height).floor() as usize).min(grid.lines - 1);
     Some((col, row))
+}
+
+fn fast_git_branch(cwd: &Path) -> Option<String> {
+    for dir in cwd.ancestors() {
+        let dot_git = dir.join(".git");
+        let head_path = if dot_git.is_dir() {
+            dot_git.join("HEAD")
+        } else if dot_git.is_file() {
+            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let raw = text.trim().strip_prefix("gitdir:")?.trim();
+            let gitdir = if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                dir.join(raw)
+            };
+            gitdir.join("HEAD")
+        } else {
+            continue;
+        };
+        let head = std::fs::read_to_string(head_path).ok()?;
+        let head = head.trim();
+        if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+            return Some(branch.to_owned());
+        }
+        if head.len() >= 7 {
+            return Some(head[..7].to_owned());
+        }
+        return (!head.is_empty()).then(|| head.to_owned());
+    }
+    None
 }
 
 #[cfg(test)]

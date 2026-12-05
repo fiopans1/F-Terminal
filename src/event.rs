@@ -59,6 +59,8 @@ pub enum UserEvent {
     OpenAgentMode,
     /// Open the dedicated Agent IDE window (Orca-style).
     OpenAgentIde { cwd: PathBuf },
+    /// A background PTY spawn for the Agent IDE window finished.
+    IdePtySpawnReady,
     /// Directory scan completed for the Agent IDE file explorer.
     IdeExplorerLoaded {
         root: PathBuf,

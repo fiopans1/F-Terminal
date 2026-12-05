@@ -349,6 +349,7 @@ impl App {
             return;
         }
 
+        let started = Instant::now();
         let attributes = Window::default_attributes()
             .with_title("Agent IDE — F-Terminal")
             .with_inner_size(LogicalSize::new(1340.0, 820.0))
@@ -363,18 +364,49 @@ impl App {
                 return;
             }
         };
+        let win_ms = started.elapsed();
 
+        let render_started = Instant::now();
         let Some(renderer) = self.create_secondary_renderer(&window, event_loop, "agent ide")
         else {
             return;
         };
+        let render_ms = render_started.elapsed();
 
-        let ide = IdeWindow::new(window, renderer, cwd, &self.config, self.proxy.clone());
-        log::info!("opened Agent IDE window");
+        let shell_profile = self
+            .window
+            .as_ref()
+            .map(|state| state.shells.default_profile().clone())
+            .unwrap_or_else(|| {
+                ShellCatalog::detect(self.config.shell.as_deref())
+                    .default_profile()
+                    .clone()
+            });
+
+        let state_started = Instant::now();
+        let ide = IdeWindow::new(
+            window,
+            renderer,
+            cwd,
+            shell_profile,
+            &self.config,
+            self.proxy.clone(),
+        );
+        let state_ms = state_started.elapsed();
+
         self.ide = Some(ide);
+        let reveal_started = Instant::now();
         if let Some(ide) = &mut self.ide {
             ide.reveal(&self.config);
         }
+        log::info!(
+            "opened Agent IDE window in {:?} (window {:?}, renderer {:?}, state {:?}, reveal {:?})",
+            started.elapsed(),
+            win_ms,
+            render_ms,
+            state_ms,
+            reveal_started.elapsed(),
+        );
     }
 
     fn focus_agent_pane(&mut self, pane: PaneId) {
@@ -579,6 +611,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::OpenAgentIde { cwd } => {
                 self.open_ide_window(event_loop, cwd);
+                return;
+            }
+            UserEvent::IdePtySpawnReady => {
+                if let Some(ide) = &mut self.ide {
+                    ide.drain_pty_spawns(&self.config);
+                }
                 return;
             }
             UserEvent::PtyReady { pane } if pane.0 >= IDE_PANE_BASE => {
@@ -1047,6 +1085,7 @@ impl ApplicationHandler<UserEvent> for App {
             | UserEvent::GitOperationFinished { .. }
             | UserEvent::OpenAgentMode
             | UserEvent::OpenAgentIde { .. }
+            | UserEvent::IdePtySpawnReady
             | UserEvent::IdeExplorerLoaded { .. }
             | UserEvent::IdeDiffLoaded { .. }
             | UserEvent::IdeHighlight { .. }
@@ -4147,7 +4186,6 @@ impl WindowState {
                 let _ = self.proxy.send_event(UserEvent::OpenAgentMode);
             }
             menu::Action::AgentIdeMode => {
-                self.refresh_cwds(config);
                 let _ = self.proxy.send_event(UserEvent::OpenAgentIde {
                     cwd: self.focused_cwd(),
                 });
@@ -8449,7 +8487,6 @@ impl WindowState {
                 true
             }
             KeyCode::KeyI if shift => {
-                self.refresh_cwds(config);
                 let _ = self.proxy.send_event(UserEvent::OpenAgentIde {
                     cwd: self.focused_cwd(),
                 });

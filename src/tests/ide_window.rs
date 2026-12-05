@@ -84,3 +84,37 @@ fn sgr_mouse_reports_encode_click_release_and_wheel_for_tui_apps() {
     );
     assert_eq!(wheel.as_deref(), Some(b"\x1b[<64;13;6M".as_slice()));
 }
+
+#[test]
+fn fast_git_branch_reads_regular_repo_and_worktree_heads() {
+    let base =
+        std::env::temp_dir().join(format!("f-terminal-ide-branch-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let sub = repo.join("src").join("nested");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        repo.join(".git").join("HEAD"),
+        "ref: refs/heads/feat/fast\n",
+    )
+    .unwrap();
+
+    assert_eq!(fast_git_branch(&sub).as_deref(), Some("feat/fast"));
+
+    // Linked worktree with `.git` file pointing to gitdir.
+    let wt = base.join("wt");
+    let wt_gitdir = repo.join(".git").join("worktrees").join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(&wt_gitdir).unwrap();
+    std::fs::write(
+        wt.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .unwrap();
+    std::fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/agent/wt-test\n").unwrap();
+
+    assert_eq!(fast_git_branch(&wt).as_deref(), Some("agent/wt-test"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
