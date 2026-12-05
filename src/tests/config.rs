@@ -209,6 +209,22 @@ fn inserts_font_size_when_missing() {
 }
 
 #[test]
+fn updates_and_inserts_theme_preserving_other_lines() {
+    let input = "# comment\n[appearance]\nfont_size = 14.0\ntheme = \"foundry\"\n[terminal]\nscrollback_lines = 1000\n";
+    let updated = update_theme(input, "tokyo-night");
+    assert!(updated.contains("# comment\n"));
+    assert!(updated.contains("font_size = 14.0\n"));
+    assert!(updated.contains("theme = \"tokyo-night\"\n"));
+    assert!(updated.contains("scrollback_lines = 1000\n"));
+
+    let missing = "[terminal]\nscrollback_lines = 500\n";
+    let inserted = update_theme(missing, "kanagawa");
+    assert!(inserted.ends_with("[appearance]\ntheme = \"kanagawa\"\n"));
+    let parsed = Config::from_toml(&inserted).expect("updated config should parse");
+    assert_eq!(parsed.theme_name, "kanagawa");
+}
+
+#[test]
 fn writes_a_private_template_once() {
     let dir = std::env::temp_dir().join(format!("f-terminal-config-test-{}", std::process::id()));
     let path = dir.join("config.toml");

@@ -12,6 +12,7 @@ use crate::process::command as process_command;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum Action {
+    CommandPalette,
     Explorer,
     OpenCode,
     CodeReview,
@@ -27,6 +28,7 @@ pub enum Action {
 impl Action {
     pub fn from_menu_id(id: &str) -> Option<Self> {
         match id {
+            "command-palette" => Some(Self::CommandPalette),
             "open-explorer" => Some(Self::Explorer),
             "open-code" => Some(Self::OpenCode),
             "code-review" => Some(Self::CodeReview),
@@ -114,6 +116,7 @@ impl MenuState {
         use muda::accelerator::{Accelerator, CMD_OR_CTRL, Code};
         use muda::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 
+        let palette = MenuItem::with_id("command-palette", "Command Palette…", true, None);
         let explorer = MenuItem::with_id("open-explorer", "Open Explorer", true, None);
         let code = MenuItem::with_id("open-code", "Open in VS Code", true, None);
         let review = MenuItem::with_id("code-review", "Code Review", true, None);
@@ -135,9 +138,10 @@ impl MenuState {
             Some(Accelerator::new(CMD_OR_CTRL, Code::KeyQ)),
         );
 
-        let items: [&dyn IsMenuItem; 12] = [
+        let items: [&dyn IsMenuItem; 13] = [
             &about,
             &separator_zero,
+            &palette,
             &explorer,
             &code,
             &review,

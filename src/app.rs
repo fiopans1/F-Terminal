@@ -27,7 +27,7 @@ use crate::agents::{
 };
 use crate::complete;
 use crate::complete::history::History;
-use crate::config::{Config, RenderMode, config_path, save_font_size};
+use crate::config::{Config, RenderMode, config_path, save_font_size, save_theme};
 use crate::diff_view::{DiffRow, DiffRowKind, build_diff_rows};
 use crate::editor::{Editor, Pos as EditorPos};
 use crate::event::UserEvent;
@@ -44,6 +44,7 @@ use crate::layout::{
     compute_layout_with_chrome, topbar_layout,
 };
 use crate::menu;
+use crate::palette::{self, PaletteCommand, PaletteMode, PaletteState};
 use crate::render::quads::Quad;
 use crate::render::scene::{GhostText, Label, PaneLayer, Scene};
 use crate::render::{
@@ -164,6 +165,13 @@ impl App {
         self.config_modified = Some(modified);
         log::info!("reloaded config from {}", path.display());
         self.apply_config(&old);
+        if let Some(state) = &mut self.window {
+            state.show_toast(
+                "Configuration reloaded",
+                ToastKind::Info,
+                Duration::from_millis(1800),
+            );
+        }
     }
 
     fn apply_config(&mut self, old: &Config) {
@@ -768,6 +776,51 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::SetTheme { name, persist } => {
+                let Some(canonical) = Theme::canonical_name(&name) else {
+                    return;
+                };
+                let Some(palette) = Theme::from_name(canonical) else {
+                    return;
+                };
+                let changed = self.config.theme_name != canonical;
+                if changed {
+                    let old = self.config.clone();
+                    self.config.theme_name = canonical.to_owned();
+                    self.config.theme = palette;
+                    self.apply_config(&old);
+                }
+                if persist {
+                    match save_theme(canonical) {
+                        Ok(()) => {
+                            self.config_modified = config_modified_time();
+                            if let Some(state) = &mut self.window {
+                                let label = Theme::PRESETS
+                                    .iter()
+                                    .find(|(id, _)| *id == canonical)
+                                    .map(|(_, label)| *label)
+                                    .unwrap_or(canonical);
+                                state.show_toast(
+                                    format!("Theme: {label}"),
+                                    ToastKind::Success,
+                                    Duration::from_millis(1800),
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!("could not save theme: {error}");
+                            if let Some(state) = &mut self.window {
+                                state.show_toast(
+                                    "Could not save theme to config.toml",
+                                    ToastKind::Error,
+                                    Duration::from_millis(2600),
+                                );
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             UserEvent::KillAgent { pid } => {
                 if let Some(agent) = &mut self.agent {
                     agent.on_kill_requested(pid);
@@ -1143,7 +1196,8 @@ impl ApplicationHandler<UserEvent> for App {
             | UserEvent::LaunchAgent { .. }
             | UserEvent::MarkAgentSeen { .. }
             | UserEvent::MarkAllAgentsSeen
-            | UserEvent::SetFontSize(_) => {}
+            | UserEvent::SetFontSize(_)
+            | UserEvent::SetTheme { .. } => {}
         }
     }
 
@@ -1159,10 +1213,17 @@ impl ApplicationHandler<UserEvent> for App {
             state.sync_terminal_focus();
             state.flush_stale_pending_input();
             if state
-                .paste_notice
-                .is_some_and(|(_, until)| Instant::now() >= until)
+                .toast
+                .as_ref()
+                .is_some_and(|toast| Instant::now() >= toast.until)
             {
-                state.paste_notice = None;
+                state.toast = None;
+                state.window.request_redraw();
+            }
+            let now_bell = Instant::now();
+            let prev_bells = state.pane_bells.len();
+            state.pane_bells.retain(|_, until| now_bell < *until);
+            if state.pane_bells.len() != prev_bells {
                 state.window.request_redraw();
             }
             state.autosave_session(&self.config);
@@ -1246,6 +1307,11 @@ impl ViewLayout {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TitleButton {
+    Palette,
+    Git,
+    Review,
+    Agents,
+    Ide,
     About,
     Minimize,
     Maximize,
@@ -1258,6 +1324,11 @@ struct TitleBarLayout {
     drag: Rect,
     icon: Rect,
     title: Rect,
+    palette: Rect,
+    git: Rect,
+    review: Rect,
+    agents: Rect,
+    ide: Rect,
     about: Rect,
     minimize: Rect,
     maximize: Rect,
@@ -1329,22 +1400,71 @@ fn title_bar_layout(x: f32, width: f32, height: f32, scale: f32) -> TitleBarLayo
         icon_size,
     );
     let title_x = icon.right() + (8.0 * scale).max(4.0);
+    let chip_h = (20.0 * scale)
+        .round()
+        .min((height - 6.0 * scale).max(12.0))
+        .max(14.0);
+    let chip_y = ((height - chip_h) * 0.5).max(0.0);
+    let chip_gap = (5.0 * scale).round().max(3.0);
+    let palette_w = (74.0 * scale).round();
+    let git_w = (36.0 * scale).round();
+    let review_w = (54.0 * scale).round();
+    let agents_w = (60.0 * scale).round();
+    let ide_w = (40.0 * scale).round();
+    let chips_total =
+        palette_w + git_w + review_w + agents_w + ide_w + chip_gap * 5.0 + 12.0 * scale;
+    let min_title_room = 135.0 * scale;
+    let (palette, git, review, agents, ide, right_limit) =
+        if about.x - title_x >= chips_total + min_title_room {
+            let ide = Rect::new(about.x - chip_gap - ide_w, chip_y, ide_w, chip_h);
+            let agents = Rect::new(ide.x - chip_gap - agents_w, chip_y, agents_w, chip_h);
+            let review = Rect::new(agents.x - chip_gap - review_w, chip_y, review_w, chip_h);
+            let git = Rect::new(review.x - chip_gap - git_w, chip_y, git_w, chip_h);
+            let palette = Rect::new(git.x - chip_gap - palette_w, chip_y, palette_w, chip_h);
+            (palette, git, review, agents, ide, palette.x)
+        } else if about.x - title_x >= palette_w + ide_w + chip_gap * 2.0 + min_title_room {
+            let ide = Rect::new(about.x - chip_gap - ide_w, chip_y, ide_w, chip_h);
+            let palette = Rect::new(ide.x - chip_gap - palette_w, chip_y, palette_w, chip_h);
+            (
+                palette,
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                ide,
+                palette.x,
+            )
+        } else {
+            (
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                about.x,
+            )
+        };
+
     let title = Rect::new(
         title_x,
         0.0,
-        (about.x - title_x - (8.0 * scale).max(4.0)).max(1.0),
+        (right_limit - title_x - (8.0 * scale).max(4.0)).max(1.0),
         height,
     );
     // macOS keeps the native traffic lights in the leading area, so dragging
     // starts after them.
     let drag_start = if custom_controls { x } else { icon.x };
-    let drag = Rect::new(drag_start, 0.0, (about.x - drag_start).max(0.0), height);
+    let drag = Rect::new(drag_start, 0.0, (right_limit - drag_start).max(0.0), height);
 
     TitleBarLayout {
         rect: Rect::new(x, 0.0, width, height),
         drag,
         icon,
         title,
+        palette,
+        git,
+        review,
+        agents,
+        ide,
         about,
         minimize,
         maximize,
@@ -1362,6 +1482,16 @@ impl TitleBarLayout {
             Some(TitleButton::Minimize)
         } else if self.about.contains(x, y) {
             Some(TitleButton::About)
+        } else if self.ide.contains(x, y) {
+            Some(TitleButton::Ide)
+        } else if self.agents.contains(x, y) {
+            Some(TitleButton::Agents)
+        } else if self.review.contains(x, y) {
+            Some(TitleButton::Review)
+        } else if self.git.contains(x, y) {
+            Some(TitleButton::Git)
+        } else if self.palette.contains(x, y) {
+            Some(TitleButton::Palette)
         } else {
             None
         }
@@ -1430,6 +1560,73 @@ enum DragState {
     EditorSelection,
     Sidebar,
     Pane(PaneDrag),
+    PaneScroll(PaneId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+struct Toast {
+    message: String,
+    kind: ToastKind,
+    until: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchBarButton {
+    Prev,
+    Next,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SearchBarLayout {
+    rect: Rect,
+    prev: Rect,
+    next: Rect,
+    close: Rect,
+}
+
+impl SearchBarLayout {
+    fn button_at(&self, x: f32, y: f32) -> Option<SearchBarButton> {
+        if self.close.contains(x, y) {
+            Some(SearchBarButton::Close)
+        } else if self.next.contains(x, y) {
+            Some(SearchBarButton::Next)
+        } else if self.prev.contains(x, y) {
+            Some(SearchBarButton::Prev)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterPart {
+    Cwd,
+    Branch,
+    Changes,
+    Agent,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PaneScrollHit {
+    track: Rect,
+    jump_chip: Option<Rect>,
+    history: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarHeaderButton {
+    Collapse,
+    Mode,
+    New,
+    Profiles,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1554,6 +1751,7 @@ struct WindowState {
     sidebar: Sidebar,
     sidebar_width: f32,
     sidebar_divider_hovered: bool,
+    sidebar_header_hover: Option<SidebarHeaderButton>,
     sidebar_drag: Option<SidebarDrag>,
     manual_resize: Option<ManualResize>,
     last_sidebar_click: Option<(Instant, TabId)>,
@@ -1563,8 +1761,15 @@ struct WindowState {
     last_title_click: Option<Instant>,
     about_open: bool,
     about_hover: Option<AboutAction>,
+    palette: Option<PaletteState>,
     search: Option<SearchState>,
+    search_bar_hover: Option<SearchBarButton>,
+    hovered_divider: Option<u64>,
     hovered_link: Option<LinkHover>,
+    footer_hover: Option<(PaneId, FooterPart)>,
+    pane_scroll_hits: HashMap<PaneId, PaneScrollHit>,
+    scroll_bottom_hover: Option<PaneId>,
+    pane_bells: HashMap<PaneId, Instant>,
     view: ViewLayout,
     modifiers: ModifiersState,
     window_focused: bool,
@@ -1644,7 +1849,7 @@ struct WindowState {
     /// are known.
     pending_input: HashMap<PaneId, Vec<PendingInputChunk>>,
     pending_input_since: HashMap<PaneId, Instant>,
-    paste_notice: Option<(&'static str, Instant)>,
+    toast: Option<Toast>,
     ready_ptys: VecDeque<PaneId>,
     pty_output_scratch: Vec<u8>,
     /// Pane currently reported as focused to its terminal application.
@@ -1687,8 +1892,10 @@ struct CompletionView {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct FooterHits {
+    cwd: Option<Rect>,
     branch: Option<Rect>,
     changes: Option<Rect>,
+    agent: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2376,6 +2583,7 @@ impl WindowState {
             sidebar: Sidebar::default(),
             sidebar_width,
             sidebar_divider_hovered: false,
+            sidebar_header_hover: None,
             sidebar_drag: None,
             manual_resize: None,
             last_sidebar_click: None,
@@ -2385,8 +2593,15 @@ impl WindowState {
             last_title_click: None,
             about_open: false,
             about_hover: None,
+            palette: None,
             search: None,
+            search_bar_hover: None,
+            hovered_divider: None,
             hovered_link: None,
+            footer_hover: None,
+            pane_scroll_hits: HashMap::new(),
+            scroll_bottom_hover: None,
+            pane_bells: HashMap::new(),
             view: ViewLayout::empty(),
             modifiers: ModifiersState::empty(),
             window_focused,
@@ -2464,7 +2679,7 @@ impl WindowState {
             spawner,
             pending_input: HashMap::new(),
             pending_input_since: HashMap::new(),
-            paste_notice: None,
+            toast: None,
             ready_ptys: VecDeque::new(),
             pty_output_scratch: Vec::new(),
             focus_reported: None,
@@ -3316,7 +3531,13 @@ impl WindowState {
         }
         if paste_rejected {
             self.notify_paste_rejected("Paste rejected by the terminal");
-        } else if paste_accepted && self.paste_notice.take().is_some() {
+        } else if paste_accepted
+            && self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.kind == ToastKind::Error)
+        {
+            self.toast = None;
             self.window.request_redraw();
         }
     }
@@ -3592,6 +3813,28 @@ impl WindowState {
             self.close_about();
             self.tab_menu = None;
             match button {
+                TitleButton::Palette => self.open_palette(),
+                TitleButton::Git => {
+                    self.refresh_cwds(config);
+                    let _ = self.proxy.send_event(UserEvent::OpenGitManager {
+                        cwd: self.focused_cwd(),
+                    });
+                }
+                TitleButton::Review => {
+                    self.refresh_cwds(config);
+                    let _ = self.proxy.send_event(UserEvent::OpenCodeReview {
+                        cwd: self.focused_cwd(),
+                    });
+                }
+                TitleButton::Agents => {
+                    let _ = self.proxy.send_event(UserEvent::OpenAgentMode);
+                }
+                TitleButton::Ide => {
+                    self.refresh_cwds(config);
+                    let _ = self.proxy.send_event(UserEvent::OpenAgentIde {
+                        cwd: self.focused_cwd(),
+                    });
+                }
                 TitleButton::About => {}
                 TitleButton::Minimize => self.window.set_minimized(true),
                 TitleButton::Maximize => {
@@ -3847,6 +4090,17 @@ impl WindowState {
         self.frame_dominant.remove(&pane);
         self.prompt_trims.remove(&pane);
         self.footer_hits.remove(&pane);
+        self.pane_scroll_hits.remove(&pane);
+        self.pane_bells.remove(&pane);
+        if self.footer_hover.is_some_and(|(id, _)| id == pane) {
+            self.footer_hover = None;
+        }
+        if self.scroll_bottom_hover == Some(pane) {
+            self.scroll_bottom_hover = None;
+        }
+        if matches!(self.drag, Some(DragState::PaneScroll(id)) if id == pane) {
+            self.drag = None;
+        }
         self.scrollback_queue.retain(|queued| *queued != pane);
         if self.selecting == Some(pane) {
             self.selecting = None;
@@ -4219,6 +4473,10 @@ impl WindowState {
         self.refresh_cwds(config);
         let cwd = self.focused_cwd();
         match action {
+            menu::Action::CommandPalette => {
+                self.window.focus_window();
+                self.open_palette();
+            }
             menu::Action::Explorer => menu::open_explorer(&cwd),
             menu::Action::OpenCode => menu::open_in_code(&cwd),
             menu::Action::CodeReview => {
@@ -6051,9 +6309,22 @@ impl WindowState {
         } else {
             highlight_wait.min(Duration::from_millis(100))
         };
+        let toast_wait = self
+            .toast
+            .as_ref()
+            .map(|toast| toast.until.saturating_duration_since(now))
+            .unwrap_or(Duration::from_secs(1));
+        let bell_wait = self
+            .pane_bells
+            .values()
+            .map(|until| until.saturating_duration_since(now))
+            .min()
+            .unwrap_or(Duration::from_secs(1));
 
         pending_input_wait
             .min(search_wait)
+            .min(toast_wait)
+            .min(bell_wait)
             .max(Duration::from_millis(16))
     }
 
@@ -6114,6 +6385,11 @@ impl WindowState {
         let Some(editor) = &mut self.editor else {
             return false;
         };
+        let file_name = editor
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| editor.path.display().to_string());
         let saved = match editor.save() {
             Ok(()) => {
                 log::info!("saved {}", editor.path.display());
@@ -6124,7 +6400,19 @@ impl WindowState {
                 false
             }
         };
-        self.window.request_redraw();
+        if saved {
+            self.show_toast(
+                format!("Saved {file_name}"),
+                ToastKind::Success,
+                Duration::from_millis(1600),
+            );
+        } else {
+            self.show_toast(
+                format!("Could not save {file_name}"),
+                ToastKind::Error,
+                Duration::from_millis(2600),
+            );
+        }
         saved
     }
 
@@ -6420,6 +6708,13 @@ impl WindowState {
                 }
                 // Cmd/Ctrl+Shift+I toggles Agent IDE Mode globally.
                 KeyCode::KeyI if shift => {
+                    return false;
+                }
+                // Command Palette and Settings stay accessible while editing.
+                KeyCode::KeyP if shift => {
+                    return false;
+                }
+                KeyCode::Comma if !shift => {
                     return false;
                 }
                 KeyCode::KeyS => {
@@ -6775,6 +7070,12 @@ impl WindowState {
             Some(clipboard) => {
                 if let Err(error) = clipboard.set_text(text) {
                     log::warn!("clipboard copy failed: {error}");
+                } else {
+                    self.show_toast(
+                        "Copied to clipboard",
+                        ToastKind::Success,
+                        Duration::from_millis(1400),
+                    );
                 }
             }
             None => log::warn!("clipboard is unavailable"),
@@ -6933,6 +7234,12 @@ impl WindowState {
             Some(clipboard) => {
                 if let Err(error) = clipboard.set_text(text) {
                     log::warn!("clipboard copy failed: {error}");
+                } else {
+                    self.show_toast(
+                        "Copied to clipboard",
+                        ToastKind::Success,
+                        Duration::from_millis(1400),
+                    );
                 }
             }
             None => log::warn!("clipboard is unavailable"),
@@ -6982,14 +7289,28 @@ impl WindowState {
                 self.notify_paste_rejected("Paste rejected: terminal input is full or closed");
             }
         }
-        if accepted && self.paste_notice.take().is_some() {
+        if accepted
+            && self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.kind == ToastKind::Error)
+        {
+            self.toast = None;
             self.window.request_redraw();
         }
     }
 
-    fn notify_paste_rejected(&mut self, message: &'static str) {
-        self.paste_notice = Some((message, Instant::now() + Duration::from_secs(5)));
+    fn show_toast(&mut self, message: impl Into<String>, kind: ToastKind, duration: Duration) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            kind,
+            until: Instant::now() + duration,
+        });
         self.window.request_redraw();
+    }
+
+    fn notify_paste_rejected(&mut self, message: &'static str) {
+        self.show_toast(message, ToastKind::Error, Duration::from_secs(4));
     }
 
     fn focus_direction(&mut self, direction: FocusDirection) {
@@ -7486,7 +7807,13 @@ impl WindowState {
             }
         }
 
-        self.renderer.refresh_font_metrics(config);
+        let fonts_changed = old.font_family != config.font_family
+            || (old.font_size - config.font_size).abs() > f32::EPSILON
+            || (old.line_height - config.line_height).abs() > f32::EPSILON
+            || (old.ui_font_size - config.ui_font_size).abs() > f32::EPSILON;
+        if fonts_changed {
+            self.renderer.refresh_font_metrics(config);
+        }
         self.frame_cache.clear();
         self.frame_dominant.clear();
         self.prompt_trims.clear();
@@ -7504,13 +7831,23 @@ impl WindowState {
             .iter()
             .flat_map(|tab| tab.panes.values().map(|pane| pane.id))
             .collect();
-        for pane_id in &panes {
-            if let Some(pane) = self.workspace.pane_mut(*pane_id) {
-                pane.terminal.set_scrollback_limit(config.scrollback_lines);
+        if old.scrollback_lines != config.scrollback_lines {
+            for pane_id in &panes {
+                if let Some(pane) = self.workspace.pane_mut(*pane_id) {
+                    pane.terminal.set_scrollback_limit(config.scrollback_lines);
+                }
             }
         }
         self.dirty_panes.extend(panes);
-        self.relayout(config);
+        if fonts_changed
+            || (old.sidebar_width - config.sidebar_width).abs() > f32::EPSILON
+            || (old.padding - config.padding).abs() > f32::EPSILON
+            || (old.padding_left - config.padding_left).abs() > f32::EPSILON
+        {
+            self.relayout(config);
+        } else {
+            self.window.request_redraw();
+        }
     }
 
     fn invalidate_pane_frame(&mut self, pane_id: PaneId) {
@@ -7927,6 +8264,11 @@ impl WindowState {
             }
         }
 
+        if self.palette.is_some() {
+            self.handle_palette_key(&event, event_loop, config);
+            return;
+        }
+
         if self.about_open && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
             self.close_about();
             return;
@@ -8140,6 +8482,352 @@ impl WindowState {
         }
     }
 
+    fn open_palette(&mut self) {
+        if self.palette.is_some() {
+            self.close_palette(true);
+            return;
+        }
+        self.close_about();
+        self.close_search();
+        self.branch_menu = None;
+        self.tab_menu = None;
+        self.clear_completion();
+        self.palette = Some(PaletteState::commands());
+        self.window.request_redraw();
+    }
+
+    fn open_theme_switcher(&mut self, config: &Config) {
+        self.palette = Some(PaletteState::themes(config.theme_name.clone()));
+        self.window.request_redraw();
+    }
+
+    fn close_palette(&mut self, revert_theme: bool) {
+        let Some(palette) = self.palette.take() else {
+            return;
+        };
+        if revert_theme && let PaletteMode::Themes { original_name } = palette.mode {
+            let _ = self.proxy.send_event(UserEvent::SetTheme {
+                name: original_name,
+                persist: false,
+            });
+        }
+        self.window.request_redraw();
+    }
+
+    fn palette_layout(&self, config: &Config) -> Option<palette::PaletteLayout> {
+        let palette = self.palette.as_ref()?;
+        let size = self.window.inner_size();
+        let scale = self.renderer.scale_factor() as f32;
+        let ui_font_size = self.renderer.physical(config.ui_font_size);
+        Some(palette::compute_layout(
+            palette,
+            size.width.max(1) as f32,
+            size.height.max(1) as f32,
+            ui_font_size,
+            scale,
+        ))
+    }
+
+    fn preview_selected_theme(&self) {
+        if let Some(palette) = &self.palette
+            && let Some((id, _)) = palette.selected_theme()
+        {
+            let _ = self.proxy.send_event(UserEvent::SetTheme {
+                name: id.to_owned(),
+                persist: false,
+            });
+        }
+    }
+
+    fn execute_palette_selection(&mut self, event_loop: &ActiveEventLoop, config: &Config) {
+        let Some(palette) = &self.palette else {
+            return;
+        };
+        match &palette.mode {
+            PaletteMode::Themes { .. } => {
+                let selected = palette.selected_theme().map(|(id, _)| id.to_owned());
+                self.palette = None;
+                if let Some(name) = selected {
+                    let _ = self.proxy.send_event(UserEvent::SetTheme {
+                        name,
+                        persist: true,
+                    });
+                }
+                self.window.request_redraw();
+            }
+            PaletteMode::Commands => {
+                let Some(command) = palette.selected_command() else {
+                    return;
+                };
+                if command == PaletteCommand::SwitchTheme {
+                    self.open_theme_switcher(config);
+                    return;
+                }
+                self.palette = None;
+                self.run_palette_command(command, event_loop, config);
+                self.window.request_redraw();
+            }
+        }
+    }
+
+    fn run_palette_command(
+        &mut self,
+        command: PaletteCommand,
+        event_loop: &ActiveEventLoop,
+        config: &Config,
+    ) {
+        match command {
+            PaletteCommand::SwitchTheme => self.open_theme_switcher(config),
+            PaletteCommand::NewTerminal => self.new_terminal(config),
+            PaletteCommand::ChooseShellProfile => self.toggle_profile_menu(config),
+            PaletteCommand::SplitRight => self.split_focused(SplitDirection::Right, config),
+            PaletteCommand::SplitDown => self.split_focused(SplitDirection::Down, config),
+            PaletteCommand::TogglePaneZoom => self.toggle_focused_pane_zoom(config),
+            PaletteCommand::ClosePane => self.close_focused_pane(event_loop, config),
+            PaletteCommand::ToggleSidebar => self.toggle_sidebar(config),
+            PaletteCommand::ToggleSidebarFiles => self.toggle_sidebar_mode(config),
+            PaletteCommand::SearchScrollback => self.open_search(),
+            PaletteCommand::ClearTerminal => self.clear_focused(),
+            PaletteCommand::RenameSession => {
+                if let Some(tab) = self.workspace.active_tab_id() {
+                    self.start_rename(tab, config);
+                }
+            }
+            PaletteCommand::TogglePinSession => {
+                if let Some(tab) = self.workspace.active_tab_id() {
+                    self.toggle_tab_pinned(tab, config);
+                }
+            }
+            PaletteCommand::OpenAgentIde => {
+                self.refresh_cwds(config);
+                let _ = self.proxy.send_event(UserEvent::OpenAgentIde {
+                    cwd: self.focused_cwd(),
+                });
+            }
+            PaletteCommand::OpenAgentCenter => {
+                let _ = self.proxy.send_event(UserEvent::OpenAgentMode);
+            }
+            PaletteCommand::OpenGitManager => {
+                self.refresh_cwds(config);
+                let _ = self.proxy.send_event(UserEvent::OpenGitManager {
+                    cwd: self.focused_cwd(),
+                });
+            }
+            PaletteCommand::OpenCodeReview => {
+                self.refresh_cwds(config);
+                let _ = self.proxy.send_event(UserEvent::OpenCodeReview {
+                    cwd: self.focused_cwd(),
+                });
+            }
+            PaletteCommand::ToggleWorkingDiff => {
+                if let Some(pane) = self.workspace.focused_pane() {
+                    self.toggle_diff_view(pane, config);
+                }
+            }
+            PaletteCommand::OpenExplorer => {
+                self.refresh_cwds(config);
+                menu::open_explorer(&self.focused_cwd());
+            }
+            PaletteCommand::OpenInVsCode => {
+                self.refresh_cwds(config);
+                menu::open_in_code(&self.focused_cwd());
+            }
+            PaletteCommand::FontZoomIn => {
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::SetFontSize(config.font_size + 1.0));
+            }
+            PaletteCommand::FontZoomOut => {
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::SetFontSize(config.font_size - 1.0));
+            }
+            PaletteCommand::FontZoomReset => {
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::SetFontSize(Config::default().font_size));
+            }
+            PaletteCommand::OpenSettings => self.open_settings(config),
+            PaletteCommand::About => self.open_about(),
+        }
+    }
+
+    fn palette_shortcut_pressed(&self, event: &winit::event::KeyEvent) -> bool {
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return false;
+        };
+        let macos = cfg!(target_os = "macos");
+        code == KeyCode::KeyP
+            && self.modifiers.shift_key()
+            && !self.modifiers.alt_key()
+            && ((macos && self.modifiers.super_key() && !self.modifiers.control_key())
+                || (!macos && self.modifiers.control_key() && !self.modifiers.super_key()))
+    }
+
+    fn handle_palette_key(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        event_loop: &ActiveEventLoop,
+        config: &Config,
+    ) {
+        if self.palette_shortcut_pressed(event) {
+            self.close_palette(true);
+            return;
+        }
+        let max_visible = self
+            .palette_layout(config)
+            .map(|layout| layout.visible_rows)
+            .unwrap_or(8);
+
+        let command_mod = if cfg!(target_os = "macos") {
+            self.modifiers.super_key() && !self.modifiers.control_key()
+        } else {
+            self.modifiers.control_key() && !self.modifiers.super_key()
+        };
+        if command_mod && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV)) {
+            if let Some(text) = self.clipboard().and_then(|c| c.get_text().ok()) {
+                let clean: String = text.chars().filter(|c| !c.is_control()).take(120).collect();
+                if !clean.is_empty()
+                    && let Some(palette) = &mut self.palette
+                {
+                    palette.query.push_str(&clean);
+                    palette.selected = 0;
+                    palette.scroll = 0;
+                    palette.clamp_selection(max_visible);
+                }
+                self.preview_selected_theme();
+                self.window.request_redraw();
+            }
+            return;
+        }
+
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_palette(true);
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.execute_palette_selection(event_loop, config);
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                if let Some(palette) = &mut self.palette {
+                    palette.move_selection(-1, max_visible);
+                }
+                self.preview_selected_theme();
+                self.window.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                if let Some(palette) = &mut self.palette {
+                    palette.move_selection(1, max_visible);
+                }
+                self.preview_selected_theme();
+                self.window.request_redraw();
+            }
+            Key::Named(NamedKey::PageUp) => {
+                if let Some(palette) = &mut self.palette {
+                    palette.move_selection(-(max_visible as isize), max_visible);
+                }
+                self.preview_selected_theme();
+                self.window.request_redraw();
+            }
+            Key::Named(NamedKey::PageDown) => {
+                if let Some(palette) = &mut self.palette {
+                    palette.move_selection(max_visible as isize, max_visible);
+                }
+                self.preview_selected_theme();
+                self.window.request_redraw();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                let mut changed = false;
+                if let Some(palette) = &mut self.palette {
+                    if palette.query.pop().is_some() {
+                        palette.selected = 0;
+                        palette.scroll = 0;
+                        palette.clamp_selection(max_visible);
+                        changed = true;
+                    } else if matches!(palette.mode, PaletteMode::Themes { .. }) {
+                        // Backspace on empty theme filter steps back to Commands.
+                        self.close_palette(true);
+                        self.palette = Some(PaletteState::commands());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.preview_selected_theme();
+                    self.window.request_redraw();
+                }
+            }
+            _ => {
+                if !command_mod && let Some(text) = &event.text {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty()
+                        && let Some(palette) = &mut self.palette
+                    {
+                        let room = 120usize.saturating_sub(palette.query.chars().count());
+                        if room > 0 {
+                            palette.query.extend(clean.chars().take(room));
+                            palette.selected = 0;
+                            palette.scroll = 0;
+                            palette.clamp_selection(max_visible);
+                            self.preview_selected_theme();
+                            self.window.request_redraw();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_palette_click(
+        &mut self,
+        state: ElementState,
+        button: MouseButton,
+        x: f32,
+        y: f32,
+        event_loop: &ActiveEventLoop,
+        config: &Config,
+    ) -> bool {
+        let Some(layout) = self.palette_layout(config) else {
+            return false;
+        };
+        if !layout.rect.contains(x, y) {
+            if state == ElementState::Pressed {
+                self.close_palette(true);
+            }
+            return true;
+        }
+        if state == ElementState::Pressed && button == MouseButton::Left {
+            let scroll = self.palette.as_ref().map(|p| p.scroll).unwrap_or(0);
+            if let Some(index) = layout.row_at(scroll, x, y) {
+                if let Some(palette) = &mut self.palette {
+                    palette.selected = index;
+                }
+                self.execute_palette_selection(event_loop, config);
+            }
+        }
+        true
+    }
+
+    fn handle_palette_wheel(&mut self, delta: MouseScrollDelta, config: &Config) -> bool {
+        let Some(layout) = self.palette_layout(config) else {
+            return false;
+        };
+        let rows = match delta {
+            MouseScrollDelta::LineDelta(_, y) => -y.round() as isize,
+            MouseScrollDelta::PixelDelta(position) => {
+                -(position.y as f32 / layout.row_height.max(1.0)).round() as isize
+            }
+        };
+        if rows != 0
+            && let Some(palette) = &mut self.palette
+        {
+            let max_scroll = layout.total_rows.saturating_sub(layout.visible_rows);
+            palette.scroll =
+                (palette.scroll as isize + rows).clamp(0, max_scroll as isize) as usize;
+            self.window.request_redraw();
+        }
+        true
+    }
+
     fn open_search(&mut self) {
         if self.search.is_some() {
             self.close_search();
@@ -8166,26 +8854,42 @@ impl WindowState {
 
     fn close_search(&mut self) {
         if self.search.take().is_some() {
+            self.search_bar_hover = None;
             self.window.request_redraw();
         }
     }
 
-    fn search_bar_rect(&self) -> Option<Rect> {
+    fn search_bar_layout(&self) -> Option<SearchBarLayout> {
         let search = self.search.as_ref()?;
         let layout = self.view.panes.iter().find(|pane| pane.id == search.pane)?;
         let scale = self.renderer.scale_factor() as f32;
         let bar_width = (420.0 * scale).min((layout.content.width - 16.0 * scale).max(1.0));
-        let bar_height = (32.0 * scale).max(22.0);
-        Some(Rect::new(
+        let bar_height = (34.0 * scale).max(24.0);
+        let rect = Rect::new(
             layout.content.right() - bar_width - 8.0 * scale,
             layout.content.y + 8.0 * scale,
             bar_width,
             bar_height,
-        ))
+        );
+        let btn = (22.0 * scale)
+            .round()
+            .min((bar_height - 6.0 * scale).max(14.0));
+        let gap = (2.0 * scale).round().max(1.0);
+        let btn_y = rect.y + (rect.height - btn) * 0.5;
+        let close = Rect::new(rect.right() - 6.0 * scale - btn, btn_y, btn, btn);
+        let next = Rect::new(close.x - gap - btn, btn_y, btn, btn);
+        let prev = Rect::new(next.x - gap - btn, btn_y, btn, btn);
+        Some(SearchBarLayout {
+            rect,
+            prev,
+            next,
+            close,
+        })
     }
 
     fn search_bar_contains(&self, x: f32, y: f32) -> bool {
-        self.search_bar_rect().is_some_and(|bar| bar.contains(x, y))
+        self.search_bar_layout()
+            .is_some_and(|bar| bar.rect.contains(x, y))
     }
 
     fn refresh_search(&mut self) {
@@ -8415,9 +9119,15 @@ impl WindowState {
             return true;
         }
 
-        // Settings: Cmd+Shift+P on macOS and Ctrl+Shift+P on Linux/Windows.
-        if code == KeyCode::KeyP
-            && shift
+        // Command Palette: Cmd+Shift+P on macOS and Ctrl+Shift+P on Linux/Windows.
+        if self.palette_shortcut_pressed(event) {
+            self.open_palette();
+            return true;
+        }
+
+        // Settings: Cmd+, on macOS and Ctrl+, on Linux/Windows.
+        if code == KeyCode::Comma
+            && !shift
             && !alt
             && ((macos && super_key && !ctrl) || (!macos && ctrl && !super_key))
         {
@@ -8635,6 +9345,31 @@ impl WindowState {
     fn on_cursor_moved(&mut self, position: PhysicalPosition<f64>, config: &Config) {
         self.cursor_position = position;
 
+        if self.palette.is_some() {
+            let x = position.x as f32;
+            let y = position.y as f32;
+            let hovered = self.palette_layout(config).and_then(|layout| {
+                let scroll = self.palette.as_ref().map(|p| p.scroll).unwrap_or(0);
+                layout.row_at(scroll, x, y)
+            });
+            let changed = self
+                .palette
+                .as_ref()
+                .is_some_and(|palette| palette.hovered != hovered);
+            if let Some(palette) = &mut self.palette {
+                palette.hovered = hovered;
+            }
+            if changed {
+                self.window.request_redraw();
+            }
+            self.set_cursor(if hovered.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+            return;
+        }
+
         if self.editor_switch.is_some() {
             let hovered = self.editor_switch_choice_at(position.x as f32, position.y as f32);
             let changed = self
@@ -8753,6 +9488,9 @@ impl WindowState {
                     }
                     self.drag = Some(DragState::Pane(pane_drag));
                 }
+                DragState::PaneScroll(pane_id) => {
+                    self.scroll_pane_to_track_y(pane_id, position.y as f32);
+                }
             }
             return;
         }
@@ -8791,8 +9529,21 @@ impl WindowState {
         let mut hovered_pane = None;
         let mut hovered_file = None;
         let mut hovered_profile = None;
+        let mut sidebar_header_hover = None;
         if self.view.sidebar.rect.width > 0.0 {
             match sidebar::hit_test(&self.view.sidebar, position.x as f32, position.y as f32) {
+                Some(SidebarHit::ToggleSidebar) => {
+                    sidebar_header_hover = Some(SidebarHeaderButton::Collapse);
+                }
+                Some(SidebarHit::ToggleMode) => {
+                    sidebar_header_hover = Some(SidebarHeaderButton::Mode);
+                }
+                Some(SidebarHit::NewTerminal) | Some(SidebarHit::RefreshFiles) => {
+                    sidebar_header_hover = Some(SidebarHeaderButton::New);
+                }
+                Some(SidebarHit::ToggleProfiles) => {
+                    sidebar_header_hover = Some(SidebarHeaderButton::Profiles);
+                }
                 Some(SidebarHit::Select(tab))
                 | Some(SidebarHit::Close(tab))
                 | Some(SidebarHit::ToggleWorkspace(tab)) => {
@@ -8811,11 +9562,13 @@ impl WindowState {
             || hovered_pane != self.sidebar.hovered_pane
             || hovered_file != self.sidebar.hovered_file
             || hovered_profile != self.sidebar.hovered_profile
+            || sidebar_header_hover != self.sidebar_header_hover
         {
             self.sidebar.hovered = hovered_tab;
             self.sidebar.hovered_pane = hovered_pane;
             self.sidebar.hovered_file = hovered_file;
             self.sidebar.hovered_profile = hovered_profile;
+            self.sidebar_header_hover = sidebar_header_hover;
             self.window.request_redraw();
         }
 
@@ -8855,6 +9608,57 @@ impl WindowState {
             self.window.request_redraw();
         }
 
+        let hovered_divider = self.divider_at(x, y);
+        if hovered_divider != self.hovered_divider {
+            self.hovered_divider = hovered_divider;
+            self.window.request_redraw();
+        }
+
+        let search_bar_hover = self.search_bar_layout().and_then(|bar| bar.button_at(x, y));
+        if search_bar_hover != self.search_bar_hover {
+            self.search_bar_hover = search_bar_hover;
+            self.window.request_redraw();
+        }
+
+        let scroll_bottom_hover = self.pane_scroll_hits.iter().find_map(|(pane, hit)| {
+            hit.jump_chip
+                .is_some_and(|rect| rect.contains(x, y))
+                .then_some(*pane)
+        });
+        if scroll_bottom_hover != self.scroll_bottom_hover {
+            self.scroll_bottom_hover = scroll_bottom_hover;
+            self.window.request_redraw();
+        }
+
+        let footer_hover = self.footer_hits.iter().find_map(|(pane, hits)| {
+            if hits.branch.is_some_and(|rect| rect.contains(x, y)) {
+                Some((*pane, FooterPart::Branch))
+            } else if hits.changes.is_some_and(|rect| rect.contains(x, y)) {
+                Some((*pane, FooterPart::Changes))
+            } else if hits.agent.is_some_and(|rect| rect.contains(x, y)) {
+                Some((*pane, FooterPart::Agent))
+            } else if hits.cwd.is_some_and(|rect| rect.contains(x, y)) {
+                Some((*pane, FooterPart::Cwd))
+            } else {
+                None
+            }
+        });
+        if footer_hover != self.footer_hover {
+            self.footer_hover = footer_hover;
+            self.window.request_redraw();
+        }
+
+        let hovered_divider_cursor = hovered_divider.and_then(|split_id| {
+            self.view
+                .dividers
+                .iter()
+                .find(|divider| divider.split_id == split_id)
+                .map(|divider| match divider.direction {
+                    SplitDirection::Left | SplitDirection::Right => CursorIcon::ColResize,
+                    SplitDirection::Up | SplitDirection::Down => CursorIcon::RowResize,
+                })
+        });
+
         let cursor = if let Some((_, button)) = self.topbar_hover {
             if button.is_some() {
                 CursorIcon::Pointer
@@ -8863,6 +9667,8 @@ impl WindowState {
             }
         } else if let Some(direction) = self.resize_direction_at(x, y) {
             cursor_for_resize(direction)
+        } else if let Some(divider_cursor) = hovered_divider_cursor {
+            divider_cursor
         } else if sidebar_divider_hovered || self.editor_divider_at(x, y) {
             CursorIcon::ColResize
         } else if self
@@ -8874,6 +9680,10 @@ impl WindowState {
         } else if self.title_hover.is_some()
             || self.about_hover.is_some()
             || self.hovered_link.is_some()
+            || self.footer_hover.is_some()
+            || self.scroll_bottom_hover.is_some()
+            || self.search_bar_hover.is_some()
+            || self.sidebar_header_hover.is_some()
         {
             CursorIcon::Pointer
         } else {
@@ -8958,6 +9768,12 @@ impl WindowState {
                 self.save_session(config, false);
                 self.relayout(config);
             }
+            return;
+        }
+
+        if self.palette.is_some()
+            && self.handle_palette_click(state, button, x, y, event_loop, config)
+        {
             return;
         }
 
@@ -9232,10 +10048,47 @@ impl WindowState {
         }
 
         if self.search.is_some() && state == ElementState::Pressed && button == MouseButton::Left {
-            if self.search_bar_contains(x, y) {
+            if let Some(bar) = self.search_bar_layout()
+                && bar.rect.contains(x, y)
+            {
+                match bar.button_at(x, y) {
+                    Some(SearchBarButton::Prev) => self.advance_search(false),
+                    Some(SearchBarButton::Next) => self.advance_search(true),
+                    Some(SearchBarButton::Close) => self.close_search(),
+                    None => {}
+                }
                 return;
             }
             self.close_search();
+        }
+
+        if state == ElementState::Pressed && button == MouseButton::Left {
+            if let Some((pane_id, _)) = self
+                .pane_scroll_hits
+                .iter()
+                .find(|(_, hit)| hit.jump_chip.is_some_and(|rect| rect.contains(x, y)))
+            {
+                let pane_id = *pane_id;
+                if let Some(pane) = self.workspace.pane_mut(pane_id) {
+                    pane.terminal.scroll(Scroll::Bottom);
+                }
+                self.dirty_panes.insert(pane_id);
+                self.invalidate_pane_frame(pane_id);
+                self.window.request_redraw();
+                return;
+            }
+            if let Some((pane_id, _)) = self
+                .pane_scroll_hits
+                .iter()
+                .find(|(_, hit)| hit.track.contains(x, y))
+            {
+                let pane_id = *pane_id;
+                self.focus = Focus::Terminal;
+                self.workspace.focus_pane(pane_id);
+                self.drag = Some(DragState::PaneScroll(pane_id));
+                self.scroll_pane_to_track_y(pane_id, y);
+                return;
+            }
         }
 
         let Some(pane_id) = self.pane_at(x, y) else {
@@ -9286,6 +10139,25 @@ impl WindowState {
             if hits.changes.is_some_and(|rect| rect.contains(x, y)) {
                 if state == ElementState::Pressed && button == MouseButton::Left {
                     self.toggle_diff_view(pane_id, config);
+                }
+                return;
+            }
+            if hits.agent.is_some_and(|rect| rect.contains(x, y)) {
+                if state == ElementState::Pressed && button == MouseButton::Left {
+                    let _ = self.proxy.send_event(UserEvent::OpenAgentMode);
+                }
+                return;
+            }
+            if hits.cwd.is_some_and(|rect| rect.contains(x, y)) {
+                if state == ElementState::Pressed && button == MouseButton::Left {
+                    self.refresh_cwds(config);
+                    self.sidebar.visible = true;
+                    self.sidebar.mode = SidebarMode::Files;
+                    self.sidebar.scroll = 0.0;
+                    self.explorer_pinned = false;
+                    self.explorer.prepare_root(self.focused_cwd());
+                    self.request_explorer_scan();
+                    self.relayout(config);
                 }
                 return;
             }
@@ -9356,6 +10228,10 @@ impl WindowState {
     }
 
     fn on_mouse_wheel(&mut self, delta: MouseScrollDelta, config: &Config) {
+        if self.palette.is_some() {
+            self.handle_palette_wheel(delta, config);
+            return;
+        }
         if self.editor_switch.is_some() {
             return;
         }
@@ -9542,6 +10418,24 @@ impl WindowState {
                 self.invalidate_pane_frame(pane_id);
                 self.window.request_redraw();
             }
+        }
+    }
+
+    fn scroll_pane_to_track_y(&mut self, pane_id: PaneId, y: f32) {
+        let Some(hit) = self.pane_scroll_hits.get(&pane_id).copied() else {
+            return;
+        };
+        if hit.history == 0 || hit.track.height <= 1.0 {
+            return;
+        }
+        let frac = ((y - hit.track.y) / hit.track.height).clamp(0.0, 1.0);
+        let target = ((1.0 - frac) * hit.history as f32).round() as usize;
+        if let Some(pane) = self.workspace.pane_mut(pane_id)
+            && pane.terminal.scroll_to_offset(target)
+        {
+            self.dirty_panes.insert(pane_id);
+            self.invalidate_pane_frame(pane_id);
+            self.window.request_redraw();
         }
     }
 
@@ -9866,6 +10760,7 @@ impl WindowState {
         }
         let next = if self.window_focused
             && self.focus == Focus::Terminal
+            && self.palette.is_none()
             && self.search.is_none()
             && self.rename.is_none()
             && self.editor_switch.is_none()
@@ -9897,7 +10792,11 @@ impl WindowState {
     }
 
     fn ime_target(&self) -> Option<ImeTarget> {
-        if self.editor_switch.is_some() || self.rename.is_some() || self.about_open {
+        if self.palette.is_some()
+            || self.editor_switch.is_some()
+            || self.rename.is_some()
+            || self.about_open
+        {
             return None;
         }
         if let Some(search) = &self.search {
@@ -10056,6 +10955,10 @@ impl WindowState {
                 self.update_window_title();
             }
             Event::Bell => {
+                if self.view.panes.iter().any(|pane| pane.id == pane_id) {
+                    self.pane_bells
+                        .insert(pane_id, Instant::now() + Duration::from_millis(180));
+                }
                 if self.pane_has_agent(pane_id) {
                     self.agent_notifications.insert(
                         pane_id,
@@ -10353,13 +11256,34 @@ impl WindowState {
         }
 
         for divider in &self.view.dividers {
-            quads.push(Quad::new(
-                divider.line.x,
-                divider.line.y,
-                divider.line.width,
-                divider.line.height,
-                to_linear(theme.border, 1.0),
-            ));
+            let active = self.hovered_divider == Some(divider.split_id)
+                || matches!(self.drag, Some(DragState::Split(id)) if id == divider.split_id);
+            if active {
+                let thickness = (3.0 * scale).round().max(2.0);
+                let (x, y, w, h) = match divider.direction {
+                    SplitDirection::Left | SplitDirection::Right => (
+                        divider.line.x + (divider.line.width - thickness) * 0.5,
+                        divider.line.y,
+                        thickness,
+                        divider.line.height,
+                    ),
+                    SplitDirection::Up | SplitDirection::Down => (
+                        divider.line.x,
+                        divider.line.y + (divider.line.height - thickness) * 0.5,
+                        divider.line.width,
+                        thickness,
+                    ),
+                };
+                quads.push(Quad::new(x, y, w, h, to_linear(theme.accent, 0.9)));
+            } else {
+                quads.push(Quad::new(
+                    divider.line.x,
+                    divider.line.y,
+                    divider.line.width,
+                    divider.line.height,
+                    to_linear(theme.border, 1.0),
+                ));
+            }
         }
 
         if let Some(layout) = self.view.editor {
@@ -10460,18 +11384,25 @@ impl WindowState {
 
         self.build_pane_topbars(theme, &mut quads, &mut labels, scale, ui_font_size, focused);
 
-        for (_, content, frame, _, _) in &frames {
+        let multi_pane = self.view.panes.len() > 1;
+        for (pane_id, content, frame, _, _) in &frames {
+            let dimmed = multi_pane && *pane_id != focused;
             for (row_index, row) in frame.rows.iter().enumerate() {
                 let y = content.y + row_index as f32 * metrics.height;
                 for background in &row.backgrounds {
                     let x = content.x + background.start as f32 * metrics.width;
                     let width = (background.end - background.start) as f32 * metrics.width;
+                    let color = if dimmed {
+                        ui::mix(background.color, theme.background, 0.22)
+                    } else {
+                        background.color
+                    };
                     quads.push(Quad::new(
                         x,
                         y,
                         width,
                         metrics.height,
-                        to_linear(background.color, 1.0),
+                        to_linear(color, 1.0),
                     ));
                 }
                 for decoration in &row.decorations {
@@ -10484,7 +11415,12 @@ impl WindowState {
                         continue;
                     }
                     let bottom = y + metrics.height - unit;
-                    let color = to_linear(decoration.color, 1.0);
+                    let deco_rgb = if dimmed {
+                        ui::mix(decoration.color, theme.background, 0.28)
+                    } else {
+                        decoration.color
+                    };
+                    let color = to_linear(deco_rgb, 1.0);
                     let line_y = match decoration.kind {
                         DecorationKind::Strike => y + (metrics.height * 0.55).round(),
                         DecorationKind::Underline | DecorationKind::DoubleUnderline => bottom,
@@ -10578,8 +11514,35 @@ impl WindowState {
             }
         }
 
-        for (_, content, frame, _, _) in &frames {
-            push_cursor_quads(&mut quads, *content, frame, metrics, theme);
+        let now_bell = Instant::now();
+        for pane_layout in &self.view.panes {
+            if self
+                .pane_bells
+                .get(&pane_layout.id)
+                .is_some_and(|until| now_bell < *until)
+            {
+                push_rect_outline(
+                    &mut quads,
+                    pane_layout.outer,
+                    (2.0 * scale).round().max(2.0),
+                    to_linear(theme.accent, 0.85),
+                );
+            }
+        }
+
+        for (pane_id, content, frame, _, _) in &frames {
+            let cursor_focused = self.window_focused
+                && self.focus == Focus::Terminal
+                && (!multi_pane || *pane_id == focused);
+            push_cursor_quads(
+                &mut quads,
+                *content,
+                frame,
+                metrics,
+                theme,
+                cursor_focused,
+                scale,
+            );
         }
         if let Some((content, frame)) = &editor_frame {
             if let Some(editor) = &self.editor
@@ -10624,9 +11587,36 @@ impl WindowState {
                     ));
                 }
             }
-            push_cursor_quads(&mut quads, *content, frame.as_ref(), metrics, theme);
+            push_cursor_quads(
+                &mut quads,
+                *content,
+                frame.as_ref(),
+                metrics,
+                theme,
+                self.window_focused && self.focus == Focus::Editor,
+                scale,
+            );
         }
 
+        let pane_agents: HashMap<PaneId, (String, AgentState)> = self
+            .view
+            .panes
+            .iter()
+            .filter_map(|pane_layout| {
+                let row = self
+                    .agent_snapshot
+                    .rows
+                    .iter()
+                    .filter(|row| row.pane == Some(pane_layout.id))
+                    .filter(|row| !(row.seen && row.state.is_finished()))
+                    .max_by_key(|row| row.state.priority(row.seen))?;
+                Some((
+                    pane_layout.id,
+                    (row.kind.label().to_owned(), row.state.clone()),
+                ))
+            })
+            .collect();
+        let footer_hover = self.footer_hover;
         let mut footer_hits = Vec::with_capacity(self.view.panes.len());
         {
             let view = &self.view;
@@ -10636,6 +11626,12 @@ impl WindowState {
                 let Some(pane) = workspace.pane(pane_layout.id) else {
                     continue;
                 };
+                let hovered = footer_hover
+                    .filter(|(id, _)| *id == pane_layout.id)
+                    .map(|(_, part)| part);
+                let agent_badge = pane_agents
+                    .get(&pane_layout.id)
+                    .map(|(label, state)| (label.as_str(), state));
                 let hits = build_pane_footer(
                     pane,
                     pane_footer_band(pane_layout, metrics),
@@ -10643,6 +11639,8 @@ impl WindowState {
                         scale,
                         ui_font_size,
                         theme,
+                        hovered,
+                        agent_badge,
                     },
                     renderer,
                     &mut quads,
@@ -10849,6 +11847,141 @@ impl WindowState {
         }
 
         let mut occlusions: Vec<Occlusion> = Vec::new();
+
+        // Interactive scrollback scrollbars and "↓ N lines" jump-to-bottom pills.
+        let scroll_specs: Vec<(PaneId, Rect, Rect, usize, usize, usize)> = self
+            .view
+            .panes
+            .iter()
+            .filter_map(|pane_layout| {
+                let pane = self.workspace.pane(pane_layout.id)?;
+                if pane.terminal.mode().contains(TermMode::ALT_SCREEN) {
+                    return None;
+                }
+                let history = pane.terminal.history_size();
+                if history == 0 {
+                    return None;
+                }
+                let offset = pane.terminal.display_offset();
+                let visible = pane.grid.lines.max(1);
+                let track_w = (8.0 * scale).round().max(6.0);
+                let track = Rect::new(
+                    pane_layout.outer.right() - track_w - 2.0 * scale,
+                    pane_layout.content.y,
+                    track_w,
+                    pane_layout.content.height,
+                );
+                Some((
+                    pane_layout.id,
+                    pane_layout.content,
+                    track,
+                    history,
+                    offset,
+                    visible,
+                ))
+            })
+            .collect();
+        self.pane_scroll_hits.clear();
+        for (pane_id, content, track, history, offset, visible) in scroll_specs {
+            ui::scrollbar(
+                &mut quads,
+                track,
+                history.saturating_sub(offset),
+                history + visible,
+                visible,
+                theme,
+                scale,
+            );
+            let mut jump_chip = None;
+            if offset > 0 && content.width > 120.0 * scale && content.height > 44.0 * scale {
+                let chip_font = (ui_font_size * 0.80).max(10.0 * scale);
+                let chip_text = if offset == 1 {
+                    "↓ 1 line".to_owned()
+                } else {
+                    format!("↓ {offset} lines")
+                };
+                let text_w = self.renderer.measure_ui_text(&chip_text, chip_font, true);
+                let chip_h = (chip_font * 1.75).max(22.0 * scale).round();
+                let chip_w = (text_w + 18.0 * scale).min(content.width - 24.0 * scale);
+                let chip = Rect::new(
+                    (content.right() - chip_w - 14.0 * scale).max(content.x + 6.0 * scale),
+                    (content.bottom() - chip_h - 6.0 * scale).max(content.y + 4.0 * scale),
+                    chip_w,
+                    chip_h,
+                );
+                let hovered = self.scroll_bottom_hover == Some(pane_id);
+                let radius = chip_h * 0.5;
+                let border = (1.0 * scale).max(1.0);
+                quads.push(Quad::rounded(
+                    chip.x - 1.0 * scale,
+                    chip.y + 2.0 * scale,
+                    chip.width + 2.0 * scale,
+                    chip.height + 2.0 * scale,
+                    radius + 1.0 * scale,
+                    [0.0, 0.0, 0.0, 0.30],
+                ));
+                quads.push(Quad::rounded(
+                    chip.x - border,
+                    chip.y - border,
+                    chip.width + border * 2.0,
+                    chip.height + border * 2.0,
+                    radius + border,
+                    to_linear(
+                        if hovered {
+                            theme.accent
+                        } else {
+                            ui::mix(theme.border, theme.accent, 0.55)
+                        },
+                        1.0,
+                    ),
+                ));
+                quads.push(Quad::rounded(
+                    chip.x,
+                    chip.y,
+                    chip.width,
+                    chip.height,
+                    radius,
+                    to_linear(
+                        if hovered {
+                            theme.sidebar_active
+                        } else {
+                            theme.sidebar_background
+                        },
+                        0.98,
+                    ),
+                ));
+                labels.push(Label {
+                    text: chip_text,
+                    x: chip.x + 9.0 * scale,
+                    y: chip.y + (chip.height - chip_font * 1.3) * 0.5,
+                    width: (chip.width - 14.0 * scale).max(1.0),
+                    font_size: chip_font,
+                    color: if hovered {
+                        theme.foreground
+                    } else {
+                        theme.accent
+                    },
+                    bold: true,
+                });
+                if let Some((_, pane_content, frame, _, _)) =
+                    frames.iter_mut().find(|(id, _, _, _, _)| *id == pane_id)
+                    && let Some(region) =
+                        blank_frame_rect(Arc::make_mut(frame), *pane_content, chip, metrics, theme)
+                {
+                    occlusions.push((pane_id, region.0, region.1, region.2, region.3));
+                }
+                jump_chip = Some(chip);
+            }
+            self.pane_scroll_hits.insert(
+                pane_id,
+                PaneScrollHit {
+                    track,
+                    jump_chip,
+                    history,
+                },
+            );
+        }
+
         if let Some(menu) = &self.branch_menu
             && let Some(anchor) = self
                 .footer_hits
@@ -11089,6 +12222,190 @@ impl WindowState {
             }
         }
 
+        if let Some(bar_layout) = self.search_bar_layout()
+            && let Some(search) = &self.search
+        {
+            let bar = bar_layout.rect;
+            labels.retain(|label| !label_intersects_rect(label, bar));
+            for (pane_id, content, frame, _, _) in frames.iter_mut() {
+                if let Some(region) =
+                    blank_frame_rect(Arc::make_mut(frame), *content, bar, metrics, theme)
+                {
+                    occlusions.push((*pane_id, region.0, region.1, region.2, region.3));
+                }
+            }
+
+            let border = (1.0 * scale).max(1.0);
+            quads.push(Quad::rounded(
+                bar.x - 2.0 * scale,
+                bar.y + 3.0 * scale,
+                bar.width + 4.0 * scale,
+                bar.height + 3.0 * scale,
+                8.0 * scale,
+                [0.0, 0.0, 0.0, 0.34],
+            ));
+            quads.push(Quad::rounded(
+                bar.x - border,
+                bar.y - border,
+                bar.width + border * 2.0,
+                bar.height + border * 2.0,
+                7.0 * scale,
+                to_linear(ui::mix(theme.border, theme.accent, 0.45), 1.0),
+            ));
+            quads.push(Quad::rounded(
+                bar.x,
+                bar.y,
+                bar.width,
+                bar.height,
+                6.0 * scale,
+                to_linear(theme.sidebar_background, 0.99),
+            ));
+            quads.push(Quad::rounded_corners(
+                bar.x,
+                bar.y,
+                bar.width,
+                (2.0 * scale).max(1.5),
+                [6.0 * scale, 6.0 * scale, 0.0, 0.0],
+                to_linear(theme.accent, 0.9),
+            ));
+
+            let count = if search.query.is_empty() {
+                String::new()
+            } else if search.matches.is_empty() {
+                "0/0".to_owned()
+            } else {
+                format!("{}/{}", search.current + 1, search.matches.len())
+            };
+            let font = (ui_font_size * 0.9).max(10.0);
+            let count_font = (ui_font_size * 0.78).max(9.5 * scale);
+            let count_w = if count.is_empty() {
+                0.0
+            } else {
+                self.renderer.measure_ui_text(&count, count_font, true) + 12.0 * scale
+            };
+            let query_right = bar_layout.prev.x - 8.0 * scale - count_w;
+            let preedit = self
+                .ime_preedit
+                .as_ref()
+                .filter(|preedit| preedit.target == ImeTarget::Search(search.pane));
+            let text = if let Some(preedit) = preedit {
+                format!("{}{}▌", search.query, preedit.text)
+            } else if search.query.is_empty() {
+                "Search scrollback…".to_owned()
+            } else {
+                format!("{}▌", search.query)
+            };
+            if self.ime_enabled && self.ime_target() == Some(ImeTarget::Search(search.pane)) {
+                let query_width = self.renderer.measure_ui_text(&search.query, font, false);
+                let x = (bar.x + 10.0 * scale + query_width).min(query_right);
+                self.set_ime_cursor_area(x, bar.y, metrics.width, bar.height);
+            }
+            labels.push(Label {
+                text,
+                x: bar.x + 10.0 * scale,
+                y: bar.y + (bar.height - font * 1.25) * 0.5,
+                width: (query_right - bar.x - 12.0 * scale).max(1.0),
+                font_size: font,
+                color: if search.query.is_empty() && preedit.is_none() {
+                    theme.sidebar_text_dim
+                } else {
+                    theme.foreground
+                },
+                bold: false,
+            });
+            if !count.is_empty() {
+                let count_x = bar_layout.prev.x - 6.0 * scale - count_w;
+                let pill_h = (bar.height - 10.0 * scale).max(14.0 * scale);
+                let pill_y = bar.y + (bar.height - pill_h) * 0.5;
+                quads.push(Quad::rounded(
+                    count_x,
+                    pill_y,
+                    count_w,
+                    pill_h,
+                    4.0 * scale,
+                    to_linear(theme.background, 0.9),
+                ));
+                labels.push(Label {
+                    text: count,
+                    x: count_x + 6.0 * scale,
+                    y: pill_y + (pill_h - count_font * 1.25) * 0.5,
+                    width: (count_w - 8.0 * scale).max(1.0),
+                    font_size: count_font,
+                    color: if search.matches.is_empty() {
+                        theme.diff_remove_text
+                    } else {
+                        theme.accent
+                    },
+                    bold: true,
+                });
+            }
+
+            let buttons = [
+                (SearchBarButton::Prev, bar_layout.prev, "‹"),
+                (SearchBarButton::Next, bar_layout.next, "›"),
+                (SearchBarButton::Close, bar_layout.close, "×"),
+            ];
+            let btn_font = (ui_font_size * 1.0).max(11.0 * scale);
+            for (kind, rect, glyph) in buttons {
+                let hovered = self.search_bar_hover == Some(kind);
+                if hovered {
+                    quads.push(Quad::rounded(
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        4.0 * scale,
+                        to_linear(theme.sidebar_hover, 1.0),
+                    ));
+                }
+                labels.push(Label {
+                    text: glyph.into(),
+                    x: rect.x + (rect.width - btn_font * 0.52) * 0.5,
+                    y: rect.y + (rect.height - btn_font * 1.32) * 0.5,
+                    width: rect.width,
+                    font_size: btn_font,
+                    color: if hovered {
+                        if kind == SearchBarButton::Close {
+                            theme.diff_remove_text
+                        } else {
+                            theme.foreground
+                        }
+                    } else {
+                        theme.sidebar_text_dim
+                    },
+                    bold: hovered,
+                });
+            }
+        }
+
+        if let Some(palette) = &self.palette {
+            let size = self.window.inner_size();
+            let window_size = (size.width.max(1) as f32, size.height.max(1) as f32);
+            let layout =
+                palette::compute_layout(palette, window_size.0, window_size.1, ui_font_size, scale);
+            labels.retain(|label| !label_intersects_rect(label, layout.rect));
+            for (pane_id, content, frame, _, _) in frames.iter_mut() {
+                if let Some(region) =
+                    blank_frame_rect(Arc::make_mut(frame), *content, layout.rect, metrics, theme)
+                {
+                    occlusions.push((*pane_id, region.0, region.1, region.2, region.3));
+                }
+            }
+            for (content, frame) in editor_frame.as_mut().into_iter().chain(diff_frame.as_mut()) {
+                blank_frame_rect(Arc::make_mut(frame), *content, layout.rect, metrics, theme);
+            }
+            palette::build_palette(
+                palette,
+                &config.theme_name,
+                window_size,
+                theme,
+                ui_font_size,
+                scale,
+                &mut quads,
+                &mut labels,
+            );
+        }
+
         if occlusions != self.popup_occlusion {
             for (pane, _, _, _, _) in &self.popup_occlusion {
                 self.dirty_panes.insert(*pane);
@@ -11139,87 +12456,71 @@ impl WindowState {
             None
         };
 
-        if let Some(search) = &self.search
-            && let Some(bar) = self.search_bar_rect()
-        {
-            quads.push(Quad::rounded(
-                bar.x,
-                bar.y,
-                bar.width,
-                bar.height,
-                6.0 * scale,
-                to_linear(theme.sidebar_background, 0.98),
-            ));
-            quads.push(Quad::new(
-                bar.x,
-                bar.y,
-                bar.width,
-                (1.0 * scale).max(1.0),
-                to_linear(theme.accent, 0.9),
-            ));
-            let count = if search.matches.is_empty() {
-                "0/0".to_owned()
-            } else {
-                format!("{}/{}", search.current + 1, search.matches.len())
-            };
-            let preedit = self
-                .ime_preedit
-                .as_ref()
-                .filter(|preedit| preedit.target == ImeTarget::Search(search.pane));
-            let text = if let Some(preedit) = preedit {
-                format!("{}{}▌", search.query, preedit.text)
-            } else if search.query.is_empty() {
-                "Search scrollback…".to_owned()
-            } else {
-                format!("{}▌  {count}", search.query)
-            };
-            let font = (ui_font_size * 0.9).max(10.0);
-            if self.ime_enabled && ime_target == Some(ImeTarget::Search(search.pane)) {
-                let query_width = self.renderer.measure_ui_text(&search.query, font, false);
-                let x = (bar.x + 10.0 * scale + query_width).min(bar.right() - 10.0 * scale);
-                self.set_ime_cursor_area(x, bar.y, metrics.width, bar.height);
-            }
-            labels.push(Label {
-                text,
-                x: bar.x + 10.0 * scale,
-                y: bar.y + (bar.height - font * 1.25) * 0.5,
-                width: (bar.width - 20.0 * scale).max(1.0),
-                font_size: font,
-                color: if search.query.is_empty() && preedit.is_none() {
-                    theme.sidebar_text_dim
-                } else {
-                    theme.foreground
-                },
-                bold: false,
-            });
-        }
-
-        let notice_occlusion = if let Some((message, _)) = self.paste_notice {
+        let notice_occlusion = if let Some(toast) = &self.toast {
             let size = self.window.inner_size();
-            let width = (420.0 * scale)
-                .min(size.width as f32 - 24.0 * scale)
+            let toast_font = (ui_font_size * 0.92).max(11.0 * scale);
+            let text_w = self
+                .renderer
+                .measure_ui_text(&toast.message, toast_font, true);
+            let width = (text_w + 34.0 * scale)
+                .clamp(
+                    160.0 * scale,
+                    (440.0 * scale).min(size.width as f32 - 24.0 * scale),
+                )
                 .max(1.0);
-            let height = 32.0 * scale;
-            let x = (size.width as f32 - width) / 2.0;
-            let y = size.height as f32 - height - 12.0 * scale;
+            let height = (32.0 * scale).round();
+            let x = ((size.width as f32 - width) * 0.5).round();
+            let y = (size.height as f32 - height - 16.0 * scale).round();
+            let rect = Rect::new(x, y, width, height);
+            let accent = match toast.kind {
+                ToastKind::Info => theme.accent,
+                ToastKind::Success => theme.diff_add_text,
+                ToastKind::Error => theme.diff_remove_text,
+            };
+            let border = (1.0 * scale).max(1.0);
+            labels.retain(|label| !label_intersects_rect(label, rect));
+            quads.push(Quad::rounded(
+                x - 2.0 * scale,
+                y + 3.0 * scale,
+                width + 4.0 * scale,
+                height + 3.0 * scale,
+                8.0 * scale,
+                [0.0, 0.0, 0.0, 0.36],
+            ));
+            quads.push(Quad::rounded(
+                x - border,
+                y - border,
+                width + border * 2.0,
+                height + border * 2.0,
+                7.0 * scale,
+                to_linear(ui::mix(theme.border, accent, 0.45), 1.0),
+            ));
             quads.push(Quad::rounded(
                 x,
                 y,
                 width,
                 height,
-                5.0 * scale,
-                to_linear(theme.sidebar_background, 1.0),
+                6.0 * scale,
+                to_linear(theme.sidebar_background, 0.99),
+            ));
+            quads.push(Quad::rounded_corners(
+                x,
+                y,
+                (3.5 * scale).max(3.0),
+                height,
+                [6.0 * scale, 0.0, 0.0, 6.0 * scale],
+                to_linear(accent, 1.0),
             ));
             labels.push(Label {
-                text: message.into(),
-                x: x + 10.0 * scale,
-                y: y + (height - ui_font_size * 1.35) * 0.5,
-                width: (width - 20.0 * scale).max(1.0),
-                font_size: ui_font_size,
+                text: toast.message.clone(),
+                x: x + 14.0 * scale,
+                y: y + (height - toast_font * 1.32) * 0.5,
+                width: (width - 24.0 * scale).max(1.0),
+                font_size: toast_font,
                 color: theme.foreground,
-                bold: false,
+                bold: true,
             });
-            Some(Rect::new(x, y, width, height))
+            Some(rect)
         } else {
             None
         };
@@ -11242,6 +12543,7 @@ impl WindowState {
                     .filter(|(pane, _)| *pane == id.0)
                     .map(|(_, rect)| rect)
                     .or(notice_occlusion),
+                dimmed: multi_pane && *id != focused,
             })
             .collect();
         if let Some((content, frame)) = editor_gutter_frame.as_ref() {
@@ -11254,6 +12556,7 @@ impl WindowState {
                 scroll_shift: self.editor_gutter_scroll_shift,
                 ghost: None,
                 text_occlusion: None,
+                dimmed: false,
             });
         }
         if let Some((content, frame)) = diff_frame.as_ref().or(editor_frame.as_ref()) {
@@ -11277,6 +12580,7 @@ impl WindowState {
                     .filter(|(pane, _)| *pane == 0)
                     .map(|(_, rect)| rect)
                     .or(notice_occlusion),
+                dimmed: false,
             });
         }
 
@@ -11675,6 +12979,17 @@ impl WindowState {
             bold: true,
         });
 
+        let collapse_hovered = self.sidebar_header_hover == Some(SidebarHeaderButton::Collapse);
+        if collapse_hovered {
+            quads.push(Quad::rounded(
+                layout.collapse_button.x,
+                layout.collapse_button.y,
+                layout.collapse_button.width,
+                layout.collapse_button.height,
+                5.0 * scale,
+                to_linear(theme.sidebar_hover, 1.0),
+            ));
+        }
         let collapse_size = ui_font_size * 0.95;
         labels.push(Label {
             text: "«".into(),
@@ -11684,18 +12999,31 @@ impl WindowState {
                 + (layout.collapse_button.height - collapse_size * 1.35) / 2.0,
             width: layout.collapse_button.width,
             font_size: collapse_size,
-            color: theme.sidebar_text_dim,
+            color: if collapse_hovered {
+                theme.sidebar_text
+            } else {
+                theme.sidebar_text_dim
+            },
             bold: false,
         });
 
-        quads.push(Quad::new(
+        let mode_hovered = self.sidebar_header_hover == Some(SidebarHeaderButton::Mode);
+        quads.push(Quad::rounded(
             layout.mode_button.x,
             layout.mode_button.y,
             layout.mode_button.width,
             layout.mode_button.height,
-            to_linear(theme.sidebar_hover, 1.0),
+            5.0 * scale,
+            to_linear(
+                if mode_hovered {
+                    theme.sidebar_active
+                } else {
+                    theme.sidebar_hover
+                },
+                1.0,
+            ),
         ));
-        let mode_size = ui_font_size * 0.95;
+        let mode_size = ui_font_size * 0.9;
         let mode_label = match layout.mode {
             SidebarMode::Terminals => "E",
             SidebarMode::Files => "T",
@@ -11707,9 +13035,20 @@ impl WindowState {
             width: layout.mode_button.width,
             font_size: mode_size,
             color: theme.accent,
-            bold: false,
+            bold: true,
         });
 
+        let new_hovered = self.sidebar_header_hover == Some(SidebarHeaderButton::New);
+        if new_hovered {
+            quads.push(Quad::rounded(
+                layout.new_button.x,
+                layout.new_button.y,
+                layout.new_button.width,
+                layout.new_button.height,
+                5.0 * scale,
+                to_linear(theme.sidebar_hover, 1.0),
+            ));
+        }
         let action_size = ui_font_size * 1.15;
         let action_label = match layout.mode {
             SidebarMode::Terminals => "+",
@@ -11722,10 +13061,28 @@ impl WindowState {
             width: layout.new_button.width,
             font_size: action_size,
             color: theme.accent,
-            bold: false,
+            bold: new_hovered,
         });
 
         if layout.mode == SidebarMode::Terminals {
+            let profiles_hovered = self.sidebar_header_hover == Some(SidebarHeaderButton::Profiles);
+            if profiles_hovered || layout.profile_menu {
+                quads.push(Quad::rounded(
+                    layout.profile_button.x,
+                    layout.profile_button.y,
+                    layout.profile_button.width,
+                    layout.profile_button.height,
+                    4.0 * scale,
+                    to_linear(
+                        if layout.profile_menu {
+                            theme.sidebar_active
+                        } else {
+                            theme.sidebar_hover
+                        },
+                        1.0,
+                    ),
+                ));
+            }
             let chevron_size = ui_font_size * 0.9;
             labels.push(Label {
                 text: "▾".into(),
@@ -11735,7 +13092,7 @@ impl WindowState {
                     + (layout.profile_button.height - chevron_size * 1.35) / 2.0,
                 width: layout.profile_button.width,
                 font_size: chevron_size,
-                color: if layout.profile_menu {
+                color: if layout.profile_menu || profiles_hovered {
                     theme.accent
                 } else {
                     theme.sidebar_text_dim
@@ -11753,11 +13110,12 @@ impl WindowState {
                 let hovered = self.sidebar.hovered_profile == Some(item.index);
                 let selected = self.sidebar.profile_selected == item.index;
                 if hovered || selected {
-                    quads.push(Quad::new(
-                        item.rect.x,
-                        item.rect.y,
-                        item.rect.width,
-                        item.rect.height,
+                    quads.push(Quad::rounded(
+                        item.rect.x + 4.0 * scale,
+                        item.rect.y + 1.0 * scale,
+                        (item.rect.width - 8.0 * scale).max(1.0),
+                        (item.rect.height - 2.0 * scale).max(1.0),
+                        5.0 * scale,
                         to_linear(
                             if selected {
                                 theme.sidebar_active
@@ -11769,11 +13127,12 @@ impl WindowState {
                     ));
                 }
                 if selected {
-                    quads.push(Quad::new(
-                        item.rect.x,
-                        item.rect.y,
+                    quads.push(Quad::rounded(
+                        item.rect.x + 5.0 * scale,
+                        item.rect.y + 5.0 * scale,
+                        (2.5 * scale).max(2.0),
+                        (item.rect.height - 10.0 * scale).max(4.0),
                         2.0 * scale,
-                        item.rect.height,
                         to_linear(theme.accent, 1.0),
                     ));
                 }
@@ -11872,36 +13231,43 @@ impl WindowState {
             SidebarMode::Terminals => {
                 let hovered_tab = self.sidebar.hovered;
                 let hovered_pane = self.sidebar.hovered_pane;
+                let cx = self.cursor_position.x as f32;
+                let cy = self.cursor_position.y as f32;
 
                 for row in &layout.rows {
                     match row {
                         SidebarRow::Workspace(item) => {
                             let is_hovered = Some(item.tab) == hovered_tab;
+                            let card_x = item.rect.x + 4.0 * scale;
+                            let card_w = (item.rect.width - 8.0 * scale).max(1.0);
                             if item.is_active || is_hovered {
                                 let background = if item.is_active {
                                     theme.sidebar_active
                                 } else {
                                     theme.sidebar_hover
                                 };
-                                quads.push(Quad::new(
-                                    item.rect.x,
-                                    item.rect.y,
-                                    item.rect.width,
-                                    item.rect.height,
+                                quads.push(Quad::rounded(
+                                    card_x,
+                                    item.rect.y + 1.0 * scale,
+                                    card_w,
+                                    (item.rect.height - 2.0 * scale).max(1.0),
+                                    5.0 * scale,
                                     to_linear(background, 1.0),
                                 ));
                             }
                             if item.is_active {
-                                quads.push(Quad::new(
-                                    item.rect.x,
-                                    item.rect.y,
+                                quads.push(Quad::rounded(
+                                    card_x + 1.0 * scale,
+                                    item.rect.y + 5.0 * scale,
+                                    (2.5 * scale).max(2.0),
+                                    (item.rect.height - 10.0 * scale).max(4.0),
                                     2.0 * scale,
-                                    item.rect.height,
                                     to_linear(theme.accent, 1.0),
                                 ));
                             }
 
                             let tab = self.workspace.tabs.iter().find(|tab| tab.id == item.tab);
+                            let is_pinned = tab.is_some_and(|tab| tab.pinned);
 
                             if item.pane_count > 1 {
                                 let chevron_size = ui_font_size * 0.82;
@@ -11926,15 +13292,22 @@ impl WindowState {
                                 self.rename.as_ref().filter(|rename| rename.tab == item.tab);
                             let (title, title_color, title_bold) = match renaming {
                                 Some(rename) => (format!("{}▌", rename.text), theme.accent, true),
-                                None => (
-                                    tab.map(|tab| tab.title.clone()).unwrap_or_default(),
-                                    if item.is_active {
-                                        theme.sidebar_text
-                                    } else {
-                                        theme.sidebar_text_dim
-                                    },
-                                    item.is_active,
-                                ),
+                                None => {
+                                    let raw = tab.map(|tab| tab.title.clone()).unwrap_or_default();
+                                    let display =
+                                        if is_pinned { format!("◆ {raw}") } else { raw };
+                                    (
+                                        display,
+                                        if item.is_active {
+                                            theme.sidebar_text
+                                        } else if is_pinned {
+                                            ui::mix(theme.sidebar_text, theme.accent, 0.25)
+                                        } else {
+                                            theme.sidebar_text_dim
+                                        },
+                                        item.is_active || is_pinned,
+                                    )
+                                }
                             };
                             labels.push(Label {
                                 text: title,
@@ -11953,7 +13326,7 @@ impl WindowState {
                                     y: item.close.y
                                         + (item.close.height - ui_font_size * 1.35) / 2.0,
                                     width: 16.0 * scale,
-                                    font_size: ui_font_size * 0.7,
+                                    font_size: ui_font_size * 0.72,
                                     color: theme.sidebar_text_dim,
                                     bold: false,
                                 });
@@ -11969,7 +13342,21 @@ impl WindowState {
                                 );
                             }
 
-                            push_close_icon(&mut *quads, item.close, scale, theme.sidebar_text);
+                            if is_hovered || item.is_active {
+                                let close_hot = item.close.contains(cx, cy);
+                                push_close_icon(
+                                    &mut *quads,
+                                    item.close,
+                                    scale,
+                                    if close_hot {
+                                        theme.diff_remove_text
+                                    } else if is_hovered {
+                                        theme.sidebar_text
+                                    } else {
+                                        theme.sidebar_text_dim
+                                    },
+                                );
+                            }
                         }
                         SidebarRow::Pane(item) => {
                             let is_hovered = Some(item.pane) == hovered_pane;
@@ -11979,20 +13366,22 @@ impl WindowState {
                                 } else {
                                     theme.sidebar_hover
                                 };
-                                quads.push(Quad::new(
-                                    item.rect.x + 12.0 * scale,
-                                    item.rect.y,
-                                    (item.rect.width - 12.0 * scale).max(1.0),
-                                    item.rect.height,
+                                quads.push(Quad::rounded(
+                                    item.rect.x + 14.0 * scale,
+                                    item.rect.y + 1.0 * scale,
+                                    (item.rect.width - 18.0 * scale).max(1.0),
+                                    (item.rect.height - 2.0 * scale).max(1.0),
+                                    5.0 * scale,
                                     to_linear(background, 1.0),
                                 ));
                             }
                             if item.is_focused {
-                                quads.push(Quad::new(
-                                    item.rect.x + 12.0 * scale,
-                                    item.rect.y,
+                                quads.push(Quad::rounded(
+                                    item.rect.x + 15.0 * scale,
+                                    item.rect.y + 5.0 * scale,
+                                    (2.5 * scale).max(2.0),
+                                    (item.rect.height - 10.0 * scale).max(4.0),
                                     2.0 * scale,
-                                    item.rect.height,
                                     to_linear(theme.accent, 1.0),
                                 ));
                             }
@@ -12049,7 +13438,21 @@ impl WindowState {
                                 );
                             }
 
-                            push_close_icon(&mut *quads, item.close, scale, theme.sidebar_text);
+                            if is_hovered || item.is_focused {
+                                let close_hot = item.close.contains(cx, cy);
+                                push_close_icon(
+                                    &mut *quads,
+                                    item.close,
+                                    scale,
+                                    if close_hot {
+                                        theme.diff_remove_text
+                                    } else if is_hovered {
+                                        theme.sidebar_text
+                                    } else {
+                                        theme.sidebar_text_dim
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -12075,21 +13478,23 @@ impl WindowState {
                         } else {
                             theme.sidebar_hover
                         };
-                        quads.push(Quad::new(
-                            item.rect.x,
-                            item.rect.y,
-                            item.rect.width,
-                            item.rect.height,
+                        quads.push(Quad::rounded(
+                            item.rect.x + 4.0 * scale,
+                            item.rect.y + 1.0 * scale,
+                            (item.rect.width - 8.0 * scale).max(1.0),
+                            (item.rect.height - 2.0 * scale).max(1.0),
+                            5.0 * scale,
                             to_linear(background, 1.0),
                         ));
                     }
 
                     if is_open {
-                        quads.push(Quad::new(
-                            item.rect.x,
-                            item.rect.y,
+                        quads.push(Quad::rounded(
+                            item.rect.x + 5.0 * scale,
+                            item.rect.y + 4.0 * scale,
+                            (2.5 * scale).max(2.0),
+                            (item.rect.height - 8.0 * scale).max(4.0),
                             2.0 * scale,
-                            item.rect.height,
                             to_linear(theme.accent, 1.0),
                         ));
                     }
@@ -12101,7 +13506,7 @@ impl WindowState {
                         "·"
                     };
                     let x = item.label.x + indent;
-                    let width = (item.rect.right() - x - 4.0 * scale).max(1.0);
+                    let width = (item.rect.right() - x - 6.0 * scale).max(1.0);
 
                     labels.push(Label {
                         text: format!("{icon} {}", row.name),
@@ -12135,6 +13540,21 @@ impl WindowState {
                     });
                 }
             }
+        }
+
+        if layout.max_scroll > 0.0 {
+            let total_height = (layout.list.height + layout.max_scroll).round().max(1.0) as usize;
+            let visible_height = layout.list.height.round().max(1.0) as usize;
+            let scroll_offset = self.sidebar.scroll.clamp(0.0, layout.max_scroll).round() as usize;
+            ui::scrollbar(
+                quads,
+                layout.list,
+                scroll_offset,
+                total_height,
+                visible_height,
+                theme,
+                scale,
+            );
         }
     }
 
@@ -12212,6 +13632,103 @@ impl WindowState {
                     bold: false,
                 });
             }
+        }
+
+        // Compact quick-launcher chips on the right of the titlebar.
+        let chip_font = (ui_font_size * 0.78).max(9.5 * scale);
+        let chip_line = chip_font * 1.3;
+        let chip_border = (1.0 * scale).max(1.0);
+        let attention_agents = self.agent_snapshot.attention_count();
+        let any_agents = !self.agent_snapshot.rows.is_empty();
+        let palette_label = if cfg!(target_os = "macos") {
+            "⌘⇧P Cmd"
+        } else {
+            "Ctrl+P"
+        };
+        let chips: [(TitleButton, Rect, &str, bool); 5] = [
+            (TitleButton::Palette, layout.palette, palette_label, false),
+            (TitleButton::Git, layout.git, "Git", false),
+            (TitleButton::Review, layout.review, "Review", false),
+            (TitleButton::Agents, layout.agents, "Agents", false),
+            (TitleButton::Ide, layout.ide, "IDE", true),
+        ];
+        for (btn, rect, text, accented) in chips {
+            if rect.width <= 1.0 || rect.height <= 1.0 {
+                continue;
+            }
+            let hovered = self.title_hover == Some(btn)
+                || (btn == TitleButton::Palette && self.palette.is_some());
+            let radius = 5.0 * scale;
+            let border_color = if hovered {
+                theme.accent
+            } else if accented {
+                ui::mix(theme.border, theme.accent, 0.5)
+            } else {
+                theme.border
+            };
+            let fill_color = if hovered {
+                theme.sidebar_active
+            } else if accented {
+                ui::mix(theme.sidebar_background, theme.accent, 0.14)
+            } else {
+                ui::mix(theme.sidebar_background, theme.sidebar_hover, 0.55)
+            };
+            quads.push(Quad::rounded(
+                rect.x - chip_border,
+                rect.y - chip_border,
+                rect.width + chip_border * 2.0,
+                rect.height + chip_border * 2.0,
+                radius + chip_border,
+                to_linear(border_color, 0.9),
+            ));
+            quads.push(Quad::rounded(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                radius,
+                to_linear(fill_color, 1.0),
+            ));
+            let text_w = self
+                .renderer
+                .measure_ui_text(text, chip_font, accented || hovered);
+            let show_agent_dot = btn == TitleButton::Agents && any_agents;
+            let dot_pad = if show_agent_dot { 8.0 * scale } else { 0.0 };
+            let text_x = (rect.x + (rect.width - text_w - dot_pad) * 0.5 + dot_pad)
+                .max(rect.x + 4.0 * scale);
+            if show_agent_dot {
+                let dot_color = if attention_agents > 0 {
+                    theme.accent
+                } else {
+                    theme.diff_add_text
+                };
+                let dot = (5.0 * scale).max(4.0);
+                quads.push(Quad::rounded(
+                    text_x - dot - 4.0 * scale,
+                    rect.y + (rect.height - dot) * 0.5,
+                    dot,
+                    dot,
+                    dot * 0.5,
+                    to_linear(dot_color, 1.0),
+                ));
+            }
+            labels.push(Label {
+                text: text.to_owned(),
+                x: text_x,
+                y: rect.y + (rect.height - chip_line) * 0.5,
+                width: (rect.right() - text_x - 3.0 * scale).max(1.0),
+                font_size: chip_font,
+                color: if accented || hovered {
+                    if accented && !hovered {
+                        theme.accent
+                    } else {
+                        theme.foreground
+                    }
+                } else {
+                    theme.sidebar_text_dim
+                },
+                bold: accented || hovered,
+            });
         }
 
         let about_active = self.about_open || self.title_hover == Some(TitleButton::About);
@@ -12304,7 +13821,12 @@ impl WindowState {
                             color,
                         );
                     }
-                    TitleButton::About => {}
+                    TitleButton::Palette
+                    | TitleButton::Git
+                    | TitleButton::Review
+                    | TitleButton::Agents
+                    | TitleButton::Ide
+                    | TitleButton::About => {}
                 }
             }
         }
@@ -13150,6 +14672,24 @@ struct PaneFooterStyle<'a> {
     scale: f32,
     ui_font_size: f32,
     theme: &'a Theme,
+    hovered: Option<FooterPart>,
+    agent_badge: Option<(&'a str, &'a AgentState)>,
+}
+
+fn format_compact_cwd(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        && let Ok(stripped) = path.strip_prefix(&home)
+    {
+        let rel = stripped.display().to_string();
+        if rel.is_empty() {
+            return "~".to_owned();
+        }
+        return format!("~/{rel}");
+    }
+    raw
 }
 
 fn build_pane_footer(
@@ -13164,24 +14704,16 @@ fn build_pane_footer(
         scale,
         ui_font_size,
         theme,
+        hovered,
+        agent_badge,
     } = style;
 
     let mut hits = FooterHits::default();
 
-    if footer.width <= 1.0 || footer.height <= 1.0 {
+    if footer.width <= 1.0 || footer.height < 6.0 * scale {
         return hits;
     }
 
-    let Some(status) = &pane.git_status else {
-        return hits;
-    };
-    if footer.height < 6.0 * scale {
-        return hits;
-    }
-
-    // Keep the usual footer size at the bottom. The strip above it belongs to
-    // the pane background (already painted with the TUI color), so it no
-    // longer shows as an app-colored margin.
     let bottom_margin = (6.0 * scale).max(2.0);
     let available = (footer.height - bottom_margin).max(1.0);
     let block_height = (22.0 * scale).min(available);
@@ -13201,6 +14733,145 @@ fn build_pane_footer(
     let y = footer.bottom() - bottom_margin - pill_height;
     let text_y = y + (pill_height - line) / 2.0;
 
+    // Optional right-aligned live Agent pill when an agent is running in this pane.
+    let mut right_limit = footer.right() - edge;
+    if let Some((agent_label, state)) = agent_badge {
+        let state_label = match state {
+            AgentState::Working => "Working",
+            AgentState::Blocked(_) | AgentState::Attention => "Attention",
+            AgentState::Done => "Done",
+            AgentState::Error => "Error",
+            AgentState::Idle | AgentState::Detected => "Active",
+        };
+        let badge_text = format!("{agent_label} · {state_label}");
+        let dot = (5.0 * scale).max(4.0);
+        let text_w = renderer.measure_ui_text(&badge_text, font, true);
+        let badge_w = padding * 2.0 + dot + 6.0 * scale + text_w;
+        if badge_w + edge * 2.0 < footer.width * 0.55 {
+            let bx = right_limit - badge_w;
+            let agent_hovered = hovered == Some(FooterPart::Agent);
+            let state_color = agent_state_color(theme, state);
+            quads.push(Quad::rounded(
+                bx - border,
+                y - border,
+                badge_w + border * 2.0,
+                pill_height + border * 2.0,
+                radius + border,
+                to_linear(
+                    if agent_hovered {
+                        state_color
+                    } else {
+                        ui::mix(theme.border, state_color, 0.5)
+                    },
+                    1.0,
+                ),
+            ));
+            quads.push(Quad::rounded(
+                bx,
+                y,
+                badge_w,
+                pill_height,
+                radius,
+                to_linear(
+                    if agent_hovered {
+                        theme.sidebar_active
+                    } else {
+                        theme.sidebar_background
+                    },
+                    1.0,
+                ),
+            ));
+            quads.push(Quad::rounded(
+                bx + padding,
+                y + (pill_height - dot) * 0.5,
+                dot,
+                dot,
+                dot * 0.5,
+                to_linear(state_color, 1.0),
+            ));
+            labels.push(Label {
+                text: badge_text,
+                x: bx + padding + dot + 6.0 * scale,
+                y: text_y,
+                width: (text_w + 4.0 * scale).max(1.0),
+                font_size: font,
+                color: if agent_hovered {
+                    theme.foreground
+                } else {
+                    theme.sidebar_text
+                },
+                bold: true,
+            });
+            hits.agent = Some(Rect::new(bx, y, badge_w, pill_height));
+            right_limit = bx - gap;
+        }
+    }
+
+    let usable_width = (right_limit - (footer.x + edge)).max(0.0);
+
+    let Some(status) = &pane.git_status else {
+        // Non-Git pane: render a clean subtle CWD breadcrumb chip so the footer
+        // stays informative and clickable (opens the Files sidebar).
+        if let Some(cwd) = &pane.cwd
+            && usable_width > 64.0 * scale
+        {
+            let compact = format_compact_cwd(cwd);
+            let max_text = (usable_width - padding * 2.0).max(0.0);
+            let display = truncate_to_width(&compact, max_text, font, false, renderer);
+            if !display.is_empty() {
+                let text_w = renderer.measure_ui_text(&display, font, false);
+                let pill_w = (text_w + padding * 2.0).min(usable_width);
+                let x = footer.x + edge;
+                let cwd_hovered = hovered == Some(FooterPart::Cwd);
+                quads.push(Quad::rounded(
+                    x - border,
+                    y - border,
+                    pill_w + border * 2.0,
+                    pill_height + border * 2.0,
+                    radius + border,
+                    to_linear(
+                        if cwd_hovered {
+                            theme.accent
+                        } else {
+                            theme.border
+                        },
+                        0.85,
+                    ),
+                ));
+                quads.push(Quad::rounded(
+                    x,
+                    y,
+                    pill_w,
+                    pill_height,
+                    radius,
+                    to_linear(
+                        if cwd_hovered {
+                            theme.sidebar_active
+                        } else {
+                            theme.sidebar_background
+                        },
+                        0.92,
+                    ),
+                ));
+                labels.push(Label {
+                    text: display,
+                    x: x + padding,
+                    y: text_y,
+                    width: (pill_w - padding * 2.0).max(1.0),
+                    font_size: font,
+                    color: if cwd_hovered {
+                        theme.sidebar_text
+                    } else {
+                        theme.sidebar_text_dim
+                    },
+                    bold: false,
+                });
+                hits.cwd = Some(Rect::new(x, y, pill_w, pill_height));
+            }
+        }
+        return hits;
+    };
+
     let branch_icon = (font * 0.95).max(10.0 * scale);
     let icon_gap = 6.0 * scale;
 
@@ -13212,11 +14883,11 @@ fn build_pane_footer(
     let changes_width =
         padding * 2.0 + changes_icon + icon_gap + additions_width + gap + deletions_width;
 
-    let can_show_changes = footer.width >= changes_width + edge * 2.0 + 60.0 * scale;
+    let can_show_changes = usable_width >= changes_width + 60.0 * scale;
     let branch_max = if can_show_changes {
-        footer.width - edge * 2.0 - changes_width - gap
+        usable_width - changes_width - gap
     } else {
-        footer.width - edge * 2.0
+        usable_width
     }
     .max(0.0);
 
@@ -13228,13 +14899,21 @@ fn build_pane_footer(
         let branch_text_width = renderer.measure_ui_text(&branch, font, true);
         let width = (branch_text_width + padding * 2.0 + branch_icon + icon_gap).min(branch_max);
         let x = footer.x + edge;
+        let branch_hovered = hovered == Some(FooterPart::Branch);
         quads.push(Quad::rounded(
             x - border,
             y - border,
             width + border * 2.0,
             pill_height + border * 2.0,
             radius + border,
-            to_linear(theme.border, 1.0),
+            to_linear(
+                if branch_hovered {
+                    theme.accent
+                } else {
+                    theme.border
+                },
+                1.0,
+            ),
         ));
         quads.push(Quad::rounded(
             x,
@@ -13242,7 +14921,14 @@ fn build_pane_footer(
             width,
             pill_height,
             radius,
-            to_linear(theme.sidebar_active, 1.0),
+            to_linear(
+                if branch_hovered {
+                    ui::mix(theme.sidebar_active, theme.accent, 0.14)
+                } else {
+                    theme.sidebar_active
+                },
+                1.0,
+            ),
         ));
         push_branch_icon(
             quads,
@@ -13258,7 +14944,11 @@ fn build_pane_footer(
             y: text_y,
             width: (width - padding * 2.0 - branch_icon - icon_gap).max(1.0),
             font_size: font,
-            color: theme.sidebar_text,
+            color: if branch_hovered {
+                theme.foreground
+            } else {
+                theme.sidebar_text
+            },
             bold: true,
         });
         branch_width = width;
@@ -13276,6 +14966,7 @@ fn build_pane_footer(
         } else {
             0.0
         };
+    let changes_hovered = hovered == Some(FooterPart::Changes);
     hits.changes = Some(Rect::new(changes_x, y, changes_width, pill_height));
     quads.push(Quad::rounded(
         changes_x - border,
@@ -13283,7 +14974,14 @@ fn build_pane_footer(
         changes_width + border * 2.0,
         pill_height + border * 2.0,
         radius + border,
-        to_linear(theme.border, 1.0),
+        to_linear(
+            if changes_hovered {
+                theme.accent
+            } else {
+                theme.border
+            },
+            1.0,
+        ),
     ));
     quads.push(Quad::rounded(
         changes_x,
@@ -13362,6 +15060,45 @@ fn build_pane_footer(
         color: deletions_color,
         bold: true,
     });
+
+    // If plenty of horizontal room remains, show a subtle clickable CWD chip beside Git pills.
+    let cwd_x = changes_x + changes_width + gap;
+    let cwd_room = right_limit - cwd_x;
+    if let Some(cwd) = &pane.cwd
+        && cwd_room > 90.0 * scale
+    {
+        let compact = format_compact_cwd(cwd);
+        let display = truncate_to_width(&compact, cwd_room - padding * 1.5, font, false, renderer);
+        if !display.is_empty() {
+            let text_w = renderer.measure_ui_text(&display, font, false);
+            let pill_w = (text_w + padding * 1.5).min(cwd_room);
+            let cwd_hovered = hovered == Some(FooterPart::Cwd);
+            if cwd_hovered {
+                quads.push(Quad::rounded(
+                    cwd_x,
+                    y,
+                    pill_w,
+                    pill_height,
+                    radius,
+                    to_linear(theme.sidebar_hover, 0.9),
+                ));
+            }
+            labels.push(Label {
+                text: display,
+                x: cwd_x + padding * 0.75,
+                y: text_y,
+                width: (pill_w - padding).max(1.0),
+                font_size: font * 0.92,
+                color: if cwd_hovered {
+                    theme.sidebar_text
+                } else {
+                    theme.sidebar_text_dim
+                },
+                bold: false,
+            });
+            hits.cwd = Some(Rect::new(cwd_x, y, pill_w, pill_height));
+        }
+    }
 
     hits
 }
@@ -13780,6 +15517,8 @@ fn push_cursor_quads(
     frame: &Frame,
     metrics: CellMetrics,
     theme: &Theme,
+    focused: bool,
+    scale: f32,
 ) {
     let Some(cursor) = frame.cursor else {
         return;
@@ -13788,27 +15527,37 @@ fn push_cursor_quads(
     let x = content.x + cursor.col as f32 * metrics.width;
     let y = content.y + cursor.row as f32 * metrics.height;
 
+    if !focused {
+        push_rect_outline(
+            quads,
+            Rect::new(x, y, metrics.width, metrics.height),
+            (1.25 * scale).max(1.0),
+            to_linear(theme.cursor, 0.45),
+        );
+        return;
+    }
+
     match cursor.shape {
         CursorShapeKind::Block => quads.push(Quad::new(
             x,
             y,
             metrics.width,
             metrics.height,
-            to_linear(theme.cursor, 0.5),
+            to_linear(theme.cursor, 0.55),
         )),
         CursorShapeKind::Beam => quads.push(Quad::new(
             x,
             y,
-            2.0,
+            (2.0 * scale).max(2.0),
             metrics.height,
-            to_linear(theme.cursor, 0.9),
+            to_linear(theme.cursor, 0.92),
         )),
         CursorShapeKind::Underline => quads.push(Quad::new(
             x,
-            y + metrics.height - 2.0,
+            y + metrics.height - (2.0 * scale).max(2.0),
             metrics.width,
-            2.0,
-            to_linear(theme.cursor, 0.9),
+            (2.0 * scale).max(2.0),
+            to_linear(theme.cursor, 0.92),
         )),
     }
 }

@@ -3,6 +3,10 @@ use super::*;
 #[test]
 fn menu_ids_map_to_actions() {
     assert_eq!(
+        Action::from_menu_id("command-palette"),
+        Some(Action::CommandPalette)
+    );
+    assert_eq!(
         Action::from_menu_id("open-explorer"),
         Some(Action::Explorer)
     );

@@ -1,13 +1,17 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(0);
 
 fn scratch_file(contents: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let seq = NEXT_SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "f-terminal-editor-{}-{nanos}.txt",
+        "f-terminal-editor-{}-{nanos}-{seq}.txt",
         std::process::id()
     ));
     fs::write(&path, contents).unwrap();

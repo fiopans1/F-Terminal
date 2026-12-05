@@ -32,6 +32,8 @@ pub struct PaneLayer<'a> {
     pub ghost: Option<GhostText>,
     /// Opaque overlay on top of a text row (for example IME composition).
     pub text_occlusion: Option<Rect>,
+    /// Dim text contrast subtly for unfocused panes in a split view.
+    pub dimmed: bool,
 }
 
 /// A simple single-color label for the sidebar and other chrome.

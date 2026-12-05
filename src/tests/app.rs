@@ -12,6 +12,17 @@ fn title_bar_controls_fit_without_overlaps() {
     assert!(layout.close.right() <= 1100.0);
     assert!(layout.about.right() <= 1100.0);
     assert!(layout.title.right() <= layout.about.x);
+    assert!(layout.palette.width > 0.0);
+    assert!(layout.ide.right() <= layout.about.x);
+    assert!(layout.title.right() <= layout.palette.x);
+    assert_eq!(
+        layout.button_at(layout.palette.x + 4.0, middle),
+        Some(TitleButton::Palette)
+    );
+    assert_eq!(
+        layout.button_at(layout.ide.x + 4.0, middle),
+        Some(TitleButton::Ide)
+    );
     assert_eq!(
         layout.button_at(layout.about.x + 2.0, middle),
         Some(TitleButton::About)

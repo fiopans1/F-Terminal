@@ -5826,6 +5826,7 @@ impl IdeWindow {
                 scroll_shift: 0,
                 ghost: None,
                 text_occlusion: modal_occlusion,
+                dimmed: false,
             })
             .collect();
 

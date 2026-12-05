@@ -20,6 +20,7 @@ mod ide_window;
 mod input;
 mod layout;
 mod menu;
+mod palette;
 mod process;
 mod pty;
 mod render;

@@ -157,6 +157,8 @@ pub enum UserEvent {
     MarkAllAgentsSeen,
     /// Change the terminal font size at runtime.
     SetFontSize(f32),
+    /// Switch the color theme at runtime (optionally persisting to `config.toml`).
+    SetTheme { name: String, persist: bool },
     /// Syntax highlighting result from the background worker.
     Highlight {
         generation: u64,

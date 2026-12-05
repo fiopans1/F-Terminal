@@ -309,8 +309,24 @@ impl Terminal {
         self.term.grid().display_offset()
     }
 
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
     pub fn scroll(&mut self, scroll: Scroll) {
         self.term.scroll_display(scroll);
+    }
+
+    pub fn scroll_to_offset(&mut self, target_offset: usize) -> bool {
+        let clamped = target_offset.min(self.history_size());
+        let current = self.display_offset();
+        if clamped == current {
+            return false;
+        }
+        let delta = clamped as isize - current as isize;
+        let delta = delta.clamp(i32::MIN as isize, i32::MAX as isize) as i32;
+        self.term.scroll_display(Scroll::Delta(delta));
+        self.display_offset() != current
     }
 
     pub fn scroll_to_point(&mut self, point: Point) -> bool {

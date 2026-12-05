@@ -1867,6 +1867,7 @@ impl ReviewWindow {
                     scroll_shift: 0,
                     ghost: None,
                     text_occlusion: None,
+                    dimmed: false,
                 });
             }
 

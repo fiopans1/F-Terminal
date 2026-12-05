@@ -146,6 +146,7 @@ struct PaneTextBuffers {
     rows: Vec<Buffer>,
     cols: usize,
     width_bits: u32,
+    dimmed: bool,
 }
 
 pub struct TextPipeline {
@@ -349,6 +350,7 @@ impl TextPipeline {
                 buffers.cols != pane.frame.cols
                     || buffers.rows.len() != pane.frame.rows.len()
                     || buffers.width_bits != width_bits
+                    || buffers.dimmed != pane.dimmed
             });
             if reset {
                 let rows = pane
@@ -363,6 +365,7 @@ impl TextPipeline {
                         rows,
                         cols: pane.frame.cols,
                         width_bits,
+                        dimmed: pane.dimmed,
                     },
                 );
             }
@@ -379,6 +382,7 @@ impl TextPipeline {
                 metrics: *metrics,
                 width: pane.content.width,
                 theme,
+                dimmed: pane.dimmed,
             };
             let dirty_rows = if reset || pane.dirty_rows.is_none() {
                 None
@@ -633,6 +637,7 @@ struct RowBufferStyle<'a> {
     metrics: CellMetrics,
     width: f32,
     theme: &'a Theme,
+    dimmed: bool,
 }
 
 fn fill_row_buffer(
@@ -647,15 +652,19 @@ fn fill_row_buffer(
         metrics,
         width,
         theme,
+        dimmed,
     } = style;
     buffer.set_metrics(Metrics::new(font_size, metrics.height));
     buffer.set_size(Some(width.max(1.0)), Some(metrics.height));
 
-    let default_attrs = Attrs::new().family(Family::Name(family)).color(Color::rgb(
-        theme.foreground.r,
-        theme.foreground.g,
-        theme.foreground.b,
-    ));
+    let fg = if dimmed {
+        crate::ui::mix(theme.foreground, theme.background, 0.28)
+    } else {
+        theme.foreground
+    };
+    let default_attrs = Attrs::new()
+        .family(Family::Name(family))
+        .color(Color::rgb(fg.r, fg.g, fg.b));
 
     if row.text.is_empty() {
         buffer.set_text(" ", &default_attrs, Shaping::Basic, None);
@@ -671,11 +680,14 @@ fn fill_row_buffer(
         if text.is_empty() {
             continue;
         }
-        let mut attrs = Attrs::new().family(Family::Name(family)).color(Color::rgb(
-            run.color.r,
-            run.color.g,
-            run.color.b,
-        ));
+        let color = if dimmed {
+            crate::ui::mix(run.color, theme.background, 0.28)
+        } else {
+            run.color
+        };
+        let mut attrs = Attrs::new()
+            .family(Family::Name(family))
+            .color(Color::rgb(color.r, color.g, color.b));
         if run.font.contains(Flags::BOLD) {
             attrs = attrs.weight(Weight::BOLD);
         }

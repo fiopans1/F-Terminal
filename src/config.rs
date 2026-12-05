@@ -44,6 +44,8 @@ pub struct Config {
     pub shell: Option<String>,
     /// Treat Option/Alt as Meta (prefixed with ESC) instead of composing text.
     pub option_as_meta: bool,
+    /// Canonical name of the active color theme preset.
+    pub theme_name: String,
     /// Color palette.
     pub theme: Theme,
     /// Scrollback for panes in the active session.
@@ -159,6 +161,7 @@ impl Default for Config {
             // On macOS Option is used for characters like @ and accents on
             // non-US layouts, so keep composition enabled by default there.
             option_as_meta: cfg!(not(target_os = "macos")),
+            theme_name: "foundry".to_owned(),
             theme: Theme::foundry(),
             scrollback_lines: 6_000,
             hidden_scrollback_lines: 3_000,
@@ -370,7 +373,11 @@ impl FileConfig {
         }
         if let Some(theme) = self.appearance.theme {
             let normalized = theme.trim().to_ascii_lowercase();
-            if let Some(palette) = Theme::from_name(&normalized) {
+            if let (Some(canonical), Some(palette)) = (
+                Theme::canonical_name(&normalized),
+                Theme::from_name(&normalized),
+            ) {
+                config.theme_name = canonical.to_owned();
                 config.theme = palette;
             } else {
                 log::warn!("unknown theme {theme:?}; using foundry");
@@ -534,6 +541,17 @@ fn shell_quote(arg: &str) -> String {
 /// Persist a runtime font-size change in `config.toml`, keeping the rest of
 /// the file (comments and other sections) untouched.
 pub fn save_font_size(font_size: f32) -> std::io::Result<()> {
+    save_appearance_value("font_size", &format!("font_size = {font_size:.1}"))
+}
+
+/// Persist a runtime theme change in `config.toml`, keeping the rest of
+/// the file (comments and other sections) untouched.
+pub fn save_theme(theme_name: &str) -> std::io::Result<()> {
+    let canonical = Theme::canonical_name(theme_name).unwrap_or("foundry");
+    save_appearance_value("theme", &format!("theme = \"{canonical}\""))
+}
+
+fn save_appearance_value(key: &str, value_line: &str) -> std::io::Result<()> {
     let Some(path) = config_path() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -547,11 +565,20 @@ pub fn save_font_size(font_size: f32) -> std::io::Result<()> {
         let _ = write_default_config(&path);
     }
     let text = fs::read_to_string(&path).unwrap_or_else(|_| default_template());
-    fs::write(&path, update_font_size(&text, font_size))
+    fs::write(&path, update_appearance_key(&text, key, value_line))
 }
 
+#[cfg(test)]
 fn update_font_size(text: &str, font_size: f32) -> String {
-    let value = format!("font_size = {font_size:.1}");
+    update_appearance_key(text, "font_size", &format!("font_size = {font_size:.1}"))
+}
+
+#[cfg(test)]
+fn update_theme(text: &str, theme: &str) -> String {
+    update_appearance_key(text, "theme", &format!("theme = \"{theme}\""))
+}
+
+fn update_appearance_key(text: &str, key_name: &str, value: &str) -> String {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines = Vec::new();
     let mut in_appearance = false;
@@ -568,7 +595,7 @@ fn update_font_size(text: &str, font_size: f32) -> String {
         }
         if in_appearance && trimmed.starts_with('[') && trimmed.ends_with(']') {
             if !inserted {
-                lines.push(value.clone());
+                lines.push(value.to_owned());
                 inserted = true;
             }
             in_appearance = false;
@@ -576,9 +603,9 @@ fn update_font_size(text: &str, font_size: f32) -> String {
         if in_appearance
             && trimmed
                 .split_once('=')
-                .is_some_and(|(key, _)| key.trim() == "font_size")
+                .is_some_and(|(key, _)| key.trim() == key_name)
         {
-            lines.push(value.clone());
+            lines.push(value.to_owned());
             inserted = true;
             continue;
         }
@@ -586,11 +613,11 @@ fn update_font_size(text: &str, font_size: f32) -> String {
     }
 
     if saw_appearance && in_appearance && !inserted {
-        lines.push(value.clone());
+        lines.push(value.to_owned());
     } else if !saw_appearance {
         lines.push(String::new());
         lines.push("[appearance]".to_owned());
-        lines.push(value);
+        lines.push(value.to_owned());
     }
 
     let mut result = lines.join(newline);

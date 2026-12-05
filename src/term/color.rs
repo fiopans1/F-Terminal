@@ -33,19 +33,50 @@ const fn rgb(r: u8, g: u8, b: u8) -> Rgb {
 }
 
 impl Theme {
-    /// Resolve a theme preset by its configuration name.
-    pub fn from_name(name: &str) -> Option<Self> {
+    /// Built-in dark theme presets as `(config_id, display_name)`.
+    pub const PRESETS: &'static [(&'static str, &'static str)] = &[
+        ("foundry", "Foundry"),
+        ("tokyo-night", "Tokyo Night"),
+        ("catppuccin-mocha", "Catppuccin Mocha"),
+        ("dracula", "Dracula"),
+        ("nord", "Nord"),
+        ("gruvbox-dark", "Gruvbox Dark"),
+        ("one-dark", "One Dark"),
+        ("solarized-dark", "Solarized Dark"),
+        ("github-dark", "GitHub Dark"),
+        ("kanagawa", "Kanagawa"),
+    ];
+
+    /// Resolve an alias or config name to its canonical preset id.
+    pub fn canonical_name(name: &str) -> Option<&'static str> {
         let normalized = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
         match normalized.as_str() {
-            "foundry" | "foundry-dark" | "fundicion" | "fundición" => Some(Self::foundry()),
-            "tokyo-night" | "tokyo" => Some(Self::tokyo_night()),
-            "catppuccin-mocha" | "catppuccin" => Some(Self::catppuccin_mocha()),
+            "foundry" | "foundry-dark" | "fundicion" | "fundición" => Some("foundry"),
+            "tokyo-night" | "tokyo" => Some("tokyo-night"),
+            "catppuccin-mocha" | "catppuccin" => Some("catppuccin-mocha"),
+            "dracula" => Some("dracula"),
+            "nord" => Some("nord"),
+            "gruvbox-dark" | "gruvbox" => Some("gruvbox-dark"),
+            "one-dark" | "onedark" => Some("one-dark"),
+            "solarized-dark" | "solarized" => Some("solarized-dark"),
+            "github-dark" | "github" => Some("github-dark"),
+            "kanagawa" => Some("kanagawa"),
+            _ => None,
+        }
+    }
+
+    /// Resolve a theme preset by its configuration name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match Self::canonical_name(name)? {
+            "foundry" => Some(Self::foundry()),
+            "tokyo-night" => Some(Self::tokyo_night()),
+            "catppuccin-mocha" => Some(Self::catppuccin_mocha()),
             "dracula" => Some(Self::dracula()),
             "nord" => Some(Self::nord()),
-            "gruvbox-dark" | "gruvbox" => Some(Self::gruvbox_dark()),
-            "one-dark" | "onedark" => Some(Self::one_dark()),
-            "solarized-dark" | "solarized" => Some(Self::solarized_dark()),
-            "github-dark" | "github" => Some(Self::github_dark()),
+            "gruvbox-dark" => Some(Self::gruvbox_dark()),
+            "one-dark" => Some(Self::one_dark()),
+            "solarized-dark" => Some(Self::solarized_dark()),
+            "github-dark" => Some(Self::github_dark()),
             "kanagawa" => Some(Self::kanagawa()),
             _ => None,
         }

@@ -2440,6 +2440,7 @@ impl GitWindow {
                 scroll_shift: 0,
                 ghost: None,
                 text_occlusion: None,
+                dimmed: false,
             });
         }
         self.draw_commit_panel(theme, scale, ui_font, &layout, &mut quads, &mut labels);
