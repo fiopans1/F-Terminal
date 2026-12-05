@@ -118,3 +118,61 @@ fn fast_git_branch_reads_regular_repo_and_worktree_heads() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn tab_strip_scrolls_clips_and_auto_reveals_active_tab() {
+    let widths = vec![140.0; 8];
+
+    // Enough room for 2 tabs: no overflow, no scroll chevrons.
+    let fits = compute_tab_strip(
+        &widths[..2],
+        8.0,
+        500.0,
+        8.0,
+        30.0,
+        7.0,
+        24.0,
+        1.0,
+        0.0,
+        0,
+        false,
+    );
+    assert_eq!(fits.max_scroll, 0.0);
+    assert_eq!(fits.btn_left.width, 0.0);
+    assert_eq!(fits.hits.len(), 2);
+
+    // 8 tabs inside 400px: overflows with scroll chevrons, and all hits clip inside strip.
+    let overflow = compute_tab_strip(
+        &widths, 8.0, 408.0, 8.0, 30.0, 7.0, 24.0, 1.0, 0.0, 0, false,
+    );
+    assert!(overflow.max_scroll > 0.0);
+    assert!(overflow.btn_left.width > 0.0);
+    assert!(overflow.btn_right.width > 0.0);
+    assert!(overflow.hits.iter().all(|h| {
+        h.rect.x >= overflow.strip.x - 0.01 && h.rect.right() <= overflow.strip.right() + 0.01
+    }));
+    assert!(!overflow.hits.iter().any(|h| h.index == 7));
+
+    // Auto-revealing the last tab (index 7) scrolls to the right end and brings it into view.
+    let revealed = compute_tab_strip(&widths, 8.0, 408.0, 8.0, 30.0, 7.0, 24.0, 1.0, 0.0, 7, true);
+    assert!((revealed.scroll_x - revealed.max_scroll).abs() < 0.01);
+    assert!(revealed.hits.iter().any(|h| h.index == 7));
+    assert!(!revealed.hits.iter().any(|h| h.index == 0));
+
+    // Auto-revealing the first tab scrolls back to 0.
+    let back = compute_tab_strip(
+        &widths,
+        8.0,
+        408.0,
+        8.0,
+        30.0,
+        7.0,
+        24.0,
+        1.0,
+        revealed.scroll_x,
+        0,
+        true,
+    );
+    assert_eq!(back.scroll_x, 0.0);
+    assert!(back.hits.iter().any(|h| h.index == 0));
+}

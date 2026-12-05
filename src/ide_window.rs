@@ -139,6 +139,8 @@ enum HoverTarget {
     RightDivider,
     Tab(usize),
     TabClose(usize),
+    TabScrollLeft,
+    TabScrollRight,
     TopButton(u8),
     BreadcrumbSave,
     SidebarButton,
@@ -190,6 +192,11 @@ struct ChangeRowHit {
 #[derive(Clone, Debug, Default)]
 struct WindowLayout {
     tabbar: Rect,
+    tab_strip: Rect,
+    btn_tabs_left: Rect,
+    btn_tabs_right: Rect,
+    tab_max_scroll: f32,
+    tab_total_width: f32,
     tab_hits: Vec<TabHit>,
     btn_new_shell: Rect,
     btn_split: Rect,
@@ -242,6 +249,8 @@ pub struct IdeWindow {
     terminals: HashMap<PaneId, IdeTerminal>,
     tabs: Vec<IdeTab>,
     active_tab: usize,
+    tab_scroll_x: f32,
+    reveal_active_tab: bool,
     split_agent: bool,
     focus_split_agent: bool,
     editor_dragging: bool,
@@ -312,6 +321,8 @@ impl IdeWindow {
             terminals: HashMap::new(),
             tabs: Vec::new(),
             active_tab: 0,
+            tab_scroll_x: 0.0,
+            reveal_active_tab: false,
             split_agent: false,
             focus_split_agent: false,
             editor_dragging: false,
@@ -599,6 +610,7 @@ impl IdeWindow {
                         title: task.title.clone(),
                     });
                     self.active_tab = self.tabs.len().saturating_sub(1);
+                    self.reveal_active_tab = true;
                     self.focus_split_agent = false;
                 }
                 self.ide.store.insert(task);
@@ -793,6 +805,12 @@ impl IdeWindow {
             };
         }
         if self.layout.tabbar.contains(x, y) {
+            if self.layout.btn_tabs_left.width > 1.0 && self.layout.btn_tabs_left.contains(x, y) {
+                return HoverTarget::TabScrollLeft;
+            }
+            if self.layout.btn_tabs_right.width > 1.0 && self.layout.btn_tabs_right.contains(x, y) {
+                return HoverTarget::TabScrollRight;
+            }
             let btns = [
                 self.layout.btn_new_shell,
                 self.layout.btn_split,
@@ -807,7 +825,7 @@ impl IdeWindow {
                 }
             }
             for hit in &self.layout.tab_hits {
-                if hit.close_rect.contains(x, y) {
+                if hit.close_rect.width > 1.0 && hit.close_rect.contains(x, y) {
                     return HoverTarget::TabClose(hit.index);
                 }
                 if hit.rect.contains(x, y) {
@@ -1078,6 +1096,7 @@ impl IdeWindow {
             }
         }
 
+        self.reveal_active_tab = true;
         self.load_explorer_root(task.worktree_path.clone());
         self.maybe_request_diff(task.worktree_path);
         self.update_title();
@@ -1092,6 +1111,7 @@ impl IdeWindow {
             .position(|tab| matches!(tab, IdeTab::Editor { path: p, .. } if p == &path))
         {
             self.active_tab = idx;
+            self.reveal_active_tab = true;
             self.focus_split_agent = false;
             self.update_title();
             self.relayout(config);
@@ -1106,6 +1126,7 @@ impl IdeWindow {
                     editor: Box::new(editor),
                 });
                 self.active_tab = self.tabs.len().saturating_sub(1);
+                self.reveal_active_tab = true;
                 self.focus_split_agent = false;
                 self.update_title();
                 self.relayout(config);
@@ -1128,6 +1149,7 @@ impl IdeWindow {
             self.tabs.push(IdeTab::Diff);
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
+        self.reveal_active_tab = true;
         self.focus_split_agent = false;
         self.request_diff(cwd);
         self.update_title();
@@ -1151,6 +1173,7 @@ impl IdeWindow {
                 title: format!("Shell {count}"),
             });
             self.active_tab = self.tabs.len().saturating_sub(1);
+            self.reveal_active_tab = true;
             self.update_title();
             self.relayout(config);
             self.window.request_redraw();
@@ -1172,6 +1195,7 @@ impl IdeWindow {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
+        self.reveal_active_tab = true;
         self.editor_cache = None;
         self.update_title();
         self.relayout(config);
@@ -1200,6 +1224,7 @@ impl IdeWindow {
     fn switch_tab(&mut self, index: usize, config: &Config) {
         if index < self.tabs.len() && index != self.active_tab {
             self.active_tab = index;
+            self.reveal_active_tab = true;
             self.focus_split_agent = false;
             self.editor_cache = None;
             self.update_title();
@@ -1335,38 +1360,44 @@ impl IdeWindow {
         };
         let btn_new_shell = place_right(62.0);
 
-        let mut tx = pad;
-        let tab_limit = (btn_new_shell.x - gap * 2.0).max(tx);
+        let tab_limit = (btn_new_shell.x - gap * 2.0).max(pad);
         let tab_h = ui::px(30.0, scale);
         let tab_y = tabbar_h - tab_h;
-        let close_sz = ui::px(16.0, scale);
-        let mut tab_hits = Vec::new();
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let label = tab.label();
-            let extra = if matches!(tab, IdeTab::Agent { .. }) {
-                50.0
-            } else {
-                38.0
-            };
-            let est_w = (label.chars().count() as f32 * ui::px(7.4, scale) + ui::px(extra, scale))
-                .clamp(ui::px(96.0, scale), ui::px(200.0, scale));
-            if tx + est_w > tab_limit {
-                break;
-            }
-            let rect = Rect::new(tx, tab_y, est_w, tab_h);
-            let close_rect = Rect::new(
-                rect.right() - close_sz - ui::px(6.0, scale),
-                rect.y + ((rect.height - close_sz) / 2.0).max(0.0),
-                close_sz,
-                close_sz,
-            );
-            tab_hits.push(TabHit {
-                index,
-                rect,
-                close_rect,
-            });
-            tx += est_w + ui::px(4.0, scale);
-        }
+        let tab_widths: Vec<f32> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let label = tab.label();
+                let extra = if matches!(tab, IdeTab::Agent { .. }) {
+                    50.0
+                } else {
+                    38.0
+                };
+                (label.chars().count() as f32 * ui::px(7.4, scale) + ui::px(extra, scale))
+                    .clamp(ui::px(96.0, scale), ui::px(200.0, scale))
+            })
+            .collect();
+        let reveal_active = std::mem::take(&mut self.reveal_active_tab);
+        let strip_layout = compute_tab_strip(
+            &tab_widths,
+            pad,
+            tab_limit,
+            tab_y,
+            tab_h,
+            by,
+            bh,
+            scale,
+            self.tab_scroll_x * scale,
+            self.active_tab,
+            reveal_active,
+        );
+        self.tab_scroll_x = strip_layout.scroll_x / scale.max(0.5);
+        let tab_strip = strip_layout.strip;
+        let btn_tabs_left = strip_layout.btn_left;
+        let btn_tabs_right = strip_layout.btn_right;
+        let tab_max_scroll = strip_layout.max_scroll;
+        let tab_total_width = strip_layout.total_width;
+        let tab_hits = strip_layout.hits;
 
         let is_editor_or_diff = matches!(
             self.tabs.get(self.active_tab),
@@ -1477,6 +1508,11 @@ impl IdeWindow {
 
         self.layout = WindowLayout {
             tabbar,
+            tab_strip,
+            btn_tabs_left,
+            btn_tabs_right,
+            tab_max_scroll,
+            tab_total_width,
             tab_hits,
             btn_new_shell,
             btn_split,
@@ -1772,13 +1808,23 @@ impl IdeWindow {
         }
 
         if button != MouseButton::Left {
-            if !self.ide.has_modal_open()
-                && let Some((pane_id, is_split)) = self.terminal_at(x, y)
-            {
-                self.focus_split_agent = is_split;
-                self.sync_terminal_focus();
-                if self.try_terminal_mouse_press(pane_id, button, x, y) {
+            if !self.ide.has_modal_open() {
+                if button == MouseButton::Middle && self.layout.tabbar.contains(x, y) {
+                    let hits = self.layout.tab_hits.clone();
+                    for hit in hits {
+                        if hit.rect.contains(x, y) {
+                            self.close_tab(hit.index, config);
+                            return;
+                        }
+                    }
                     return;
+                }
+                if let Some((pane_id, is_split)) = self.terminal_at(x, y) {
+                    self.focus_split_agent = is_split;
+                    self.sync_terminal_focus();
+                    if self.try_terminal_mouse_press(pane_id, button, x, y) {
+                        return;
+                    }
                 }
             }
             return;
@@ -1798,6 +1844,14 @@ impl IdeWindow {
         }
 
         if self.layout.tabbar.contains(x, y) {
+            if self.layout.btn_tabs_left.width > 1.0 && self.layout.btn_tabs_left.contains(x, y) {
+                self.scroll_tabs_by(-180.0, config);
+                return;
+            }
+            if self.layout.btn_tabs_right.width > 1.0 && self.layout.btn_tabs_right.contains(x, y) {
+                self.scroll_tabs_by(180.0, config);
+                return;
+            }
             if self.layout.btn_new_shell.contains(x, y) {
                 self.open_shell_tab(config);
                 return;
@@ -1828,7 +1882,7 @@ impl IdeWindow {
             }
             let hits = self.layout.tab_hits.clone();
             for hit in hits {
-                if hit.close_rect.contains(x, y) {
+                if hit.close_rect.width > 1.0 && hit.close_rect.contains(x, y) {
                     self.close_tab(hit.index, config);
                     return;
                 }
@@ -1959,12 +2013,48 @@ impl IdeWindow {
         true
     }
 
+    fn scroll_tabs_by(&mut self, delta_logical: f32, config: &Config) {
+        if self.layout.tab_max_scroll <= 0.0 || delta_logical == 0.0 {
+            return;
+        }
+        let scale = (self.renderer.scale_factor() as f32).max(0.5);
+        let max_logical = self.layout.tab_max_scroll / scale;
+        let next = (self.tab_scroll_x + delta_logical).clamp(0.0, max_logical);
+        if (next - self.tab_scroll_x).abs() > 0.05 {
+            self.tab_scroll_x = next;
+            self.relayout(config);
+            self.window.request_redraw();
+        }
+    }
+
     fn on_wheel(&mut self, delta: MouseScrollDelta, config: &Config) {
         if self.ide.has_modal_open() {
             return;
         }
         let x = self.cursor.x as f32;
         let y = self.cursor.y as f32;
+
+        if self.layout.tabbar.contains(x, y) && self.layout.tab_max_scroll > 0.0 {
+            let scale = (self.renderer.scale_factor() as f32).max(0.5);
+            let delta_logical = match delta {
+                MouseScrollDelta::LineDelta(dx, dy) => {
+                    if dx.abs() > dy.abs() {
+                        -dx * 48.0
+                    } else {
+                        -dy * 48.0
+                    }
+                }
+                MouseScrollDelta::PixelDelta(pos) => {
+                    if pos.x.abs() > pos.y.abs() {
+                        -(pos.x as f32) / scale
+                    } else {
+                        -(pos.y as f32) / scale
+                    }
+                }
+            };
+            self.scroll_tabs_by(delta_logical, config);
+            return;
+        }
 
         if let Some((pane_id, _)) = self.terminal_at(x, y) {
             let metrics = self.renderer.cell_metrics();
@@ -2984,7 +3074,9 @@ impl IdeWindow {
                 ));
             }
             let mut label_x = hit.rect.x + ui::px(10.0, scale);
-            if let IdeTab::Agent { task_id, .. } = tab {
+            if let IdeTab::Agent { task_id, .. } = tab
+                && hit.rect.width >= ui::px(24.0, scale)
+            {
                 let dot_color = match live_states.get(task_id) {
                     Some(AgentState::Blocked(_)) | Some(AgentState::Attention) => theme.ansi[3],
                     Some(AgentState::Error) => theme.ansi[1],
@@ -3003,44 +3095,106 @@ impl IdeWindow {
                 ));
                 label_x += dot + ui::px(6.0, scale);
             }
-            let text_w = (hit.close_rect.x - label_x - ui::px(4.0, scale)).max(1.0);
-            labels.push(Label {
-                text: tab.label(),
-                x: label_x,
-                y: hit.rect.y + ((hit.rect.height - tokens.small) / 2.0).max(0.0),
-                width: text_w,
-                font_size: tokens.small,
-                color: if active {
-                    theme.foreground
-                } else {
-                    theme.sidebar_text_dim
+            let text_right = if hit.close_rect.width > 1.0 {
+                hit.close_rect.x - ui::px(4.0, scale)
+            } else {
+                hit.rect.right() - ui::px(6.0, scale)
+            };
+            let text_w = text_right - label_x;
+            if text_w >= ui::px(14.0, scale) {
+                labels.push(Label {
+                    text: tab.label(),
+                    x: label_x,
+                    y: hit.rect.y + ((hit.rect.height - tokens.small) / 2.0).max(0.0),
+                    width: text_w,
+                    font_size: tokens.small,
+                    color: if active {
+                        theme.foreground
+                    } else {
+                        theme.sidebar_text_dim
+                    },
+                    bold: active,
+                });
+            }
+            if hit.close_rect.width > 1.0 {
+                let close_hover = hit.close_rect.contains(cx, cy);
+                if close_hover {
+                    quads.push(Quad::rounded(
+                        hit.close_rect.x,
+                        hit.close_rect.y,
+                        hit.close_rect.width,
+                        hit.close_rect.height,
+                        ui::px(3.0, scale),
+                        to_linear(theme.sidebar_active, 1.0),
+                    ));
+                }
+                labels.push(Label {
+                    text: "×".to_owned(),
+                    x: hit.close_rect.x + ui::px(4.0, scale),
+                    y: hit.close_rect.y + ui::px(1.0, scale),
+                    width: hit.close_rect.width,
+                    font_size: tokens.small,
+                    color: if close_hover {
+                        theme.foreground
+                    } else {
+                        theme.sidebar_text_dim
+                    },
+                    bold: false,
+                });
+            }
+        }
+
+        if self.layout.btn_tabs_left.width > 1.0 {
+            let can_left = self.tab_scroll_x > 0.5;
+            let can_right = self.tab_scroll_x * scale < self.layout.tab_max_scroll - 0.5;
+            ui::button(
+                &mut quads,
+                &mut labels,
+                ButtonSpec {
+                    rect: self.layout.btn_tabs_left,
+                    label: "‹",
+                    kind: ButtonKind::Secondary,
+                    enabled: can_left,
+                    hovered: can_left && self.layout.btn_tabs_left.contains(cx, cy),
+                    focused: false,
                 },
-                bold: active,
-            });
-            let close_hover = hit.close_rect.contains(cx, cy);
-            if close_hover {
+                theme,
+                tokens,
+            );
+            ui::button(
+                &mut quads,
+                &mut labels,
+                ButtonSpec {
+                    rect: self.layout.btn_tabs_right,
+                    label: "›",
+                    kind: ButtonKind::Secondary,
+                    enabled: can_right,
+                    hovered: can_right && self.layout.btn_tabs_right.contains(cx, cy),
+                    focused: false,
+                },
+                theme,
+                tokens,
+            );
+            // Subtle bottom scroll indicator so the user always sees tab position.
+            if self.layout.tab_total_width > self.layout.tab_strip.width
+                && self.layout.tab_max_scroll > 0.0
+            {
+                let strip = self.layout.tab_strip;
+                let ratio = (strip.width / self.layout.tab_total_width).clamp(0.1, 1.0);
+                let thumb_w = (strip.width * ratio).max(ui::px(24.0, scale));
+                let progress =
+                    ((self.tab_scroll_x * scale) / self.layout.tab_max_scroll).clamp(0.0, 1.0);
+                let thumb_x = strip.x + (strip.width - thumb_w) * progress;
+                let thumb_h = ui::px(2.0, scale);
                 quads.push(Quad::rounded(
-                    hit.close_rect.x,
-                    hit.close_rect.y,
-                    hit.close_rect.width,
-                    hit.close_rect.height,
-                    ui::px(3.0, scale),
-                    to_linear(theme.sidebar_active, 1.0),
+                    thumb_x,
+                    tb.bottom() - thumb_h,
+                    thumb_w,
+                    thumb_h,
+                    thumb_h / 2.0,
+                    to_linear(theme.accent, 0.7),
                 ));
             }
-            labels.push(Label {
-                text: "×".to_owned(),
-                x: hit.close_rect.x + ui::px(4.0, scale),
-                y: hit.close_rect.y + ui::px(1.0, scale),
-                width: hit.close_rect.width,
-                font_size: tokens.small,
-                color: if close_hover {
-                    theme.foreground
-                } else {
-                    theme.sidebar_text_dim
-                },
-                bold: false,
-            });
         }
 
         let has_agent = self.active_agent_pane().is_some();
@@ -3684,6 +3838,114 @@ fn pixel_to_terminal_cell(
     let col = ((local_x / metrics.width).floor() as usize).min(grid.cols - 1);
     let row = ((local_y / metrics.height).floor() as usize).min(grid.lines - 1);
     Some((col, row))
+}
+
+#[derive(Clone, Debug, Default)]
+struct TabStripLayout {
+    strip: Rect,
+    btn_left: Rect,
+    btn_right: Rect,
+    hits: Vec<TabHit>,
+    scroll_x: f32,
+    max_scroll: f32,
+    total_width: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_tab_strip(
+    tab_widths: &[f32],
+    avail_x: f32,
+    avail_right: f32,
+    tab_y: f32,
+    tab_h: f32,
+    btn_y: f32,
+    btn_h: f32,
+    scale: f32,
+    scroll_px: f32,
+    active_tab: usize,
+    reveal_active: bool,
+) -> TabStripLayout {
+    let gap = ui::px(4.0, scale);
+    let close_sz = ui::px(16.0, scale);
+    let avail_w = (avail_right - avail_x).max(0.0);
+
+    let mut spans = Vec::with_capacity(tab_widths.len());
+    let mut cursor = 0.0f32;
+    for (idx, &w) in tab_widths.iter().enumerate() {
+        if idx > 0 {
+            cursor += gap;
+        }
+        spans.push((cursor, cursor + w));
+        cursor += w;
+    }
+    let total_width = cursor;
+    let overflows = total_width > avail_w + 0.5 && avail_w > ui::px(80.0, scale);
+
+    let (strip, btn_left, btn_right) = if overflows {
+        let nav_w = ui::px(22.0, scale);
+        let nav_gap = ui::px(4.0, scale);
+        let left = Rect::new(avail_x, btn_y, nav_w, btn_h);
+        let right = Rect::new(avail_right - nav_w, btn_y, nav_w, btn_h);
+        let strip_x = left.right() + nav_gap;
+        let strip_w = (right.x - nav_gap - strip_x).max(1.0);
+        (Rect::new(strip_x, tab_y, strip_w, tab_h), left, right)
+    } else {
+        (
+            Rect::new(avail_x, tab_y, avail_w.max(1.0), tab_h),
+            Rect::default(),
+            Rect::default(),
+        )
+    };
+
+    let max_scroll = (total_width - strip.width).max(0.0);
+    let mut scroll = scroll_px.clamp(0.0, max_scroll);
+    if reveal_active && let Some(&(ax0, ax1)) = spans.get(active_tab) {
+        if ax0 < scroll {
+            scroll = ax0;
+        } else if ax1 > scroll + strip.width {
+            scroll = ax1 - strip.width;
+        }
+        scroll = scroll.clamp(0.0, max_scroll);
+    }
+
+    let mut hits = Vec::new();
+    for (index, &(vx0, vx1)) in spans.iter().enumerate() {
+        let x0 = strip.x + vx0 - scroll;
+        let x1 = strip.x + vx1 - scroll;
+        let vis_x0 = x0.max(strip.x);
+        let vis_x1 = x1.min(strip.right());
+        if vis_x1 - vis_x0 < ui::px(6.0, scale) {
+            continue;
+        }
+        let rect = Rect::new(vis_x0, tab_y, vis_x1 - vis_x0, tab_h);
+        let raw_close_x = x1 - close_sz - ui::px(6.0, scale);
+        let close_rect =
+            if raw_close_x >= vis_x0 + ui::px(4.0, scale) && raw_close_x + close_sz <= vis_x1 {
+                Rect::new(
+                    raw_close_x,
+                    tab_y + ((tab_h - close_sz) / 2.0).max(0.0),
+                    close_sz,
+                    close_sz,
+                )
+            } else {
+                Rect::default()
+            };
+        hits.push(TabHit {
+            index,
+            rect,
+            close_rect,
+        });
+    }
+
+    TabStripLayout {
+        strip,
+        btn_left,
+        btn_right,
+        hits,
+        scroll_x: scroll,
+        max_scroll,
+        total_width,
+    }
 }
 
 fn fast_git_branch(cwd: &Path) -> Option<String> {
