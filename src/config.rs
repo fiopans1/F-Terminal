@@ -80,7 +80,23 @@ pub struct AgentPresetConfig {
     pub args: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Optional per-harness subscription metadata and quota budgets configured under
+/// `[agents.subscriptions.<harness>]`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubscriptionConfig {
+    /// Display name of the subscription tier (e.g. `"Max 20x"`, `"Plus"`, `"API"`).
+    pub plan: Option<String>,
+    /// Fixed monthly subscription cost in USD.
+    pub monthly_cost_usd: Option<f64>,
+    /// Optional 5-hour rolling token budget for local quota tracking.
+    pub window_5h_tokens: Option<u64>,
+    /// Optional 7-day rolling token budget for local quota tracking.
+    pub weekly_tokens: Option<u64>,
+    /// Optional 30-day API-equivalent spend budget in USD.
+    pub monthly_budget_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AgentsConfig {
     /// Enable process-tree discovery and Agent Mode.
     pub enabled: bool,
@@ -98,6 +114,8 @@ pub struct AgentsConfig {
     pub worktree_setup_command: Option<String>,
     /// Optional per-agent command and flag overrides.
     pub presets: HashMap<String, AgentPresetConfig>,
+    /// Optional per-harness subscription plans and quota budgets.
+    pub subscriptions: HashMap<String, SubscriptionConfig>,
 }
 
 impl Default for AgentsConfig {
@@ -111,6 +129,7 @@ impl Default for AgentsConfig {
             branch_prefix: "agent/".to_owned(),
             worktree_setup_command: None,
             presets: HashMap::new(),
+            subscriptions: HashMap::new(),
         }
     }
 }
@@ -322,6 +341,15 @@ struct FileAgentPreset {
 }
 
 #[derive(Deserialize, Default)]
+struct FileAgentSubscription {
+    plan: Option<String>,
+    monthly_cost_usd: Option<f64>,
+    window_5h_tokens: Option<u64>,
+    weekly_tokens: Option<u64>,
+    monthly_budget_usd: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
 struct FileAgents {
     enabled: Option<bool>,
     show_external: Option<bool>,
@@ -332,6 +360,8 @@ struct FileAgents {
     worktree_setup_command: Option<String>,
     #[serde(default)]
     presets: HashMap<String, FileAgentPreset>,
+    #[serde(default)]
+    subscriptions: HashMap<String, FileAgentSubscription>,
 }
 
 impl FileConfig {
@@ -473,6 +503,29 @@ impl FileConfig {
             );
         }
 
+        let mut subscriptions = HashMap::new();
+        for (name, sub) in self.agents.subscriptions {
+            let key = normalize_harness_key(&name);
+            if key.is_empty() {
+                continue;
+            }
+            let parsed = SubscriptionConfig {
+                plan: clean_token(sub.plan),
+                monthly_cost_usd: positive_f64(sub.monthly_cost_usd, 100_000.0),
+                window_5h_tokens: sub.window_5h_tokens.filter(|&v| v > 0),
+                weekly_tokens: sub.weekly_tokens.filter(|&v| v > 0),
+                monthly_budget_usd: positive_f64(sub.monthly_budget_usd, 100_000.0),
+            };
+            if parsed.plan.is_some()
+                || parsed.monthly_cost_usd.is_some()
+                || parsed.window_5h_tokens.is_some()
+                || parsed.weekly_tokens.is_some()
+                || parsed.monthly_budget_usd.is_some()
+            {
+                subscriptions.insert(key, parsed);
+            }
+        }
+
         config.agents = AgentsConfig {
             enabled: self.agents.enabled.unwrap_or(defaults.agents.enabled),
             show_external: self
@@ -489,6 +542,7 @@ impl FileConfig {
             branch_prefix,
             worktree_setup_command,
             presets,
+            subscriptions,
         };
 
         config
@@ -500,6 +554,24 @@ fn number(value: Option<f32>, default: f32, min: f32, max: f32) -> f32 {
         .filter(|value| value.is_finite())
         .unwrap_or(default)
         .clamp(min, max)
+}
+
+fn positive_f64(value: Option<f64>, max: f64) -> Option<f64> {
+    value
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.min(max))
+}
+
+pub(crate) fn normalize_harness_key(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude-code" | "claude_code" | "claude" => "claude".to_owned(),
+        "codex-cli" | "codex_cli" | "codex" => "codex".to_owned(),
+        "open-code" | "open_code" | "opencode" => "opencode".to_owned(),
+        "gemini-cli" | "gemini_cli" | "gemini" => "gemini".to_owned(),
+        "agy" | "antigravity" | "google-antigravity" => "antigravity".to_owned(),
+        "jetbrains-junie" | "jetbrains_junie" | "junie" => "junie".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 fn clean_token(token: Option<String>) -> Option<String> {
@@ -789,6 +861,15 @@ branch_prefix = "agent/"
 # [agents.presets.claude]
 # command = "claude"
 # args = ["--dangerously-skip-permissions"]
+# Optional per-harness subscription labels and quota budgets shown in Agent Center (U):
+# [agents.subscriptions.claude]
+# plan = "Max 5x"
+# monthly_cost_usd = 100.0
+# window_5h_tokens = 45000000
+# weekly_tokens = 400000000
+# [agents.subscriptions.codex]
+# plan = "Plus"
+# monthly_cost_usd = 20.0
 
 [shell]
 # default = "zsh"

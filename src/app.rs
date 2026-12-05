@@ -113,6 +113,7 @@ pub struct App {
     _menu: Option<menu::MenuState>,
     config_modified: Option<SystemTime>,
     last_config_poll: Instant,
+    harness_usage_generation: u64,
 }
 
 impl App {
@@ -137,6 +138,7 @@ impl App {
             _menu: None,
             config_modified: config_modified_time(),
             last_config_poll: Instant::now(),
+            harness_usage_generation: 0,
         }
     }
 
@@ -187,6 +189,14 @@ impl App {
         }
         if let Some(agent) = &mut self.agent {
             agent.apply_config(&self.config);
+        }
+        if self
+            .agent
+            .as_ref()
+            .is_some_and(AgentWindow::is_subscriptions_view)
+            && old.agents.subscriptions != self.config.agents.subscriptions
+        {
+            self.refresh_harness_usage();
         }
         if let Some(ide) = &mut self.ide {
             ide.apply_config(&self.config);
@@ -311,6 +321,30 @@ impl App {
             git.reveal(&self.config);
         }
         log::info!("opened git manager window");
+    }
+
+    fn refresh_harness_usage(&mut self) {
+        self.harness_usage_generation = self.harness_usage_generation.wrapping_add(1);
+        let generation = self.harness_usage_generation;
+        if let Some(agent) = &mut self.agent {
+            agent.set_usage_loading(true);
+        }
+        let agents_cfg = self.config.agents.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("harness-usage".into())
+            .spawn(move || {
+                let now = crate::harness_usage::now_unix_secs();
+                let report = Arc::new(crate::harness_usage::collect_usage_report(&agents_cfg, now));
+                let _ = proxy.send_event(UserEvent::HarnessUsageLoaded { generation, report });
+            });
+        if let Err(error) = spawned {
+            log::warn!("could not start harness usage scanner: {error}");
+            if let Some(agent) = &mut self.agent {
+                agent.set_usage_loading(false);
+                agent.on_action_notice(format!("Could not scan harness usage: {error}"), true);
+            }
+        }
     }
 
     fn open_agent_window(&mut self, event_loop: &ActiveEventLoop) {
@@ -615,6 +649,26 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::OpenAgentMode => {
                 self.open_agent_window(event_loop);
+                return;
+            }
+            UserEvent::OpenAgentSubscriptions => {
+                self.open_agent_window(event_loop);
+                if let Some(agent) = &mut self.agent {
+                    agent.open_subscriptions();
+                }
+                self.refresh_harness_usage();
+                return;
+            }
+            UserEvent::RefreshHarnessUsage => {
+                self.refresh_harness_usage();
+                return;
+            }
+            UserEvent::HarnessUsageLoaded { generation, report } => {
+                if generation == self.harness_usage_generation
+                    && let Some(agent) = &mut self.agent
+                {
+                    agent.apply_usage_report(report);
+                }
                 return;
             }
             UserEvent::OpenAgentIde { cwd } => {
@@ -1174,6 +1228,9 @@ impl ApplicationHandler<UserEvent> for App {
             | UserEvent::GitDetailLoaded { .. }
             | UserEvent::GitOperationFinished { .. }
             | UserEvent::OpenAgentMode
+            | UserEvent::OpenAgentSubscriptions
+            | UserEvent::RefreshHarnessUsage
+            | UserEvent::HarnessUsageLoaded { .. }
             | UserEvent::OpenAgentIde { .. }
             | UserEvent::IdePtySpawnReady
             | UserEvent::IdeExplorerLoaded { .. }
@@ -2557,7 +2614,6 @@ impl WindowState {
             render_started.elapsed()
         );
 
-        let highlight_tx = highlight::spawn_worker(proxy.clone());
         let agent_watch_tx = if config.agents.enabled {
             agents::spawn_watcher(proxy.clone())
         } else {
@@ -2617,7 +2673,7 @@ impl WindowState {
             mouse_grab: None,
             mouse_cell: None,
             last_click: None,
-            processes: System::new().ok(),
+            processes: None,
             agent_watch_tx,
             agent_watch_generation: 0,
             agent_watch_pending: false,
@@ -2642,7 +2698,7 @@ impl WindowState {
             editor: None,
             editor_switch: None,
             last_editor_click: None,
-            highlight_tx,
+            highlight_tx: None,
             highlight_generation: 0,
             highlight_sent_generation: 0,
             highlight_revision_seen: 0,
@@ -2865,6 +2921,7 @@ impl WindowState {
                 self.renderer.set_scale_factor(scale_factor, config);
                 self.relayout(config);
             }
+            WindowEvent::Occluded(true) => self.renderer.release_idle_caches(),
             WindowEvent::Occluded(false) => self.window.request_redraw(),
             WindowEvent::CursorLeft { .. } => {
                 self.clear_link_hover();
@@ -4563,9 +4620,15 @@ impl WindowState {
             }
         }
         if pids.is_empty() {
+            // Every live pane reports its CWD via shell OSC 7/9;9, so we do
+            // not need to keep a sysinfo process cache resident.
+            self.processes = None;
             return;
         }
 
+        if self.processes.is_none() {
+            self.processes = System::new().ok();
+        }
         let Some(system) = self.processes.as_mut() else {
             return;
         };
@@ -5594,7 +5657,7 @@ impl WindowState {
         let request = AgentWatchRequest {
             generation: self.agent_watch_generation,
             roots,
-            include_external: config.agents.show_external,
+            include_external: config.agents.show_external && force,
         };
         match sender.send(request) {
             Ok(()) => {
@@ -6239,6 +6302,9 @@ impl WindowState {
             return;
         }
 
+        if self.highlight_tx.is_none() {
+            self.highlight_tx = highlight::spawn_worker(self.proxy.clone());
+        }
         let Some(sender) = self.highlight_tx.clone() else {
             self.highlight_due = None;
             self.highlight_sent_generation = self.highlight_generation;
@@ -8607,6 +8673,9 @@ impl WindowState {
             PaletteCommand::OpenAgentCenter => {
                 let _ = self.proxy.send_event(UserEvent::OpenAgentMode);
             }
+            PaletteCommand::OpenAgentSubscriptions => {
+                let _ = self.proxy.send_event(UserEvent::OpenAgentSubscriptions);
+            }
             PaletteCommand::OpenGitManager => {
                 self.refresh_cwds(config);
                 let _ = self.proxy.send_event(UserEvent::OpenGitManager {
@@ -9418,7 +9487,13 @@ impl WindowState {
                         .dividers
                         .iter()
                         .find(|divider| divider.split_id == split_id)
-                        .map(|divider| (divider.direction, divider.area, divider.line.width))
+                        .map(|divider| {
+                            let gap = match divider.direction {
+                                SplitDirection::Left | SplitDirection::Right => divider.line.width,
+                                SplitDirection::Up | SplitDirection::Down => divider.line.height,
+                            };
+                            (divider.direction, divider.area, gap)
+                        })
                     else {
                         self.drag = None;
                         return;
@@ -10744,6 +10819,9 @@ impl WindowState {
             }
         }
         bytes.clear();
+        if bytes.capacity() > 64 * 1024 {
+            bytes.shrink_to(64 * 1024);
+        }
         self.pty_output_scratch = bytes;
         if relayout {
             self.relayout(config);
@@ -10842,6 +10920,9 @@ impl WindowState {
             }
         }
         bytes.clear();
+        if bytes.capacity() > 64 * 1024 {
+            bytes.shrink_to(64 * 1024);
+        }
         self.pty_output_scratch = bytes;
     }
 
@@ -12595,9 +12676,17 @@ impl WindowState {
         }
         let Scene {
             panes: _,
-            labels,
-            quads,
+            mut labels,
+            mut quads,
         } = scene;
+        if labels.capacity() > 2048 {
+            labels.clear();
+            labels.shrink_to(512);
+        }
+        if quads.capacity() > 8192 {
+            quads.clear();
+            quads.shrink_to(2048);
+        }
         self.label_scratch = labels;
         self.quad_scratch = quads;
 

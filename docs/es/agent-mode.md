@@ -89,7 +89,8 @@ aparte, y no bloquea la UI.
 | Cambiar orden | `S` |
 | Pestañas del inspector | `[` / `]` |
 | Abrir lanzador | `N`; `1`–`4` eligen perfil |
-| Refrescar procesos | `R` o `F5`, o **Actualizar** |
+| Alternar vista Agentes / Suscripciones | `U` |
+| Refrescar procesos o suscripciones | `R` o `F5`, o **Actualizar** |
 | Abrir Git / Code Review | `G` / `V` |
 | Copiar ruta o PID | `C` |
 | Marcar visto / todos vistos | `M` / `A` |
@@ -155,6 +156,30 @@ Junie, un hook de permiso que termina con éxito sin decisión **autoaprueba** l
 acción. Los permisos pendientes se muestran como **Requiere atención** mediante
 la campana, el título y la actividad del terminal.
 
+## Suscripciones y consumo por harness
+
+Pulsa `U` (o el selector **Subscriptions** en la cabecera de Agent Center, o
+ejecuta *Agent Subscriptions & Harness Usage* en la Paleta de Comandos) para
+inspeccionar el consumo de tus harnesses de agentes:
+
+- **Codex CLI**: lee `~/.codex/sessions/**/*.jsonl` y muestra las cuotas en vivo
+  de 5 h y 7 días (`used_percent` y cuenta atrás de reinicio) junto con tokens
+  por ventana sin doble conteo.
+- **Claude Code**: lee `~/.claude/projects/**/*.jsonl` deduplicado por
+  `message.id` (con fallback a `stats-cache.json`), calculando tokens de
+  entrada/salida, tasa de acierto de caché de prompt y modelos usados.
+- **OpenCode**: lee `~/.local/share/opencode/storage/message` (o `opencode.db`
+  en solo lectura mediante `sqlite3` si está disponible) con coste exacto y
+  tokens.
+- **Gemini CLI**: lee `~/.gemini/tmp/*/chats/session*.json` incluyendo tokens
+  cacheados y de razonamiento.
+- **Otros harnesses**: cualquier CLI instalado en `PATH` o declarado en
+  `[agents.subscriptions.<harness>]` aparece en la lista con su plan y coste
+  mensual configurado.
+
+El escaneo se ejecuta en segundo plano bajo demanda (solo al abrir esta vista o
+pulsar `R`) y en modo estrictamente de solo lectura.
+
 ## Configuración
 
 ```toml
@@ -165,6 +190,13 @@ enabled = true
 show_external = true
 # Intervalo del escaneo de procesos, en milisegundos.
 poll_interval_ms = 2000
+
+# Planes y presupuestos opcionales para la vista Subscriptions (U):
+# [agents.subscriptions.claude]
+# plan = "Max 5x"
+# monthly_cost_usd = 100.0
+# window_5h_tokens = 45000000
+# weekly_tokens = 400000000
 ```
 
 ## Limitaciones

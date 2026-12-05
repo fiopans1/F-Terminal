@@ -152,7 +152,8 @@ Linux/Windows.
 | Change filter / origin / order | `Tab`, `F`, `1`–`4` / `E` / `S` |
 | Inspector tabs | `[` / `]` |
 | Agent launcher | `N`; `1`–`4` |
-| Refresh processes | `R` or `F5` |
+| Toggle Agents / Subscriptions view | `U` |
+| Refresh processes or harness usage | `R` or `F5` |
 | Kill process (double press) | `X`, `Del` or `Backspace` |
 | Close window | `Esc`, `Cmd/Ctrl+W` or `×` |
 

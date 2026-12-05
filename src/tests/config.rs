@@ -123,6 +123,43 @@ args = ["--dangerously-skip-permissions", "--model", "opus"]
 }
 
 #[test]
+fn parses_agent_subscription_budgets_and_normalizes_keys() {
+    let text = r#"
+[agents.subscriptions.claude-code]
+plan = "Max 20x"
+monthly_cost_usd = 200.0
+window_5h_tokens = 80000000
+weekly_tokens = 800000000
+monthly_budget_usd = 500.0
+
+[agents.subscriptions.agy]
+plan = "Pro"
+monthly_cost_usd = -10.0
+window_5h_tokens = 0
+"#;
+    let config = Config::from_toml(text).unwrap();
+    let claude = config
+        .agents
+        .subscriptions
+        .get("claude")
+        .expect("claude-code alias should normalize to claude");
+    assert_eq!(claude.plan.as_deref(), Some("Max 20x"));
+    assert_eq!(claude.monthly_cost_usd, Some(200.0));
+    assert_eq!(claude.window_5h_tokens, Some(80_000_000));
+    assert_eq!(claude.weekly_tokens, Some(800_000_000));
+    assert_eq!(claude.monthly_budget_usd, Some(500.0));
+
+    let agy = config
+        .agents
+        .subscriptions
+        .get("antigravity")
+        .expect("agy alias should normalize to antigravity");
+    assert_eq!(agy.plan.as_deref(), Some("Pro"));
+    assert_eq!(agy.monthly_cost_usd, None);
+    assert_eq!(agy.window_5h_tokens, None);
+}
+
+#[test]
 fn clamps_and_repairs_invalid_values() {
     let text = r#"
 [appearance]

@@ -13,6 +13,7 @@ mod forge;
 mod git;
 mod git_status;
 mod git_window;
+mod harness_usage;
 mod highlight;
 mod ide_mode;
 mod ide_search;

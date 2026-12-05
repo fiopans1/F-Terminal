@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use alacritty_terminal::event::Event;
 use winit::window::WindowId;
@@ -58,6 +59,15 @@ pub enum UserEvent {
     Menu(Action),
     /// Open the Agent Mode window.
     OpenAgentMode,
+    /// Open the Agent Mode window directly on the Harness Subscriptions view.
+    OpenAgentSubscriptions,
+    /// Scan local coding-agent harness logs and rate-limit snapshots in the background.
+    RefreshHarnessUsage,
+    /// Background harness usage & subscription report completed.
+    HarnessUsageLoaded {
+        generation: u64,
+        report: Arc<crate::harness_usage::HarnessUsageReport>,
+    },
     /// Open the dedicated Agent IDE window (Orca-style).
     OpenAgentIde { cwd: PathBuf },
     /// A background PTY spawn for the Agent IDE window finished.

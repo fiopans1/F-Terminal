@@ -219,6 +219,34 @@ mode = "isolated"
 
 and restart F-Terminal.
 
+## Harness subscriptions & quota budgets (`[agents.subscriptions.*]`)
+
+In **Agent Center** (`Cmd+Shift+A` / `Ctrl+Shift+A`, press `U`), the
+**Subscriptions** view automatically scans local usage logs for Claude Code,
+Codex CLI (including its live 5h and 7d rate-limit snapshots), OpenCode, and
+Gemini CLI. You can optionally declare your monthly plan and custom quota
+targets for any harness:
+
+```toml
+[agents.subscriptions.claude]
+plan = "Max 5x"
+monthly_cost_usd = 100.0
+window_5h_tokens = 45000000
+weekly_tokens = 400000000
+monthly_budget_usd = 500.0
+
+[agents.subscriptions.codex]
+plan = "ChatGPT Plus"
+monthly_cost_usd = 20.0
+```
+
+- `plan`: subscription tier label shown in the harness card and inspector.
+- `monthly_cost_usd`: fixed monthly subscription price in USD (used to compute
+  30-day API-equivalent value vs. subscription cost).
+- `window_5h_tokens` / `weekly_tokens`: optional rolling token budgets used to
+  render quota bars when the harness does not emit live quota percentages locally.
+- `monthly_budget_usd`: optional 30-day API-equivalent spend budget in USD.
+
 ## Shell profiles
 
 Shell detection, the profile selector and the `[shell] default` field are

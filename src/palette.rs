@@ -22,6 +22,7 @@ pub enum PaletteCommand {
     TogglePinSession,
     OpenAgentIde,
     OpenAgentCenter,
+    OpenAgentSubscriptions,
     OpenGitManager,
     OpenCodeReview,
     ToggleWorkingDiff,
@@ -78,6 +79,14 @@ pub const COMMANDS: &[CommandEntry] = &[
         shortcut_mac: "⌘⇧A",
         shortcut_other: "Ctrl+Shift+A",
         keywords: "agents claude codex opencode monitor",
+    },
+    CommandEntry {
+        command: PaletteCommand::OpenAgentSubscriptions,
+        title: "Agent Subscriptions & Harness Usage",
+        category: "Tools",
+        shortcut_mac: "",
+        shortcut_other: "",
+        keywords: "subscriptions harness quota limits usage tokens cost claude codex opencode gemini",
     },
     CommandEntry {
         command: PaletteCommand::OpenGitManager,

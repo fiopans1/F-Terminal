@@ -8,6 +8,18 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Added
 
+- Vista de **Suscripciones y Harnesses** dentro de **Agent Center** (pestaña
+  `Subscriptions` o tecla `U`, y accesible desde la Paleta de Comandos como
+  *Agent Subscriptions & Harness Usage*): escanea en segundo plano y en modo
+  solo lectura el consumo local de tus harnesses de agentes —cuotas en vivo de
+  5 h / 7 días y cuenta atrás de reinicio en **Codex CLI** (`~/.codex/sessions`),
+  tokens deduplicados por mensaje y tasa de acierto de caché en **Claude Code**
+  (`~/.claude/projects` + `stats-cache.json`), mensajes y coste en **OpenCode**
+  (`~/.local/share/opencode`) y sesiones de **Gemini CLI** (`~/.gemini/tmp`),
+  junto con otros harnesses instalados en `PATH`—, mostrando desglose por
+  ventanas de 5 h / 7 d / 30 d, eficiencia de caché, modelos más usados, valor
+  estimado equivalente en API y soporte de planes/cuotas personalizadas en
+  `[agents.subscriptions.<harness>]`.
 - Nueva ventana dedicada de **Agent IDE** (`Cmd+Shift+I` en macOS;
   `Ctrl+Shift+I` en Linux/Windows) con diseño estilo Orca para orquestar
   múltiples agentes CLI en paralelo sin consumir memoria cuando está cerrada:
@@ -55,6 +67,10 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Fixed
 
+- En **Agent IDE**, las barras de desplazamiento del editor, diff, búsqueda y
+  lista de cambios ahora calculan correctamente la proporción visible/total.
+- En la ventana principal, arrastrar divisores horizontales (`Up`/`Down`) usa la
+  altura del divisor en lugar de su ancho para calcular la proporción del split.
 - El editor integrado ya no oculta caracteres recién escritos mientras el
   resaltado de sintaxis está pendiente: al editar se invalidan los rangos
   obsoletos de la línea afectada, se alinean las líneas siguientes y el
@@ -108,6 +124,17 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 - El explorador calcula una sola vez la clave de ordenación de cada entrada.
   Los panes en el mismo *worktree* comparten el cálculo del estado Git en
   cada sondeo.
+- Optimizaciones adicionales de memoria y CPU en reposo: el dispositivo GPU
+  usa `wgpu::MemoryHints::MemoryUsage` con `desired_maximum_frame_latency = 1`,
+  las cachés de texto (`pane_buffers`, `label_buffers`, `measure_cache` y
+  `swash_cache`) se acotan con límites más bajos y se liberan cuando una ventana
+  queda oculta (`Occluded(true)`), los búferes de vértices GPU y scratch de
+  fotograma se encogen tras ráfagas, el resaltador de sintaxis y `sysinfo` para
+  CWDs se inicializan bajo demanda, el escaneo de procesos de agentes usa dos
+  pasadas (evitando leer argumentos/rutas de procesos ajenos al árbol del
+  terminal y omitiendo procesos externos mientras Agent Center está cerrado) y
+  **Agent Center** reutiliza sus búferes de escena y evita repintados continuos
+  al mover el ratón o sin agentes activos.
 - Se reutilizan los búferes de salida del PTY durante ráfagas prolongadas y se
   encogen tras picos de tráfico; las gramáticas de resaltado de sintaxis se
   comparten a nivel de proceso (`OnceLock`), las cachés de medición y etiquetas

@@ -152,7 +152,8 @@ maximizar el pane necesita el modificador de la aplicación:
 | Cambiar filtro / origen / orden | `Tab`, `F`, `1`–`4` / `E` / `S` |
 | Pestañas del inspector | `[` / `]` |
 | Lanzador de agentes | `N`; `1`–`4` |
-| Refrescar procesos | `R` o `F5` |
+| Alternar vista Agentes / Suscripciones | `U` |
+| Refrescar procesos o consumo de harnesses | `R` o `F5` |
 | Matar proceso (doble pulsación) | `X`, `Supr` o `Backspace` |
 | Cerrar ventana | `Esc`, `Cmd/Ctrl+W` o `×` |
 

@@ -218,6 +218,35 @@ mode = "isolated"
 
 y reinicia F-Terminal.
 
+## Suscripciones y cuotas de harnesses (`[agents.subscriptions.*]`)
+
+En **Agent Center** (`Cmd+Shift+A` / `Ctrl+Shift+A`, tecla `U`), la vista
+**Subscriptions** lee automáticamente los registros locales de Claude Code,
+Codex CLI (incluyendo sus límites de tasa en vivo de 5 h y 7 d), OpenCode y
+Gemini CLI. Opcionalmente puedes declarar tu plan mensual y presupuestos de
+tokens o gasto para cualquier harness:
+
+```toml
+[agents.subscriptions.claude]
+plan = "Max 5x"
+monthly_cost_usd = 100.0
+window_5h_tokens = 45000000
+weekly_tokens = 400000000
+monthly_budget_usd = 500.0
+
+[agents.subscriptions.codex]
+plan = "ChatGPT Plus"
+monthly_cost_usd = 20.0
+```
+
+- `plan`: etiqueta del plan mostrada en la tarjeta y el inspector.
+- `monthly_cost_usd`: precio mensual de la suscripción en USD (permite comparar
+  el valor equivalente en API de los últimos 30 días frente a la cuota mensual).
+- `window_5h_tokens` / `weekly_tokens`: objetivos opcionales de tokens para
+  calcular barras de progreso cuando el harness no publica porcentajes de cuota
+  en vivo localmente.
+- `monthly_budget_usd`: presupuesto opcional de gasto equivalente en 30 días.
+
 ## Perfiles de shell
 
 La detección de shells, el selector de perfiles y el campo `[shell] default` se

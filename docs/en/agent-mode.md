@@ -89,7 +89,8 @@ separate thread, and does not block the UI.
 | Change sort order | `S` |
 | Inspector tabs | `[` / `]` |
 | Open launcher | `N`; `1`–`4` choose a profile |
-| Refresh processes | `R` or `F5`, or **Refresh** |
+| Toggle Agents / Subscriptions view | `U` |
+| Refresh processes or harness usage | `R` or `F5`, or **Refresh** |
 | Open Git / Code Review | `G` / `V` |
 | Copy path or PID | `C` |
 | Mark as seen / all seen | `M` / `A` |
@@ -155,6 +156,29 @@ permission hook that succeeds without a decision **auto-approves** the action.
 Pending permissions are shown as **Needs attention** through the bell, title
 and terminal activity.
 
+## Subscriptions & harness usage
+
+Press `U` (or click **Subscriptions** in the Agent Center header, or run *Agent
+Subscriptions & Harness Usage* from the Command Palette) to monitor usage across
+your coding-agent harnesses:
+
+- **Codex CLI**: reads `~/.codex/sessions/**/*.jsonl` and displays live 5h and
+  7d rate-limit percentages and reset countdowns alongside non-duplicated token
+  deltas.
+- **Claude Code**: reads `~/.claude/projects/**/*.jsonl` deduplicated by
+  `message.id` (falling back to `stats-cache.json`), reporting input/output
+  tokens, prompt cache hit ratio, and top models.
+- **OpenCode**: reads `~/.local/share/opencode/storage/message` (or `opencode.db`
+  read-only via `sqlite3` when available) with exact logged cost and tokens.
+- **Gemini CLI**: reads `~/.gemini/tmp/*/chats/session*.json`, including cached
+  and reasoning (`thoughts`) tokens.
+- **Other harnesses**: any installed CLI discovered in `PATH` or declared under
+  `[agents.subscriptions.<harness>]` appears with its configured plan and
+  monthly cost.
+
+Scanning runs on demand on a background thread (only when viewing Subscriptions
+or pressing `R`) and is strictly read-only.
+
 ## Configuration
 
 ```toml
@@ -165,6 +189,13 @@ enabled = true
 show_external = true
 # Process scan interval, in milliseconds.
 poll_interval_ms = 2000
+
+# Optional plans and quota targets for the Subscriptions view (U):
+# [agents.subscriptions.claude]
+# plan = "Max 5x"
+# monthly_cost_usd = 100.0
+# window_5h_tokens = 45000000
+# weekly_tokens = 400000000
 ```
 
 ## Limitations

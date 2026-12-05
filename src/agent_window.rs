@@ -10,14 +10,54 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::agents::{AgentId, AgentKind, AgentRow, AgentSnapshot, AgentState};
-use crate::config::Config;
+use crate::config::{Config, normalize_harness_key};
 use crate::event::UserEvent;
+use crate::harness_usage::{
+    HarnessUsage, HarnessUsageReport, QuotaWindow, format_reset_countdown, format_tokens,
+    now_unix_secs,
+};
 use crate::layout::Rect;
 use crate::render::Renderer;
 use crate::render::quads::Quad;
 use crate::render::scene::{Label, Scene};
 use crate::term::color::{Rgb, Theme, to_linear};
 use crate::ui::{self, ButtonKind, ButtonSpec, IconButtonSpec, Tokens};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentView {
+    Agents,
+    Subscriptions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HoverTarget {
+    None,
+    ViewAgents,
+    ViewSubscriptions,
+    Refresh,
+    MarkAll,
+    LaunchToggle,
+    LauncherPreset(usize),
+    SearchClear,
+    OriginChip,
+    SortChip,
+    FilterTab(usize),
+    InspectorTab(usize),
+    PromptSend,
+    QuickYes,
+    QuickEnter,
+    QuickCtrlC,
+    FocusAction,
+    GitAction,
+    ReviewAction,
+    CopyAction,
+    SeenAction,
+    KillAction,
+    AgentRow(AgentId),
+    HarnessRow(String),
+    UsageLaunch,
+    UsageRescan,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Filter {
@@ -185,6 +225,8 @@ impl AgentRowExt for AgentRow {
 
 struct Layout {
     header: Rect,
+    view_agents: Rect,
+    view_subs: Rect,
     launcher_bar: Option<Rect>,
     launcher_presets: [Rect; 4],
     kpi_bar: Rect,
@@ -201,6 +243,10 @@ struct Layout {
     sort_chip: Rect,
     tabs: [Rect; 4],
     list_rows: Rect,
+    usage_list_rows: Rect,
+    usage_row_height: f32,
+    usage_launch_action: Rect,
+    usage_rescan_action: Rect,
     inspector_tabs: [Rect; 3],
     detail_content: Rect,
     prompt_box: Rect,
@@ -230,6 +276,7 @@ pub struct AgentWindow {
     proxy: EventLoopProxy<UserEvent>,
     modifiers: ModifiersState,
     cursor: PhysicalPosition<f64>,
+    view: AgentView,
     snapshot: Arc<AgentSnapshot>,
     filter: Filter,
     origin: OriginFilter,
@@ -241,8 +288,14 @@ pub struct AgentWindow {
     launcher_open: bool,
     selected: Option<AgentId>,
     hovered: Option<AgentId>,
+    hover_target: HoverTarget,
     scroll: usize,
     console_scroll: usize,
+    usage: Option<Arc<HarnessUsageReport>>,
+    usage_loading: bool,
+    usage_selected: Option<String>,
+    usage_scroll: usize,
+    usage_last_refresh: Option<Instant>,
     last_click: Option<(Instant, AgentId)>,
     close_requested: bool,
     last_tick: Instant,
@@ -250,6 +303,8 @@ pub struct AgentWindow {
     kill_armed: Option<(AgentId, Instant)>,
     notice: Option<Notice>,
     clipboard: Option<arboard::Clipboard>,
+    quad_scratch: Vec<Quad>,
+    label_scratch: Vec<Label>,
 }
 
 impl AgentWindow {
@@ -261,6 +316,7 @@ impl AgentWindow {
             proxy,
             modifiers: ModifiersState::empty(),
             cursor: PhysicalPosition::new(0.0, 0.0),
+            view: AgentView::Agents,
             snapshot: Arc::new(AgentSnapshot::default()),
             filter: Filter::All,
             origin: OriginFilter::All,
@@ -272,8 +328,14 @@ impl AgentWindow {
             launcher_open: false,
             selected: None,
             hovered: None,
+            hover_target: HoverTarget::None,
             scroll: 0,
             console_scroll: 0,
+            usage: None,
+            usage_loading: false,
+            usage_selected: None,
+            usage_scroll: 0,
+            usage_last_refresh: None,
             last_click: None,
             close_requested: false,
             last_tick: Instant::now(),
@@ -281,6 +343,96 @@ impl AgentWindow {
             kill_armed: None,
             notice: None,
             clipboard: None,
+            quad_scratch: Vec::new(),
+            label_scratch: Vec::new(),
+        }
+    }
+
+    pub fn is_subscriptions_view(&self) -> bool {
+        self.view == AgentView::Subscriptions
+    }
+
+    pub fn open_subscriptions(&mut self) {
+        self.view = AgentView::Subscriptions;
+        self.input_focus = InputFocus::None;
+        self.launcher_open = false;
+        self.hover_target = HoverTarget::None;
+        self.update_window_title();
+        self.window.request_redraw();
+    }
+
+    fn switch_view(&mut self, view: AgentView) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.input_focus = InputFocus::None;
+        self.hover_target = HoverTarget::None;
+        if view == AgentView::Subscriptions {
+            self.launcher_open = false;
+            let stale = self
+                .usage_last_refresh
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+            if !self.usage_loading && (self.usage.is_none() || stale) {
+                self.request_usage_refresh();
+            }
+        }
+        self.update_window_title();
+        self.window.request_redraw();
+    }
+
+    fn request_usage_refresh(&mut self) {
+        self.usage_loading = true;
+        let _ = self.proxy.send_event(UserEvent::RefreshHarnessUsage);
+        self.window.request_redraw();
+    }
+
+    pub fn set_usage_loading(&mut self, loading: bool) {
+        if self.usage_loading != loading {
+            self.usage_loading = loading;
+            self.window.request_redraw();
+        }
+    }
+
+    pub fn apply_usage_report(&mut self, report: Arc<HarnessUsageReport>) {
+        self.usage_loading = false;
+        self.usage_last_refresh = Some(Instant::now());
+        let selected_valid = self
+            .usage_selected
+            .as_ref()
+            .is_some_and(|id| report.harnesses.iter().any(|h| &h.id == id));
+        if !selected_valid {
+            self.usage_selected = report.harnesses.first().map(|h| h.id.clone());
+        }
+        let max_scroll = report.harnesses.len().saturating_sub(1);
+        self.usage_scroll = self.usage_scroll.min(max_scroll);
+        self.usage = Some(report);
+        self.update_window_title();
+        self.window.request_redraw();
+    }
+
+    fn update_window_title(&self) {
+        match self.view {
+            AgentView::Agents => {
+                self.window.set_title(&format!(
+                    "Agent Center — {} active · {} attention · {}",
+                    self.snapshot.active_count(),
+                    self.snapshot.attention_count(),
+                    format_memory(self.snapshot.total_memory_bytes()),
+                ));
+            }
+            AgentView::Subscriptions => {
+                if let Some(report) = &self.usage {
+                    let tracked = report.harnesses.iter().filter(|h| h.has_usage()).count();
+                    self.window.set_title(&format!(
+                        "Agent Center — Subscriptions · {} tracked · 7d {}",
+                        tracked,
+                        format_tokens(report.total_7d_tokens()),
+                    ));
+                } else {
+                    self.window.set_title("Agent Center — Subscriptions");
+                }
+            }
         }
     }
 
@@ -323,12 +475,7 @@ impl AgentWindow {
         let selected = self.selected.clone();
         let changed = self.snapshot.rows != snapshot.rows;
         self.snapshot = snapshot;
-        self.window.set_title(&format!(
-            "Agent Center — {} active · {} attention · {}",
-            self.snapshot.active_count(),
-            self.snapshot.attention_count(),
-            format_memory(self.snapshot.total_memory_bytes()),
-        ));
+        self.update_window_title();
         let filtered = self.filtered();
         let next = selected
             .as_ref()
@@ -363,11 +510,13 @@ impl AgentWindow {
         }
         if self.last_tick.elapsed() >= Duration::from_secs(1) {
             self.last_tick = Instant::now();
+            let mut needs_redraw = false;
             if self
                 .refreshing_until
                 .is_some_and(|until| Instant::now() >= until)
             {
                 self.refreshing_until = None;
+                needs_redraw = true;
             }
             if self
                 .kill_armed
@@ -375,6 +524,7 @@ impl AgentWindow {
                 .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4))
             {
                 self.kill_armed = None;
+                needs_redraw = true;
             }
             if self
                 .notice
@@ -382,8 +532,26 @@ impl AgentWindow {
                 .is_some_and(|notice| notice.at.elapsed() > Duration::from_secs(6))
             {
                 self.notice = None;
+                needs_redraw = true;
             }
-            self.window.request_redraw();
+            // Only repaint on the 1s tick when live counters or timers are visible.
+            let live_uptime = self.view == AgentView::Agents
+                && (self.snapshot.active_count() > 0 || self.refreshing_until.is_some());
+            let live_sub_countdown = self.view == AgentView::Subscriptions
+                && (self.usage_loading
+                    || (self.usage.as_ref().is_some_and(|u| {
+                        u.harnesses.iter().any(|h| {
+                            h.primary_quota
+                                .as_ref()
+                                .is_some_and(|q| q.resets_at_unix.is_some())
+                                || h.secondary_quota
+                                    .as_ref()
+                                    .is_some_and(|q| q.resets_at_unix.is_some())
+                        })
+                    }) && now_unix_secs().is_multiple_of(30)));
+            if needs_redraw || live_uptime || live_sub_countdown {
+                self.window.request_redraw();
+            }
         }
     }
 
@@ -397,6 +565,7 @@ impl AgentWindow {
                 self.renderer.set_scale_factor(scale_factor, config);
                 self.window.request_redraw();
             }
+            WindowEvent::Occluded(true) => self.renderer.release_idle_caches(),
             WindowEvent::Occluded(false) => self.window.request_redraw(),
             WindowEvent::RedrawRequested => self.draw(config),
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -406,11 +575,14 @@ impl AgentWindow {
             WindowEvent::Ime(Ime::Commit(text)) => self.on_ime(&text),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = position;
-                let hovered = self.row_at(position, config);
-                if hovered != self.hovered {
-                    self.hovered = hovered;
-                    self.window.request_redraw();
-                } else {
+                let next_hover = self.hover_target_at(position, config);
+                let next_row = match &next_hover {
+                    HoverTarget::AgentRow(id) => Some(id.clone()),
+                    _ => None,
+                };
+                if next_hover != self.hover_target || next_row != self.hovered {
+                    self.hover_target = next_hover;
+                    self.hovered = next_row;
                     self.window.request_redraw();
                 }
             }
@@ -423,6 +595,22 @@ impl AgentWindow {
                     MouseScrollDelta::PixelDelta(position) => position.y as f32 / 40.0,
                 };
                 let layout = self.layout(config);
+                if self.view == AgentView::Subscriptions {
+                    let max = self.max_usage_scroll(&layout);
+                    let before = self.usage_scroll;
+                    if lines > 0.0 {
+                        self.usage_scroll = self
+                            .usage_scroll
+                            .saturating_sub(lines.abs().ceil() as usize);
+                    } else {
+                        self.usage_scroll =
+                            (self.usage_scroll + lines.abs().ceil() as usize).min(max);
+                    }
+                    if self.usage_scroll != before {
+                        self.window.request_redraw();
+                    }
+                    return;
+                }
                 let over_detail = layout
                     .detail
                     .contains(self.cursor.x as f32, self.cursor.y as f32);
@@ -503,6 +691,33 @@ impl AgentWindow {
             && matches!(&event.logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("w"))
         {
             self.close_requested = true;
+            return;
+        }
+
+        if self.view == AgentView::Subscriptions {
+            match event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.close_requested = true;
+                }
+                Key::Named(NamedKey::ArrowUp) => self.move_usage_selection(-1),
+                Key::Named(NamedKey::ArrowDown) => self.move_usage_selection(1),
+                Key::Named(NamedKey::PageUp) => self.move_usage_selection(-5),
+                Key::Named(NamedKey::PageDown) => self.move_usage_selection(5),
+                Key::Named(NamedKey::Home) => self.select_first_harness(),
+                Key::Named(NamedKey::End) => self.select_last_harness(),
+                Key::Named(NamedKey::F5) => self.request_usage_refresh(),
+                Key::Named(NamedKey::Enter) => self.launch_selected_harness(),
+                Key::Character(character) if !ctrl && !alt => match character.as_str() {
+                    "u" | "U" => self.switch_view(AgentView::Agents),
+                    "j" | "J" => self.move_usage_selection(1),
+                    "k" | "K" => self.move_usage_selection(-1),
+                    "r" | "R" => self.request_usage_refresh(),
+                    "n" | "N" => self.launch_selected_harness(),
+                    _ => {}
+                },
+                _ => {}
+            }
+            self.window.request_redraw();
             return;
         }
 
@@ -597,6 +812,7 @@ impl AgentWindow {
                 "j" | "J" => self.move_selection(1),
                 "k" | "K" => self.move_selection(-1),
                 "r" | "R" => self.refresh(),
+                "u" | "U" => self.switch_view(AgentView::Subscriptions),
                 "x" | "X" => self.kill_selected(),
                 "1" => self.set_filter(Filter::All),
                 "2" => self.set_filter(Filter::Attention),
@@ -687,8 +903,35 @@ impl AgentWindow {
         let layout = self.layout(config);
         self.input_focus = InputFocus::None;
 
+        if layout.view_agents.contains(mx, my) {
+            self.switch_view(AgentView::Agents);
+            return;
+        }
+        if layout.view_subs.contains(mx, my) {
+            self.switch_view(AgentView::Subscriptions);
+            return;
+        }
         if layout.refresh.contains(mx, my) {
-            self.refresh();
+            if self.view == AgentView::Subscriptions {
+                self.request_usage_refresh();
+            } else {
+                self.refresh();
+            }
+            return;
+        }
+        if self.view == AgentView::Subscriptions {
+            if layout.usage_launch_action.contains(mx, my) {
+                self.launch_selected_harness();
+                return;
+            }
+            if layout.usage_rescan_action.contains(mx, my) {
+                self.request_usage_refresh();
+                return;
+            }
+            if let Some(id) = self.harness_at(self.cursor, &layout) {
+                self.usage_selected = Some(id);
+                self.window.request_redraw();
+            }
             return;
         }
         if layout.mark_all.contains(mx, my) {
@@ -1196,6 +1439,202 @@ impl AgentWindow {
         self.filtered().get(index).map(|row| row.id.clone())
     }
 
+    fn harness_at(&self, position: PhysicalPosition<f64>, layout: &Layout) -> Option<String> {
+        let report = self.usage.as_ref()?;
+        if !layout
+            .usage_list_rows
+            .contains(position.x as f32, position.y as f32)
+        {
+            return None;
+        }
+        let offset = (position.y as f32 - layout.usage_list_rows.y) / layout.usage_row_height;
+        let index = self.usage_scroll + offset.floor().max(0.0) as usize;
+        report.harnesses.get(index).map(|h| h.id.clone())
+    }
+
+    fn max_usage_scroll(&self, layout: &Layout) -> usize {
+        let total = self.usage.as_ref().map_or(0, |u| u.harnesses.len());
+        let visible = (layout.usage_list_rows.height / layout.usage_row_height)
+            .floor()
+            .max(1.0) as usize;
+        total.saturating_sub(visible)
+    }
+
+    fn selected_harness(&self) -> Option<&HarnessUsage> {
+        let report = self.usage.as_ref()?;
+        if let Some(id) = self.usage_selected.as_deref()
+            && let Some(found) = report.harnesses.iter().find(|h| h.id == id)
+        {
+            return Some(found);
+        }
+        report.harnesses.first()
+    }
+
+    fn move_usage_selection(&mut self, delta: isize) {
+        let Some(report) = &self.usage else {
+            return;
+        };
+        if report.harnesses.is_empty() {
+            self.usage_selected = None;
+            return;
+        }
+        let current = self
+            .usage_selected
+            .as_deref()
+            .and_then(|id| report.harnesses.iter().position(|h| h.id == id))
+            .unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, report.harnesses.len() as isize - 1) as usize;
+        self.usage_selected = Some(report.harnesses[next].id.clone());
+        if next < self.usage_scroll {
+            self.usage_scroll = next;
+        } else if next >= self.usage_scroll + 6 {
+            self.usage_scroll = next.saturating_sub(5);
+        }
+    }
+
+    fn select_first_harness(&mut self) {
+        self.usage_selected = self
+            .usage
+            .as_ref()
+            .and_then(|u| u.harnesses.first())
+            .map(|h| h.id.clone());
+        self.usage_scroll = 0;
+    }
+
+    fn select_last_harness(&mut self) {
+        if let Some(report) = &self.usage {
+            self.usage_selected = report.harnesses.last().map(|h| h.id.clone());
+            self.usage_scroll = report.harnesses.len().saturating_sub(6);
+        }
+    }
+
+    fn launch_selected_harness(&mut self) {
+        let Some(harness) = self.selected_harness() else {
+            return;
+        };
+        let kind = AgentKind::from_app(&harness.id);
+        let name = harness.name.clone();
+        let _ = self
+            .proxy
+            .send_event(UserEvent::LaunchAgent { kind, cwd: None });
+        self.set_notice(format!("Launching {name}…"), false);
+    }
+
+    fn running_stats_for_harness(&self, harness_id: &str) -> (usize, u32, u64) {
+        let target = normalize_harness_key(harness_id);
+        let mut count = 0usize;
+        let mut cpu_tenths = 0u32;
+        let mut mem_bytes = 0u64;
+        for row in &self.snapshot.rows {
+            if row.state.is_finished() {
+                continue;
+            }
+            let row_key = row
+                .kind
+                .command_name()
+                .map(normalize_harness_key)
+                .unwrap_or_default();
+            if row_key == target {
+                count += 1;
+                cpu_tenths = cpu_tenths.saturating_add(u32::from(row.cpu_tenths.unwrap_or(0)));
+                mem_bytes = mem_bytes.saturating_add(row.memory_bytes.unwrap_or(0));
+            }
+        }
+        (count, cpu_tenths, mem_bytes)
+    }
+
+    fn hover_target_at(&self, position: PhysicalPosition<f64>, config: &Config) -> HoverTarget {
+        let (mx, my) = (position.x as f32, position.y as f32);
+        let layout = self.layout(config);
+        if layout.view_agents.contains(mx, my) {
+            return HoverTarget::ViewAgents;
+        }
+        if layout.view_subs.contains(mx, my) {
+            return HoverTarget::ViewSubscriptions;
+        }
+        if layout.refresh.contains(mx, my) {
+            return HoverTarget::Refresh;
+        }
+        if self.view == AgentView::Subscriptions {
+            if layout.usage_launch_action.contains(mx, my) {
+                return HoverTarget::UsageLaunch;
+            }
+            if layout.usage_rescan_action.contains(mx, my) {
+                return HoverTarget::UsageRescan;
+            }
+            if let Some(id) = self.harness_at(position, &layout) {
+                return HoverTarget::HarnessRow(id);
+            }
+            return HoverTarget::None;
+        }
+        if layout.mark_all.contains(mx, my) {
+            return HoverTarget::MarkAll;
+        }
+        if layout.launch_toggle.contains(mx, my) {
+            return HoverTarget::LaunchToggle;
+        }
+        if self.launcher_open {
+            for (idx, rect) in layout.launcher_presets.iter().enumerate() {
+                if rect.contains(mx, my) {
+                    return HoverTarget::LauncherPreset(idx);
+                }
+            }
+        }
+        if !self.search.is_empty() && layout.search_clear.contains(mx, my) {
+            return HoverTarget::SearchClear;
+        }
+        if layout.origin_chip.contains(mx, my) {
+            return HoverTarget::OriginChip;
+        }
+        if layout.sort_chip.contains(mx, my) {
+            return HoverTarget::SortChip;
+        }
+        for (idx, rect) in layout.tabs.iter().enumerate() {
+            if rect.contains(mx, my) {
+                return HoverTarget::FilterTab(idx);
+            }
+        }
+        for (idx, rect) in layout.inspector_tabs.iter().enumerate() {
+            if rect.contains(mx, my) {
+                return HoverTarget::InspectorTab(idx);
+            }
+        }
+        if layout.prompt_send.contains(mx, my) {
+            return HoverTarget::PromptSend;
+        }
+        if layout.quick_yes.contains(mx, my) {
+            return HoverTarget::QuickYes;
+        }
+        if layout.quick_enter.contains(mx, my) {
+            return HoverTarget::QuickEnter;
+        }
+        if layout.quick_ctrl_c.contains(mx, my) {
+            return HoverTarget::QuickCtrlC;
+        }
+        if layout.focus_action.contains(mx, my) {
+            return HoverTarget::FocusAction;
+        }
+        if layout.git_action.contains(mx, my) {
+            return HoverTarget::GitAction;
+        }
+        if layout.review_action.contains(mx, my) {
+            return HoverTarget::ReviewAction;
+        }
+        if layout.copy_action.contains(mx, my) {
+            return HoverTarget::CopyAction;
+        }
+        if layout.seen_action.contains(mx, my) {
+            return HoverTarget::SeenAction;
+        }
+        if layout.kill.contains(mx, my) {
+            return HoverTarget::KillAction;
+        }
+        if let Some(id) = self.row_at(position, config) {
+            return HoverTarget::AgentRow(id);
+        }
+        HoverTarget::None
+    }
+
     fn layout(&self, _config: &Config) -> Layout {
         let size = self.window.inner_size();
         let width = size.width.max(1) as f32;
@@ -1207,45 +1646,65 @@ impl AgentWindow {
         let footer_height = ui::px(ui::FOOTER_HEIGHT, scale);
         let button_size = ui::px(ui::CLOSE_SIZE, scale);
         let button_y = ((header_height - button_size) / 2.0).max(0.0);
-        let refresh_w = ui::px(106.0, scale);
+        let refresh_w = ui::px(98.0, scale);
         let refresh = Rect::new(
             (width - padding - refresh_w).max(padding),
             button_y,
             refresh_w,
             button_size,
         );
-        let mark_w = ui::px(82.0, scale);
+        let mark_w = ui::px(68.0, scale);
         let mark_all = Rect::new(
             (refresh.x - mark_w - gap).max(padding),
             button_y,
             mark_w,
             button_size,
         );
-        let launch_w = ui::px(98.0, scale);
+        let launch_w = ui::px(92.0, scale);
         let launch_toggle = Rect::new(
             (mark_all.x - launch_w - gap).max(padding),
             button_y,
             launch_w,
             button_size,
         );
+        let view_right = if self.view == AgentView::Subscriptions {
+            (refresh.x - gap * 1.5).max(padding)
+        } else {
+            (launch_toggle.x - gap * 1.5).max(padding)
+        };
+        let subs_w = ui::px(116.0, scale);
+        let agents_w = ui::px(76.0, scale);
+        let view_subs = Rect::new(
+            (view_right - subs_w).max(padding),
+            button_y,
+            subs_w,
+            button_size,
+        );
+        let view_agents = Rect::new(
+            (view_subs.x - agents_w - ui::px(2.0, scale)).max(padding),
+            button_y,
+            agents_w,
+            button_size,
+        );
 
         let mut cursor_y = header_height;
-        let (launcher_bar, launcher_presets) = if self.launcher_open {
-            let bar_h = ui::px(42.0, scale);
-            let bar = Rect::new(0.0, cursor_y, width, bar_h);
-            cursor_y += bar_h;
-            let btn_h = ui::px(28.0, scale);
-            let btn_y = bar.y + (bar_h - btn_h) / 2.0;
-            let start_x = padding + ui::px(208.0, scale);
-            let btn_w = ((width - start_x - padding - gap * 3.0) / 4.0)
-                .clamp(ui::px(88.0, scale), ui::px(150.0, scale));
-            let presets = std::array::from_fn(|i| {
-                Rect::new(start_x + i as f32 * (btn_w + gap), btn_y, btn_w, btn_h)
-            });
-            (Some(bar), presets)
-        } else {
-            (None, [Rect::default(); 4])
-        };
+        let (launcher_bar, launcher_presets) =
+            if self.view == AgentView::Agents && self.launcher_open {
+                let bar_h = ui::px(42.0, scale);
+                let bar = Rect::new(0.0, cursor_y, width, bar_h);
+                cursor_y += bar_h;
+                let btn_h = ui::px(28.0, scale);
+                let btn_y = bar.y + (bar_h - btn_h) / 2.0;
+                let start_x = padding + ui::px(208.0, scale);
+                let btn_w = ((width - start_x - padding - gap * 3.0) / 4.0)
+                    .clamp(ui::px(88.0, scale), ui::px(150.0, scale));
+                let presets = std::array::from_fn(|i| {
+                    Rect::new(start_x + i as f32 * (btn_w + gap), btn_y, btn_w, btn_h)
+                });
+                (Some(bar), presets)
+            } else {
+                (None, [Rect::default(); 4])
+            };
 
         let kpi_h = ui::px(58.0, scale);
         let kpi_bar = Rect::new(0.0, cursor_y, width, kpi_h);
@@ -1311,6 +1770,15 @@ impl AgentWindow {
             (body_bottom - tabs[0].bottom() - ui::px(8.0, scale)).max(1.0),
         );
 
+        let usage_header_h = ui::px(34.0, scale);
+        let usage_list_rows = Rect::new(
+            list.x,
+            list.y + usage_header_h,
+            list.width,
+            (list.height - usage_header_h).max(1.0),
+        );
+        let usage_row_height = ui::px(94.0, scale);
+
         // Inspector sub-tabs
         let insp_tab_h = ui::px(28.0, scale);
         let insp_tab_y = detail.y + ui::px(10.0, scale);
@@ -1336,6 +1804,20 @@ impl AgentWindow {
             detail.right() - padding - kill_w,
             bottom_row_y,
             kill_w,
+            action_h,
+        );
+
+        let rescan_w = ui::px(136.0, scale).min(avail_w * 0.40);
+        let usage_launch_action = Rect::new(
+            detail.x + padding,
+            bottom_row_y,
+            (avail_w - rescan_w - gap).max(1.0),
+            action_h,
+        );
+        let usage_rescan_action = Rect::new(
+            detail.right() - padding - rescan_w,
+            bottom_row_y,
+            rescan_w,
             action_h,
         );
 
@@ -1377,6 +1859,8 @@ impl AgentWindow {
 
         Layout {
             header: Rect::new(0.0, 0.0, width, header_height),
+            view_agents,
+            view_subs,
             launcher_bar,
             launcher_presets,
             kpi_bar,
@@ -1393,6 +1877,10 @@ impl AgentWindow {
             sort_chip,
             tabs,
             list_rows,
+            usage_list_rows,
+            usage_row_height,
+            usage_launch_action,
+            usage_rescan_action,
             inspector_tabs,
             detail_content,
             prompt_box,
@@ -1424,8 +1912,10 @@ impl AgentWindow {
         let height = self.window.inner_size().height.max(1) as f32;
         let cursor = (self.cursor.x as f32, self.cursor.y as f32);
 
-        let mut quads = Vec::new();
-        let mut labels = Vec::new();
+        let mut quads = std::mem::take(&mut self.quad_scratch);
+        quads.clear();
+        let mut labels = std::mem::take(&mut self.label_scratch);
+        labels.clear();
 
         // Main background & shell dividers
         quads.push(Quad::new(
@@ -1458,29 +1948,69 @@ impl AgentWindow {
         ));
 
         self.draw_header(&layout, theme, tokens, cursor, &mut quads, &mut labels);
-        self.draw_launcher_bar(&layout, theme, tokens, cursor, &mut quads, &mut labels);
-        self.draw_kpi_bar(&layout, theme, tokens, &mut quads, &mut labels);
 
-        // Master/Detail pane surfaces
-        quads.push(Quad::new(
-            layout.list.x,
-            layout.list.y,
-            layout.list.width,
-            layout.list.height,
-            to_linear(theme.sidebar_background, 0.72),
-        ));
-        quads.push(Quad::new(
-            layout.detail.x,
-            layout.detail.y,
-            1.0,
-            layout.detail.height,
-            to_linear(theme.border, 1.0),
-        ));
+        match self.view {
+            AgentView::Agents => {
+                self.draw_launcher_bar(&layout, theme, tokens, cursor, &mut quads, &mut labels);
+                self.draw_kpi_bar(&layout, theme, tokens, &mut quads, &mut labels);
 
-        self.draw_list_controls(&layout, theme, tokens, cursor, &mut quads, &mut labels);
-        self.draw_filters(&layout, theme, tokens, cursor, &mut quads, &mut labels);
-        self.draw_list(&layout, theme, tokens, cursor, &mut quads, &mut labels);
-        self.draw_detail(&layout, theme, tokens, cursor, &mut quads, &mut labels);
+                // Master/Detail pane surfaces
+                quads.push(Quad::new(
+                    layout.list.x,
+                    layout.list.y,
+                    layout.list.width,
+                    layout.list.height,
+                    to_linear(theme.sidebar_background, 0.72),
+                ));
+                quads.push(Quad::new(
+                    layout.detail.x,
+                    layout.detail.y,
+                    1.0,
+                    layout.detail.height,
+                    to_linear(theme.border, 1.0),
+                ));
+
+                self.draw_list_controls(&layout, theme, tokens, cursor, &mut quads, &mut labels);
+                self.draw_filters(&layout, theme, tokens, cursor, &mut quads, &mut labels);
+                self.draw_list(&layout, theme, tokens, cursor, &mut quads, &mut labels);
+                self.draw_detail(&layout, theme, tokens, cursor, &mut quads, &mut labels);
+            }
+            AgentView::Subscriptions => {
+                self.draw_subscriptions_kpi_bar(&layout, theme, tokens, &mut quads, &mut labels);
+
+                quads.push(Quad::new(
+                    layout.list.x,
+                    layout.list.y,
+                    layout.list.width,
+                    layout.list.height,
+                    to_linear(theme.sidebar_background, 0.72),
+                ));
+                quads.push(Quad::new(
+                    layout.detail.x,
+                    layout.detail.y,
+                    1.0,
+                    layout.detail.height,
+                    to_linear(theme.border, 1.0),
+                ));
+
+                self.draw_subscriptions_list(
+                    &layout,
+                    theme,
+                    tokens,
+                    cursor,
+                    &mut quads,
+                    &mut labels,
+                );
+                self.draw_subscriptions_detail(
+                    &layout,
+                    theme,
+                    tokens,
+                    cursor,
+                    &mut quads,
+                    &mut labels,
+                );
+            }
+        }
         self.draw_footer(&layout, width, theme, tokens, &mut labels);
 
         let scene = Scene {
@@ -1491,6 +2021,21 @@ impl AgentWindow {
         if let Err(error) = self.renderer.render(&scene, theme) {
             log::error!("agent window render failed: {error:#}");
         }
+        let Scene {
+            mut labels,
+            mut quads,
+            ..
+        } = scene;
+        if labels.capacity() > 1024 {
+            labels.clear();
+            labels.shrink_to(256);
+        }
+        if quads.capacity() > 4096 {
+            quads.clear();
+            quads.shrink_to(1024);
+        }
+        self.label_scratch = labels;
+        self.quad_scratch = quads;
     }
 
     fn draw_header(
@@ -1503,7 +2048,7 @@ impl AgentWindow {
         labels: &mut Vec<Label>,
     ) {
         let scale = tokens.scale;
-        let title_width = (layout.launch_toggle.x - layout.padding * 2.0).max(1.0);
+        let title_width = (layout.view_agents.x - layout.padding * 2.0).max(1.0);
         labels.push(Label {
             text: "Agent Center".into(),
             x: layout.padding,
@@ -1514,18 +2059,44 @@ impl AgentWindow {
             bold: true,
         });
 
-        let attention = self.snapshot.attention_count();
-        let active = self.snapshot.active_count();
-        let subtitle = if self.snapshot.rows.is_empty() {
-            "No agents detected · click + Launch or open one in the terminal".to_owned()
-        } else {
-            format!(
-                "{} active · {} attention · {} detected · {} subagents",
-                active,
-                attention,
-                self.snapshot.rows.len(),
-                self.snapshot.total_subagents()
-            )
+        let (subtitle, subtitle_color) = match self.view {
+            AgentView::Agents => {
+                let attention = self.snapshot.attention_count();
+                let active = self.snapshot.active_count();
+                let text = if self.snapshot.rows.is_empty() {
+                    "No agents detected · click + Launch or open one in the terminal".to_owned()
+                } else {
+                    format!(
+                        "{} active · {} attention · {} detected · {} subagents",
+                        active,
+                        attention,
+                        self.snapshot.rows.len(),
+                        self.snapshot.total_subagents()
+                    )
+                };
+                let color = if attention > 0 {
+                    status_color(theme, &AgentState::Attention)
+                } else {
+                    theme.sidebar_text_dim
+                };
+                (text, color)
+            }
+            AgentView::Subscriptions => {
+                let text = if self.usage_loading {
+                    "Scanning local harness logs & live rate-limit snapshots…".to_owned()
+                } else if let Some(report) = &self.usage {
+                    let tracked = report.harnesses.iter().filter(|h| h.has_usage()).count();
+                    format!(
+                        "{} harnesses · {} with usage data · scanned in {} ms",
+                        report.harnesses.len(),
+                        tracked,
+                        report.scan_duration_ms
+                    )
+                } else {
+                    "Local usage & subscription quotas across coding agent harnesses".to_owned()
+                };
+                (text, theme.sidebar_text_dim)
+            }
         };
         labels.push(Label {
             text: truncate(&subtitle, title_width, tokens.small),
@@ -1533,60 +2104,124 @@ impl AgentWindow {
             y: ui::px(34.0, scale),
             width: title_width,
             font_size: tokens.small,
-            color: if attention > 0 {
-                status_color(theme, &AgentState::Attention)
-            } else {
-                theme.sidebar_text_dim
-            },
+            color: subtitle_color,
             bold: false,
         });
 
-        ui::button(
-            quads,
-            labels,
-            ButtonSpec {
-                rect: layout.launch_toggle,
-                label: if self.launcher_open {
-                    "Close +"
-                } else {
-                    "+ Launch"
-                },
-                kind: if self.launcher_open {
-                    ButtonKind::Secondary
-                } else {
-                    ButtonKind::Primary
-                },
-                enabled: true,
-                hovered: layout.launch_toggle.contains(cursor.0, cursor.1),
-                focused: false,
-            },
-            theme,
-            tokens,
+        // Segmented view switcher pill: [ Agents | Subscriptions ]
+        let seg_pad = ui::px(3.0, scale);
+        let seg_rect = Rect::new(
+            layout.view_agents.x - seg_pad,
+            layout.view_agents.y - seg_pad,
+            (layout.view_subs.right() - layout.view_agents.x) + seg_pad * 2.0,
+            layout.view_agents.height + seg_pad * 2.0,
         );
+        quads.push(Quad::rounded(
+            seg_rect.x,
+            seg_rect.y,
+            seg_rect.width,
+            seg_rect.height,
+            (ui::RADIUS + 2.0) * scale,
+            to_linear(theme.background, 1.0),
+        ));
+        for (view, rect, label_text) in [
+            (AgentView::Agents, layout.view_agents, "Agents"),
+            (AgentView::Subscriptions, layout.view_subs, "Subscriptions"),
+        ] {
+            let active = self.view == view;
+            let hovered = rect.contains(cursor.0, cursor.1);
+            if active || hovered {
+                quads.push(Quad::rounded(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    ui::RADIUS * scale,
+                    to_linear(
+                        if active {
+                            ui::mix(theme.sidebar_active, theme.accent, 0.24)
+                        } else {
+                            theme.sidebar_hover
+                        },
+                        1.0,
+                    ),
+                ));
+            }
+            if active {
+                quads.push(Quad::new(
+                    rect.x + ui::px(8.0, scale),
+                    rect.bottom() - 2.0 * scale,
+                    (rect.width - ui::px(16.0, scale)).max(1.0),
+                    2.0 * scale,
+                    to_linear(theme.accent, 1.0),
+                ));
+            }
+            labels.push(Label {
+                text: label_text.into(),
+                x: rect.x + ui::px(10.0, scale),
+                y: rect.y + (rect.height - tokens.small * 1.35) / 2.0,
+                width: (rect.width - ui::px(14.0, scale)).max(1.0),
+                font_size: tokens.small,
+                color: if active {
+                    theme.sidebar_text
+                } else {
+                    theme.sidebar_text_dim
+                },
+                bold: active,
+            });
+        }
 
-        let has_unseen = self
-            .snapshot
-            .rows
-            .iter()
-            .any(|row| row.state.is_finished() && !row.seen);
-        ui::button(
-            quads,
-            labels,
-            ButtonSpec {
-                rect: layout.mark_all,
-                label: "Seen",
-                kind: ButtonKind::Ghost,
-                enabled: has_unseen,
-                hovered: layout.mark_all.contains(cursor.0, cursor.1),
-                focused: false,
-            },
-            theme,
-            tokens,
-        );
+        if self.view == AgentView::Agents {
+            ui::button(
+                quads,
+                labels,
+                ButtonSpec {
+                    rect: layout.launch_toggle,
+                    label: if self.launcher_open {
+                        "Close +"
+                    } else {
+                        "+ Launch"
+                    },
+                    kind: if self.launcher_open {
+                        ButtonKind::Secondary
+                    } else {
+                        ButtonKind::Primary
+                    },
+                    enabled: true,
+                    hovered: layout.launch_toggle.contains(cursor.0, cursor.1),
+                    focused: false,
+                },
+                theme,
+                tokens,
+            );
 
-        let refreshing = self
-            .refreshing_until
-            .is_some_and(|until| Instant::now() < until);
+            let has_unseen = self
+                .snapshot
+                .rows
+                .iter()
+                .any(|row| row.state.is_finished() && !row.seen);
+            ui::button(
+                quads,
+                labels,
+                ButtonSpec {
+                    rect: layout.mark_all,
+                    label: "Seen",
+                    kind: ButtonKind::Ghost,
+                    enabled: has_unseen,
+                    hovered: layout.mark_all.contains(cursor.0, cursor.1),
+                    focused: false,
+                },
+                theme,
+                tokens,
+            );
+        }
+
+        let refreshing = match self.view {
+            AgentView::Agents => self
+                .refreshing_until
+                .is_some_and(|until| Instant::now() < until),
+            AgentView::Subscriptions => self.usage_loading,
+        };
         ui::button(
             quads,
             labels,
@@ -2957,6 +3592,918 @@ impl AgentWindow {
         }
     }
 
+    fn draw_subscriptions_kpi_bar(
+        &self,
+        layout: &Layout,
+        theme: &Theme,
+        tokens: Tokens,
+        quads: &mut Vec<Quad>,
+        labels: &mut Vec<Label>,
+    ) {
+        let scale = tokens.scale;
+        quads.push(Quad::new(
+            layout.kpi_bar.x,
+            layout.kpi_bar.y,
+            layout.kpi_bar.width,
+            layout.kpi_bar.height,
+            to_linear(theme.background, 1.0),
+        ));
+        quads.push(Quad::new(
+            layout.kpi_bar.x,
+            layout.kpi_bar.bottom() - 1.0,
+            layout.kpi_bar.width,
+            1.0,
+            to_linear(theme.border, 1.0),
+        ));
+
+        let cards: [(&str, String, Rgb); 4] = if let Some(report) = &self.usage {
+            let tracked = report.harnesses.iter().filter(|h| h.has_usage()).count();
+            let live_count = report
+                .harnesses
+                .iter()
+                .filter(|h| h.primary_quota.as_ref().is_some_and(|q| q.live))
+                .count();
+            let harnesses_val = if live_count > 0 {
+                format!("{tracked}/{} · {live_count} live", report.harnesses.len())
+            } else {
+                format!("{tracked} active / {} total", report.harnesses.len())
+            };
+
+            let peak = report.peak_quota();
+            let burn_5h_val = match peak {
+                Some((name, pct)) => format!(
+                    "{pct:.0}% ({name}) · {}",
+                    format_tokens(report.total_5h_tokens())
+                ),
+                None => format!("{} tok", format_tokens(report.total_5h_tokens())),
+            };
+            let burn_5h_color = match peak {
+                Some((_, pct)) => quota_color(theme, pct),
+                None if report.total_5h_tokens() > 0 => theme.ansi[6],
+                None => theme.sidebar_text_dim,
+            };
+
+            let turns_7d: u64 = report.harnesses.iter().map(|h| h.window_7d.messages).sum();
+            let val_7d = if turns_7d > 0 {
+                format!(
+                    "{} tok · {} turns",
+                    format_tokens(report.total_7d_tokens()),
+                    turns_7d
+                )
+            } else {
+                format!("{} tok", format_tokens(report.total_7d_tokens()))
+            };
+
+            let cost_30d = report.total_30d_cost_usd();
+            let sub_monthly = report.total_monthly_sub_usd();
+            let cost_val = if sub_monthly > 0.0 {
+                format!("${cost_30d:.2} / ${sub_monthly:.0} sub")
+            } else {
+                format!("${cost_30d:.2}")
+            };
+
+            [
+                (
+                    "HARNESSES",
+                    harnesses_val,
+                    if tracked > 0 {
+                        theme.ansi[6]
+                    } else {
+                        theme.sidebar_text_dim
+                    },
+                ),
+                ("5H BURN / PEAK QUOTA", burn_5h_val, burn_5h_color),
+                ("7D TOKENS", val_7d, theme.sidebar_text),
+                (
+                    "30D EST. API VALUE",
+                    cost_val,
+                    if cost_30d > 0.0 {
+                        theme.accent
+                    } else {
+                        theme.sidebar_text_dim
+                    },
+                ),
+            ]
+        } else {
+            let status = if self.usage_loading {
+                "Scanning…".to_owned()
+            } else {
+                "—".to_owned()
+            };
+            [
+                ("HARNESSES", status.clone(), theme.sidebar_text_dim),
+                (
+                    "5H BURN / PEAK QUOTA",
+                    status.clone(),
+                    theme.sidebar_text_dim,
+                ),
+                ("7D TOKENS", status.clone(), theme.sidebar_text_dim),
+                ("30D EST. API VALUE", status, theme.sidebar_text_dim),
+            ]
+        };
+
+        for ((title, value, value_color), rect) in cards.into_iter().zip(layout.kpi_cards.iter()) {
+            quads.push(Quad::rounded(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                6.0 * scale,
+                to_linear(theme.sidebar_background, 0.9),
+            ));
+            quads.push(Quad::rounded(
+                rect.x,
+                rect.y,
+                (3.0 * scale).max(2.0),
+                rect.height,
+                1.5 * scale,
+                to_linear(value_color, 0.85),
+            ));
+            let tx = rect.x + ui::px(10.0, scale);
+            let tw = (rect.width - ui::px(14.0, scale)).max(1.0);
+            labels.push(Label {
+                text: title.into(),
+                x: tx,
+                y: rect.y + ui::px(5.0, scale),
+                width: tw,
+                font_size: tokens.caption * 0.88,
+                color: theme.sidebar_text_dim,
+                bold: true,
+            });
+            labels.push(Label {
+                text: truncate(&value, tw, tokens.small),
+                x: tx,
+                y: rect.y + ui::px(20.0, scale),
+                width: tw,
+                font_size: tokens.small,
+                color: value_color,
+                bold: true,
+            });
+        }
+    }
+
+    fn draw_subscriptions_list(
+        &mut self,
+        layout: &Layout,
+        theme: &Theme,
+        tokens: Tokens,
+        cursor: (f32, f32),
+        quads: &mut Vec<Quad>,
+        labels: &mut Vec<Label>,
+    ) {
+        let scale = tokens.scale;
+        let now_secs = now_unix_secs();
+
+        // Section header strip above harness cards
+        labels.push(Label {
+            text: "HARNESSES & SUBSCRIPTIONS".into(),
+            x: layout.padding,
+            y: layout.list.y + ui::px(10.0, scale),
+            width: (layout.list.width - layout.padding * 2.0).max(1.0),
+            font_size: tokens.caption * 0.9,
+            color: theme.sidebar_text_dim,
+            bold: true,
+        });
+
+        let Some(report) = self.usage.clone() else {
+            if self.usage_loading {
+                ui::skeleton_rows(quads, layout.usage_list_rows, 4, theme, scale);
+            } else {
+                ui::empty_state(
+                    quads,
+                    labels,
+                    layout.usage_list_rows,
+                    "No usage data loaded",
+                    "Press R or Refresh to scan local coding-agent harness logs.",
+                    theme,
+                    tokens,
+                );
+            }
+            return;
+        };
+
+        if report.harnesses.is_empty() {
+            ui::empty_state(
+                quads,
+                labels,
+                layout.usage_list_rows,
+                "No harnesses detected",
+                "Install Claude Code, Codex, OpenCode, or Gemini CLI, or add [agents.subscriptions.<name>] to config.toml.",
+                theme,
+                tokens,
+            );
+            return;
+        }
+
+        let visible = (layout.usage_list_rows.height / layout.usage_row_height)
+            .floor()
+            .max(1.0) as usize;
+        self.usage_scroll = self
+            .usage_scroll
+            .min(report.harnesses.len().saturating_sub(visible));
+        if let Some(sel) = self.usage_selected.as_deref()
+            && let Some(idx) = report.harnesses.iter().position(|h| h.id == sel)
+        {
+            if idx < self.usage_scroll {
+                self.usage_scroll = idx;
+            } else if idx >= self.usage_scroll + visible {
+                self.usage_scroll = idx + 1 - visible;
+            }
+        }
+
+        let selected_id = self
+            .usage_selected
+            .clone()
+            .or_else(|| report.harnesses.first().map(|h| h.id.clone()));
+
+        for (offset, harness) in report
+            .harnesses
+            .iter()
+            .enumerate()
+            .skip(self.usage_scroll)
+            .take(visible)
+        {
+            let y = layout.usage_list_rows.y
+                + (offset - self.usage_scroll) as f32 * layout.usage_row_height;
+            let rect = Rect::new(
+                layout.list.x + ui::px(10.0, scale),
+                y,
+                (layout.list.width - ui::px(22.0, scale)).max(1.0),
+                layout.usage_row_height - ui::px(8.0, scale),
+            );
+            let selected = selected_id.as_deref() == Some(harness.id.as_str());
+            let hovered = rect.contains(cursor.0, cursor.1);
+            let peak = harness.peak_quota_percent();
+            let accent_rail = if selected {
+                Some(theme.accent)
+            } else {
+                peak.filter(|&p| p >= 80.0).map(|p| quota_color(theme, p))
+            };
+
+            quads.push(Quad::rounded(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                6.0 * scale,
+                to_linear(
+                    if selected {
+                        theme.sidebar_active
+                    } else if hovered {
+                        theme.sidebar_hover
+                    } else {
+                        ui::mix(theme.sidebar_background, theme.background, 0.35)
+                    },
+                    1.0,
+                ),
+            ));
+            if let Some(rail) = accent_rail {
+                quads.push(Quad::rounded(
+                    rect.x,
+                    rect.y,
+                    (3.0 * scale).max(2.0),
+                    rect.height,
+                    1.5 * scale,
+                    to_linear(rail, 1.0),
+                ));
+            }
+
+            // Badge
+            let badge_size = ui::px(22.0, scale);
+            let badge_color = peak.map(|p| quota_color(theme, p)).unwrap_or_else(|| {
+                if harness.has_usage() {
+                    theme.accent
+                } else {
+                    theme.sidebar_text_dim
+                }
+            });
+            quads.push(Quad::rounded(
+                rect.x + ui::px(12.0, scale),
+                rect.y + ui::px(10.0, scale),
+                badge_size,
+                badge_size,
+                5.0 * scale,
+                to_linear(theme.background, 1.0),
+            ));
+            labels.push(Label {
+                text: harness.badge.into(),
+                x: rect.x + ui::px(18.0, scale),
+                y: rect.y + ui::px(12.0, scale),
+                width: badge_size,
+                font_size: tokens.caption,
+                color: badge_color,
+                bold: true,
+            });
+
+            // Header row: Name + Plan + Right-side live/cost pill
+            let text_x = rect.x + ui::px(42.0, scale);
+            let right_w = ui::px(110.0, scale);
+            let title_w = (rect.right() - text_x - right_w - ui::px(8.0, scale)).max(1.0);
+            let title = match &harness.plan {
+                Some(plan) => format!("{} · {plan}", harness.name),
+                None => harness.name.clone(),
+            };
+            labels.push(Label {
+                text: truncate(&title, title_w, tokens.small),
+                x: text_x,
+                y: rect.y + ui::px(9.0, scale),
+                width: title_w,
+                font_size: tokens.small,
+                color: theme.sidebar_text,
+                bold: true,
+            });
+
+            let (running_count, _, _) = self.running_stats_for_harness(&harness.id);
+            let (right_text, right_color) = if running_count > 0 {
+                (format!("● {running_count} running"), theme.ansi[2])
+            } else if let Some(cost) = harness.monthly_cost_usd {
+                (format!("${cost:.0}/mo"), theme.sidebar_text_dim)
+            } else {
+                (harness.source.label().to_owned(), theme.sidebar_text_dim)
+            };
+            labels.push(Label {
+                text: truncate(&right_text, right_w - ui::px(6.0, scale), tokens.caption),
+                x: rect.right() - right_w,
+                y: rect.y + ui::px(10.0, scale),
+                width: (right_w - ui::px(6.0, scale)).max(1.0),
+                font_size: tokens.caption * 0.92,
+                color: right_color,
+                bold: running_count > 0,
+            });
+
+            // Middle rows: Live/Target quota progress bars or token burn summary
+            let inner_w = (rect.right() - text_x - ui::px(10.0, scale)).max(1.0);
+            let mut row_y = rect.y + ui::px(30.0, scale);
+
+            if harness.primary_quota.is_some() || harness.secondary_quota.is_some() {
+                for quota in [&harness.primary_quota, &harness.secondary_quota]
+                    .into_iter()
+                    .flatten()
+                    .take(2)
+                {
+                    let q_color = quota_color(theme, quota.used_percent);
+                    let reset_suffix = quota
+                        .resets_at_unix
+                        .map(|r| format!(" · ↻ {}", format_reset_countdown(r, now_secs)))
+                        .unwrap_or_default();
+                    let label_line = format!(
+                        "{}: {:.0}%{reset_suffix}",
+                        quota.label,
+                        quota.used_percent.max(0.0)
+                    );
+                    labels.push(Label {
+                        text: truncate(&label_line, inner_w, tokens.caption * 0.88),
+                        x: text_x,
+                        y: row_y,
+                        width: inner_w,
+                        font_size: tokens.caption * 0.88,
+                        color: if quota.used_percent >= 80.0 {
+                            q_color
+                        } else {
+                            theme.sidebar_text_dim
+                        },
+                        bold: quota.used_percent >= 80.0,
+                    });
+                    let bar_y = row_y + ui::px(13.0, scale);
+                    let bar_h = ui::px(4.0, scale);
+                    quads.push(Quad::rounded(
+                        text_x,
+                        bar_y,
+                        inner_w,
+                        bar_h,
+                        bar_h * 0.5,
+                        to_linear(theme.border, 0.85),
+                    ));
+                    let fill_frac = (quota.used_percent / 100.0).clamp(0.0, 1.0);
+                    if fill_frac > 0.0 {
+                        quads.push(Quad::rounded(
+                            text_x,
+                            bar_y,
+                            (inner_w * fill_frac).max(bar_h),
+                            bar_h,
+                            bar_h * 0.5,
+                            to_linear(q_color, 1.0),
+                        ));
+                    }
+                    row_y += ui::px(20.0, scale);
+                }
+            } else if harness.has_usage() {
+                let burn_line = format!(
+                    "5h: {}  ·  7d: {}  ·  30d: ${:.2}",
+                    format_tokens(harness.window_5h.total_tokens()),
+                    format_tokens(harness.window_7d.total_tokens()),
+                    harness.window_30d.estimated_cost_usd
+                );
+                labels.push(Label {
+                    text: truncate(&burn_line, inner_w, tokens.caption),
+                    x: text_x,
+                    y: row_y + ui::px(2.0, scale),
+                    width: inner_w,
+                    font_size: tokens.caption,
+                    color: theme.sidebar_text,
+                    bold: false,
+                });
+                let cache_str = harness
+                    .window_30d
+                    .cache_hit_ratio()
+                    .map(|r| format!(" · {:.0}% cache hit", r * 100.0))
+                    .unwrap_or_default();
+                let meta_line = format!(
+                    "{} turns (30d) · {} sessions{cache_str}",
+                    harness.window_30d.messages, harness.sessions_30d
+                );
+                labels.push(Label {
+                    text: truncate(&meta_line, inner_w, tokens.caption * 0.9),
+                    x: text_x,
+                    y: row_y + ui::px(20.0, scale),
+                    width: inner_w,
+                    font_size: tokens.caption * 0.9,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+            } else {
+                labels.push(Label {
+                    text: truncate(
+                        "No recent local usage logs in the last 30 days",
+                        inner_w,
+                        tokens.caption,
+                    ),
+                    x: text_x,
+                    y: row_y + ui::px(4.0, scale),
+                    width: inner_w,
+                    font_size: tokens.caption,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+            }
+
+            // Footer micro-line inside card
+            let last_seen = harness
+                .last_activity_unix
+                .map(|ts| {
+                    let ago = now_secs.saturating_sub(ts);
+                    elapsed_label(Duration::from_secs(ago))
+                })
+                .unwrap_or_else(|| "no recent activity".to_owned());
+            let card_foot = if harness.has_usage() {
+                format!("{} · last active {last_seen}", harness.source.label())
+            } else if harness.installed {
+                "Installed locally · configure plan in config.toml".to_owned()
+            } else {
+                "Configured in config.toml".to_owned()
+            };
+            labels.push(Label {
+                text: truncate(&card_foot, inner_w, tokens.caption * 0.86),
+                x: text_x,
+                y: rect.bottom() - ui::px(16.0, scale),
+                width: inner_w,
+                font_size: tokens.caption * 0.86,
+                color: theme.sidebar_text_dim,
+                bold: false,
+            });
+        }
+
+        ui::scrollbar(
+            quads,
+            layout.usage_list_rows,
+            self.usage_scroll,
+            report.harnesses.len(),
+            visible,
+            theme,
+            scale,
+        );
+    }
+
+    fn draw_subscriptions_detail(
+        &self,
+        layout: &Layout,
+        theme: &Theme,
+        tokens: Tokens,
+        cursor: (f32, f32),
+        quads: &mut Vec<Quad>,
+        labels: &mut Vec<Label>,
+    ) {
+        let scale = tokens.scale;
+        let Some(harness) = self.selected_harness() else {
+            ui::empty_state(
+                quads,
+                labels,
+                layout.detail,
+                "Harness Subscriptions",
+                "Select a coding agent harness to inspect 5h/7d quotas, token burn, prompt cache efficiency, and model usage.",
+                theme,
+                tokens,
+            );
+            return;
+        };
+
+        let now_secs = now_unix_secs();
+        let x = layout.detail.x + layout.padding;
+        let width = (layout.detail.width - layout.padding * 2.0).max(1.0);
+        let content_bottom = layout.usage_launch_action.y - ui::px(10.0, scale);
+        let mut y = layout.detail.y + ui::px(12.0, scale);
+
+        // Header: Harness Name + Plan + Live Process Telemetry
+        let (running_count, cpu_tenths, mem_bytes) = self.running_stats_for_harness(&harness.id);
+        let header_title = match &harness.plan {
+            Some(plan) => format!("{} — {plan}", harness.name),
+            None => harness.name.clone(),
+        };
+        labels.push(Label {
+            text: truncate(&header_title, width * 0.68, tokens.section),
+            x,
+            y,
+            width: width * 0.68,
+            font_size: tokens.section,
+            color: theme.sidebar_text,
+            bold: true,
+        });
+
+        let proc_label = if running_count > 0 {
+            format!(
+                "● {running_count} active · {} · {}",
+                format_cpu(cpu_tenths),
+                format_memory(mem_bytes)
+            )
+        } else {
+            format!("[{}]", harness.source.label())
+        };
+        labels.push(Label {
+            text: truncate(&proc_label, width * 0.34, tokens.caption),
+            x: x + width * 0.66,
+            y: y + ui::px(3.0, scale),
+            width: width * 0.34,
+            font_size: tokens.caption,
+            color: if running_count > 0 {
+                theme.ansi[2]
+            } else {
+                theme.sidebar_text_dim
+            },
+            bold: running_count > 0,
+        });
+        y += tokens.section * 1.45;
+
+        // Value-vs-subscription banner when monthly_cost_usd is configured
+        if let Some(sub_cost) = harness.monthly_cost_usd {
+            let api_val = harness.window_30d.estimated_cost_usd;
+            let ratio_str = if sub_cost > 0.0 && api_val > 0.0 {
+                format!(" ({:.1}× API value)", api_val / sub_cost)
+            } else {
+                String::new()
+            };
+            let sub_line = format!(
+                "Subscription: ${sub_cost:.2}/mo  ·  30d Est. API value: ${api_val:.2}{ratio_str}"
+            );
+            labels.push(Label {
+                text: truncate(&sub_line, width, tokens.small),
+                x,
+                y,
+                width,
+                font_size: tokens.small,
+                color: theme.accent,
+                bold: false,
+            });
+            y += tokens.small * 1.65;
+        }
+
+        // Section 1: Quota Progress Cards (5h / 7d / 30d budget)
+        let quotas: Vec<&QuotaWindow> = [
+            harness.primary_quota.as_ref(),
+            harness.secondary_quota.as_ref(),
+            harness.budget_quota.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        if !quotas.is_empty() {
+            let q_card_h = ui::px(54.0, scale);
+            let q_gap = ui::px(6.0, scale);
+            for quota in quotas {
+                if y + q_card_h > content_bottom {
+                    break;
+                }
+                draw_quota_card(
+                    quads,
+                    labels,
+                    Rect::new(x, y, width, q_card_h),
+                    quota,
+                    now_secs,
+                    theme,
+                    tokens,
+                );
+                y += q_card_h + q_gap;
+            }
+            y += ui::px(4.0, scale);
+        }
+
+        // Rolling Window Tiles (5h | 7d | 30d)
+        let gap = ui::px(8.0, scale);
+        let tile_w = ((width - gap * 2.0) / 3.0).max(1.0);
+        let tile_h = ui::px(56.0, scale);
+        if y + tile_h <= content_bottom {
+            let windows = [
+                ("5 HOURS", &harness.window_5h),
+                ("7 DAYS", &harness.window_7d),
+                ("30 DAYS", &harness.window_30d),
+            ];
+            for (i, (title, totals)) in windows.into_iter().enumerate() {
+                let tx = x + i as f32 * (tile_w + gap);
+                quads.push(Quad::rounded(
+                    tx,
+                    y,
+                    tile_w,
+                    tile_h,
+                    6.0 * scale,
+                    to_linear(theme.sidebar_background, 0.9),
+                ));
+                let inner_w = (tile_w - ui::px(16.0, scale)).max(1.0);
+                labels.push(Label {
+                    text: title.into(),
+                    x: tx + ui::px(8.0, scale),
+                    y: y + ui::px(6.0, scale),
+                    width: inner_w,
+                    font_size: tokens.caption * 0.84,
+                    color: theme.sidebar_text_dim,
+                    bold: true,
+                });
+                labels.push(Label {
+                    text: truncate(
+                        &format!("{} tok", format_tokens(totals.total_tokens())),
+                        inner_w,
+                        tokens.small,
+                    ),
+                    x: tx + ui::px(8.0, scale),
+                    y: y + ui::px(20.0, scale),
+                    width: inner_w,
+                    font_size: tokens.small,
+                    color: theme.sidebar_text,
+                    bold: true,
+                });
+                labels.push(Label {
+                    text: truncate(
+                        &format!(
+                            "${:.2} · {} turns",
+                            totals.estimated_cost_usd, totals.messages
+                        ),
+                        inner_w,
+                        tokens.caption * 0.88,
+                    ),
+                    x: tx + ui::px(8.0, scale),
+                    y: y + ui::px(37.0, scale),
+                    width: inner_w,
+                    font_size: tokens.caption * 0.88,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+            }
+            y += tile_h + ui::px(12.0, scale);
+        }
+
+        // Section 2: Token & Prompt Cache Efficiency (30d)
+        let breakdown_h = ui::px(76.0, scale);
+        if !harness.window_30d.is_empty() && y + breakdown_h <= content_bottom {
+            labels.push(Label {
+                text: "TOKEN & CACHE BREAKDOWN (30D)".into(),
+                x,
+                y,
+                width,
+                font_size: tokens.caption * 0.88,
+                color: theme.sidebar_text_dim,
+                bold: true,
+            });
+            y += ui::px(16.0, scale);
+
+            let t = &harness.window_30d;
+            let cols: [(&str, u64, Rgb); 4] = [
+                ("Input", t.input, theme.sidebar_text),
+                (
+                    "Output",
+                    t.output.saturating_add(t.reasoning),
+                    theme.ansi[6],
+                ),
+                ("Cache Read", t.cache_read, theme.ansi[2]),
+                ("Cache Write", t.cache_write, theme.ansi[3]),
+            ];
+            let col_w = ((width - gap * 3.0) / 4.0).max(1.0);
+            let mini_h = ui::px(38.0, scale);
+            for (i, (lbl, count, color)) in cols.into_iter().enumerate() {
+                let cx = x + i as f32 * (col_w + gap);
+                quads.push(Quad::rounded(
+                    cx,
+                    y,
+                    col_w,
+                    mini_h,
+                    5.0 * scale,
+                    to_linear(theme.sidebar_background, 0.72),
+                ));
+                labels.push(Label {
+                    text: lbl.into(),
+                    x: cx + ui::px(7.0, scale),
+                    y: y + ui::px(4.0, scale),
+                    width: (col_w - ui::px(12.0, scale)).max(1.0),
+                    font_size: tokens.caption * 0.82,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+                labels.push(Label {
+                    text: format_tokens(count),
+                    x: cx + ui::px(7.0, scale),
+                    y: y + ui::px(18.0, scale),
+                    width: (col_w - ui::px(12.0, scale)).max(1.0),
+                    font_size: tokens.caption,
+                    color,
+                    bold: true,
+                });
+            }
+            y += mini_h + ui::px(8.0, scale);
+
+            if let Some(hit_ratio) = t.cache_hit_ratio()
+                && y + ui::px(22.0, scale) <= content_bottom
+            {
+                let pct = hit_ratio * 100.0;
+                let extra = if t.reasoning > 0 {
+                    format!("  ·  Reasoning: {} tok", format_tokens(t.reasoning))
+                } else {
+                    String::new()
+                };
+                labels.push(Label {
+                    text: truncate(
+                        &format!("Prompt cache hit rate: {pct:.1}%{extra}"),
+                        width,
+                        tokens.caption * 0.9,
+                    ),
+                    x,
+                    y,
+                    width,
+                    font_size: tokens.caption * 0.9,
+                    color: theme.ansi[2],
+                    bold: false,
+                });
+                let bar_y = y + ui::px(15.0, scale);
+                let bar_h = ui::px(4.0, scale);
+                quads.push(Quad::rounded(
+                    x,
+                    bar_y,
+                    width,
+                    bar_h,
+                    bar_h * 0.5,
+                    to_linear(theme.border, 0.85),
+                ));
+                quads.push(Quad::rounded(
+                    x,
+                    bar_y,
+                    (width * hit_ratio).max(bar_h),
+                    bar_h,
+                    bar_h * 0.5,
+                    to_linear(theme.ansi[2], 0.95),
+                ));
+                y += ui::px(26.0, scale);
+            }
+        }
+
+        // Section 3: Top Models (30d)
+        if !harness.top_models.is_empty() && y + ui::px(42.0, scale) <= content_bottom {
+            labels.push(Label {
+                text: "TOP MODELS (30D)".into(),
+                x,
+                y,
+                width,
+                font_size: tokens.caption * 0.88,
+                color: theme.sidebar_text_dim,
+                bold: true,
+            });
+            y += ui::px(16.0, scale);
+
+            let total_30d = harness.window_30d.total_tokens().max(1);
+            let row_h = ui::px(26.0, scale);
+            for model in &harness.top_models {
+                if y + row_h > content_bottom - ui::px(36.0, scale) {
+                    break;
+                }
+                let share = (model.tokens as f64 / total_30d as f64).clamp(0.0, 1.0) as f32;
+                let right_meta = format!(
+                    "{} ({:.0}%) · ${:.2}",
+                    format_tokens(model.tokens),
+                    share * 100.0,
+                    model.estimated_cost_usd
+                );
+                let meta_w = ui::px(156.0, scale).min(width * 0.48);
+                let name_w = (width - meta_w - ui::px(8.0, scale)).max(1.0);
+                labels.push(Label {
+                    text: truncate(&model.model, name_w, tokens.caption),
+                    x,
+                    y,
+                    width: name_w,
+                    font_size: tokens.caption,
+                    color: theme.sidebar_text,
+                    bold: false,
+                });
+                labels.push(Label {
+                    text: truncate(&right_meta, meta_w, tokens.caption * 0.9),
+                    x: x + width - meta_w,
+                    y,
+                    width: meta_w,
+                    font_size: tokens.caption * 0.9,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+                let bar_y = y + ui::px(15.0, scale);
+                let bar_h = ui::px(3.5, scale);
+                quads.push(Quad::rounded(
+                    x,
+                    bar_y,
+                    width,
+                    bar_h,
+                    bar_h * 0.5,
+                    to_linear(theme.border, 0.7),
+                ));
+                quads.push(Quad::rounded(
+                    x,
+                    bar_y,
+                    (width * share).max(bar_h),
+                    bar_h,
+                    bar_h * 0.5,
+                    to_linear(theme.accent, 0.9),
+                ));
+                y += row_h;
+            }
+        }
+
+        // Source path & config hint pinned cleanly above bottom actions
+        let info_y = (content_bottom - ui::px(34.0, scale)).max(y + ui::px(4.0, scale));
+        if info_y + ui::px(14.0, scale) <= content_bottom {
+            if let Some(path) = &harness.data_path {
+                labels.push(Label {
+                    text: truncate(
+                        &format!("Local store: {path} · {} session(s)", harness.sessions_30d),
+                        width,
+                        tokens.caption * 0.88,
+                    ),
+                    x,
+                    y: info_y,
+                    width,
+                    font_size: tokens.caption * 0.88,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+            }
+            if let Some(note) = &harness.note {
+                let note_y = if harness.data_path.is_some() {
+                    info_y + ui::px(15.0, scale)
+                } else {
+                    info_y
+                };
+                if note_y + ui::px(14.0, scale) <= content_bottom {
+                    labels.push(Label {
+                        text: truncate(note, width, tokens.caption * 0.86),
+                        x,
+                        y: note_y,
+                        width,
+                        font_size: tokens.caption * 0.86,
+                        color: theme.sidebar_text_dim,
+                        bold: false,
+                    });
+                }
+            }
+        }
+
+        // Bottom action buttons: Launch harness & Rescan
+        let launch_label = format!("Enter · Launch {}", harness.name);
+        ui::button(
+            quads,
+            labels,
+            ButtonSpec {
+                rect: layout.usage_launch_action,
+                label: &launch_label,
+                kind: ButtonKind::Primary,
+                enabled: harness.installed,
+                hovered: layout.usage_launch_action.contains(cursor.0, cursor.1),
+                focused: false,
+            },
+            theme,
+            tokens,
+        );
+        ui::button(
+            quads,
+            labels,
+            ButtonSpec {
+                rect: layout.usage_rescan_action,
+                label: if self.usage_loading {
+                    "Scanning…"
+                } else {
+                    "R · Rescan"
+                },
+                kind: ButtonKind::Secondary,
+                enabled: !self.usage_loading,
+                hovered: layout.usage_rescan_action.contains(cursor.0, cursor.1),
+                focused: false,
+            },
+            theme,
+            tokens,
+        );
+    }
+
     fn draw_footer(
         &self,
         layout: &Layout,
@@ -2975,6 +4522,18 @@ impl AgentWindow {
                     theme.accent
                 },
             ),
+            None if self.view == AgentView::Subscriptions => {
+                let updated = self
+                    .usage_last_refresh
+                    .map(|at| elapsed_label(at.elapsed()))
+                    .unwrap_or_else(|| "never".into());
+                (
+                    format!(
+                        "U agents view · ↑↓/JK select · Enter launch · R rescan · [agents.subscriptions.<name>] in config.toml · updated {updated}"
+                    ),
+                    theme.sidebar_text_dim,
+                )
+            }
             None => {
                 let updated = self
                     .snapshot
@@ -2998,7 +4557,7 @@ impl AgentWindow {
                             .is_some_and(|row| row.is_blocked() && row.pane.is_some());
                         let prefix = if approve { "Y approve · " } else { "" };
                         format!(
-                            "{prefix}/ search · I respond · N launch · S sort · E origin · [ ] tabs · G git · V review · X kill · {updated}"
+                            "{prefix}U subscriptions · / search · I respond · N launch · S sort · [ ] tabs · G git · V review · X kill · {updated}"
                         )
                     }
                 };
@@ -3014,6 +4573,110 @@ impl AgentWindow {
             color: hint_color,
             bold: false,
         });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_quota_card(
+    quads: &mut Vec<Quad>,
+    labels: &mut Vec<Label>,
+    rect: Rect,
+    quota: &QuotaWindow,
+    now_secs: u64,
+    theme: &Theme,
+    tokens: Tokens,
+) {
+    let scale = tokens.scale;
+    let color = quota_color(theme, quota.used_percent);
+    quads.push(Quad::rounded(
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        6.0 * scale,
+        to_linear(theme.sidebar_background, 0.92),
+    ));
+    quads.push(Quad::rounded(
+        rect.x,
+        rect.y,
+        (3.0 * scale).max(2.0),
+        rect.height,
+        1.5 * scale,
+        to_linear(color, 0.9),
+    ));
+
+    let pad_x = ui::px(12.0, scale);
+    let inner_w = (rect.width - pad_x * 2.0).max(1.0);
+    let tag = if quota.live { "LIVE" } else { "TARGET" };
+    let left_title = format!("{} · {tag}", quota.label);
+    let right_pct = match quota.resets_at_unix {
+        Some(ts) => format!(
+            "{:.0}% · resets in {}",
+            quota.used_percent.max(0.0),
+            format_reset_countdown(ts, now_secs)
+        ),
+        None => format!("{:.0}%", quota.used_percent.max(0.0)),
+    };
+    let right_w = ui::px(164.0, scale).min(inner_w * 0.52);
+    labels.push(Label {
+        text: truncate(&left_title, inner_w - right_w, tokens.caption),
+        x: rect.x + pad_x,
+        y: rect.y + ui::px(6.0, scale),
+        width: (inner_w - right_w).max(1.0),
+        font_size: tokens.caption,
+        color: theme.sidebar_text,
+        bold: true,
+    });
+    labels.push(Label {
+        text: truncate(&right_pct, right_w, tokens.caption),
+        x: rect.right() - pad_x - right_w,
+        y: rect.y + ui::px(6.0, scale),
+        width: right_w,
+        font_size: tokens.caption,
+        color,
+        bold: true,
+    });
+
+    let bar_y = rect.y + ui::px(24.0, scale);
+    let bar_h = ui::px(6.0, scale);
+    quads.push(Quad::rounded(
+        rect.x + pad_x,
+        bar_y,
+        inner_w,
+        bar_h,
+        bar_h * 0.5,
+        to_linear(theme.border, 0.9),
+    ));
+    let fill = (quota.used_percent / 100.0).clamp(0.0, 1.0);
+    if fill > 0.0 {
+        quads.push(Quad::rounded(
+            rect.x + pad_x,
+            bar_y,
+            (inner_w * fill).max(bar_h),
+            bar_h,
+            bar_h * 0.5,
+            to_linear(color, 1.0),
+        ));
+    }
+
+    labels.push(Label {
+        text: truncate(&quota.detail, inner_w, tokens.caption * 0.86),
+        x: rect.x + pad_x,
+        y: rect.y + ui::px(35.0, scale),
+        width: inner_w,
+        font_size: tokens.caption * 0.86,
+        color: theme.sidebar_text_dim,
+        bold: false,
+    });
+}
+
+fn quota_color(theme: &Theme, used_percent: f32) -> Rgb {
+    if used_percent >= 85.0 {
+        theme.ansi[1]
+    } else if used_percent >= 65.0 {
+        theme.ansi[3]
+    } else {
+        theme.ansi[2]
     }
 }
 
