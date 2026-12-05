@@ -9,8 +9,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
@@ -63,6 +63,10 @@ const MAX_LEFT_WIDTH: f32 = 420.0;
 const MIN_RIGHT_WIDTH: f32 = 200.0;
 const MAX_RIGHT_WIDTH: f32 = 480.0;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
+const IDE_HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(120);
+const IDE_HIGHLIGHT_LIMIT: usize = 64 * 1024;
+
+static TASK_SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 const EDITOR_GUTTER_LAYER_ID: u64 = 900_000_001;
 const EDITOR_BODY_LAYER_ID: u64 = 900_000_002;
@@ -73,6 +77,7 @@ struct IdeTerminal {
     session: Session,
     grid: GridSize,
     dirty: bool,
+    program_status_revision: u64,
     frame: Option<Arc<Frame>>,
 }
 
@@ -156,24 +161,56 @@ enum HoverTarget {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct EditorCacheKey {
+struct EditorBodyCacheKey {
     tab_index: usize,
     revision: u64,
     scroll_row: usize,
     scroll_col: usize,
-    cursor_row: usize,
-    cursor_col: usize,
     highlight_lines: usize,
     highlight_dirty: bool,
-    focused: bool,
+    width_px: i32,
+    height_px: i32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct EditorGutterCacheKey {
+    tab_index: usize,
+    scroll_row: usize,
+    cursor_row: usize,
+    line_count: usize,
     width_px: i32,
     height_px: i32,
 }
 
 struct EditorFrameCache {
-    key: EditorCacheKey,
+    body_key: EditorBodyCacheKey,
+    gutter_key: EditorGutterCacheKey,
     gutter: Arc<Frame>,
     body: Arc<Frame>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DiffCacheKey {
+    generation: u64,
+    file_index: usize,
+    scroll_row: usize,
+    scroll_col: usize,
+    width_px: i32,
+    height_px: i32,
+}
+
+struct DiffFrameCache {
+    key: DiffCacheKey,
+    frame: Arc<Frame>,
+    bg_quads: Vec<Quad>,
+}
+
+struct OwnedPaneLayer {
+    id: u64,
+    content: Rect,
+    frame: Arc<Frame>,
+    dirty: bool,
+    dirty_rows: Option<Vec<usize>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -256,6 +293,10 @@ pub struct IdeWindow {
     editor_dragging: bool,
     last_editor_click: Option<(Instant, usize, usize, u8)>,
     editor_cache: Option<EditorFrameCache>,
+    diff_cache: Option<DiffFrameCache>,
+    pending_highlight_at: Option<Instant>,
+    live_states_cache: HashMap<String, AgentState>,
+    live_states_dirty: bool,
     explorer: FileExplorer,
     explorer_scan_id: u64,
     diff_detail: Option<ReviewDetail>,
@@ -328,6 +369,10 @@ impl IdeWindow {
             editor_dragging: false,
             last_editor_click: None,
             editor_cache: None,
+            diff_cache: None,
+            pending_highlight_at: None,
+            live_states_cache: HashMap::new(),
+            live_states_dirty: true,
             explorer: FileExplorer::empty(explorer_root),
             explorer_scan_id: 0,
             diff_detail: None,
@@ -359,9 +404,102 @@ impl IdeWindow {
     pub fn apply_config(&mut self, config: &Config) {
         self.renderer.refresh_font_metrics(config);
         self.editor_cache = None;
+        self.diff_cache = None;
         self.installed_agents_cache = None;
+        for term in self.terminals.values_mut() {
+            term.frame = None;
+            term.dirty = true;
+        }
+        self.sync_scrollback_limits(config);
         self.relayout(config);
         self.window.request_redraw();
+    }
+
+    pub fn tick(&mut self, config: &Config) -> Option<Duration> {
+        let now = Instant::now();
+        let mut next_wait: Option<Duration> = None;
+        let mut redraw = false;
+
+        if let Some(deadline) = self.pending_highlight_at {
+            if now >= deadline {
+                self.pending_highlight_at = None;
+                self.flush_pending_highlight();
+            } else {
+                next_wait = Some(deadline.saturating_duration_since(now));
+            }
+        }
+
+        if let Some(notice) = &self.ide.notice {
+            let ttl = Duration::from_secs(6);
+            let elapsed = notice.at.elapsed();
+            if elapsed >= ttl {
+                self.ide.notice = None;
+                redraw = true;
+            } else {
+                let rem = ttl.saturating_sub(elapsed);
+                next_wait = Some(next_wait.map_or(rem, |w| w.min(rem)));
+            }
+        }
+
+        if let Some((_, armed_at)) = &self.ide.delete_armed {
+            let ttl = Duration::from_secs(4);
+            let elapsed = armed_at.elapsed();
+            if elapsed >= ttl {
+                self.ide.delete_armed = None;
+                redraw = true;
+            } else {
+                let rem = ttl.saturating_sub(elapsed);
+                next_wait = Some(next_wait.map_or(rem, |w| w.min(rem)));
+            }
+        }
+
+        if redraw {
+            self.relayout(config);
+            self.window.request_redraw();
+        }
+        next_wait
+    }
+
+    fn flush_pending_highlight(&mut self) {
+        let req = match self.tabs.get(self.active_tab) {
+            Some(IdeTab::Editor { path, editor })
+                if editor.highlight_dirty && editor_byte_len(editor) <= IDE_HIGHLIGHT_LIMIT =>
+            {
+                Some(IdeHighlightRequest {
+                    path: path.clone(),
+                    revision: editor.revision,
+                    lines: editor.lines.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(req) = req {
+            self.send_highlight_request(req);
+        }
+    }
+
+    fn is_pane_visible(&self, pane: PaneId) -> bool {
+        self.layout
+            .center_term_content
+            .is_some_and(|(id, _)| id == pane)
+            || self
+                .layout
+                .split_term_content
+                .is_some_and(|(id, _)| id == pane)
+    }
+
+    fn sync_scrollback_limits(&mut self, config: &Config) {
+        let center_pane = self.layout.center_term_content.map(|(id, _)| id);
+        let split_pane = self.layout.split_term_content.map(|(id, _)| id);
+        for (&pane_id, term) in &mut self.terminals {
+            let visible = Some(pane_id) == center_pane || Some(pane_id) == split_pane;
+            let limit = if visible {
+                config.scrollback_lines
+            } else {
+                config.hidden_scrollback_lines
+            };
+            term.terminal.set_scrollback_limit(limit);
+        }
     }
 
     pub fn reveal(&mut self, config: &Config) {
@@ -404,6 +542,8 @@ impl IdeWindow {
         let _ = std::thread::Builder::new()
             .name("ide-save-tasks".into())
             .spawn(move || {
+                let lock = TASK_SAVE_LOCK.get_or_init(|| Mutex::new(()));
+                let _guard = lock.lock();
                 if let Err(error) = store.save() {
                     log::warn!("failed to save Agent IDE tasks: {error:#}");
                 }
@@ -445,9 +585,11 @@ impl IdeWindow {
                             session,
                             grid: spawned.grid,
                             dirty: true,
+                            program_status_revision: 0,
                             frame: None,
                         },
                     );
+                    self.live_states_dirty = true;
                     changed = true;
                 }
                 Err(error) => {
@@ -459,6 +601,7 @@ impl IdeWindow {
         }
         if changed {
             self.relayout(config);
+            self.sync_scrollback_limits(config);
             self.sync_terminal_focus();
             self.window.request_redraw();
         }
@@ -486,10 +629,12 @@ impl IdeWindow {
     }
 
     pub fn on_pty_ready(&mut self, pane: PaneId) {
+        let visible = self.is_pane_visible(pane);
         let Some(term) = self.terminals.get_mut(&pane) else {
             return;
         };
         let mut sync_focus = false;
+        let mut needs_redraw = false;
         if let Some(eof) = term.session.take_output(&mut self.pty_scratch) {
             let had_data = !self.pty_scratch.is_empty();
             if had_data {
@@ -499,18 +644,30 @@ impl IdeWindow {
                 }
                 sync_focus = true;
             }
+            let status_rev = term.terminal.program_status_revision();
+            let status_changed = status_rev != term.program_status_revision;
+            if status_changed {
+                term.program_status_revision = status_rev;
+                self.live_states_dirty = true;
+                needs_redraw = true;
+            }
             if had_data || eof {
                 term.dirty = true;
-                term.frame = None;
-                self.window.request_redraw();
+                if visible {
+                    needs_redraw = true;
+                }
             }
         }
         if sync_focus {
             self.sync_terminal_focus();
         }
+        if needs_redraw {
+            self.window.request_redraw();
+        }
     }
 
     pub fn on_term_event(&mut self, pane: PaneId, event: TermEvent) {
+        let visible = self.is_pane_visible(pane);
         let Some(term) = self.terminals.get_mut(&pane) else {
             return;
         };
@@ -518,8 +675,9 @@ impl IdeWindow {
             TermEvent::PtyWrite(text) => term.session.write(text.as_bytes()),
             TermEvent::Wakeup => {
                 term.dirty = true;
-                term.frame = None;
-                self.window.request_redraw();
+                if visible {
+                    self.window.request_redraw();
+                }
             }
             _ => {}
         }
@@ -570,6 +728,7 @@ impl IdeWindow {
             return;
         }
         self.diff_loading = false;
+        self.diff_cache = None;
         match result {
             Ok(detail) => {
                 self.diff_detail = Some(detail);
@@ -614,6 +773,7 @@ impl IdeWindow {
                     self.focus_split_agent = false;
                 }
                 self.ide.store.insert(task);
+                self.live_states_dirty = true;
                 self.save_store_async();
                 self.load_explorer_root(wt.clone());
                 self.maybe_request_diff(wt);
@@ -639,6 +799,7 @@ impl IdeWindow {
         match result {
             Ok(msg) => {
                 self.ide.store.remove(task_id);
+                self.live_states_dirty = true;
                 self.save_store_async();
                 self.ide.set_notice(msg, false);
             }
@@ -767,7 +928,7 @@ impl IdeWindow {
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 if !self.ide.has_modal_open() {
-                    self.send_text_to_focused(&text);
+                    self.send_text_to_focused(&text, config);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -998,6 +1159,9 @@ impl IdeWindow {
     }
 
     fn request_editor_highlight(&mut self, path: &Path, editor: &Editor) {
+        if editor_byte_len(editor) > IDE_HIGHLIGHT_LIMIT {
+            return;
+        }
         self.send_highlight_request(IdeHighlightRequest {
             path: path.to_path_buf(),
             revision: editor.revision,
@@ -1097,10 +1261,12 @@ impl IdeWindow {
         }
 
         self.reveal_active_tab = true;
+        self.live_states_dirty = true;
         self.load_explorer_root(task.worktree_path.clone());
         self.maybe_request_diff(task.worktree_path);
         self.update_title();
         self.relayout(config);
+        self.sync_scrollback_limits(config);
         self.window.request_redraw();
     }
 
@@ -1199,6 +1365,7 @@ impl IdeWindow {
         self.editor_cache = None;
         self.update_title();
         self.relayout(config);
+        self.sync_scrollback_limits(config);
         self.sync_terminal_focus();
         self.window.request_redraw();
     }
@@ -1206,6 +1373,7 @@ impl IdeWindow {
     fn remove_terminal(&mut self, pane_id: PaneId) {
         self.pending_spawns.remove(&pane_id);
         self.terminals.remove(&pane_id);
+        self.live_states_dirty = true;
         self.scroll_accumulators.remove(&pane_id);
         if self.mouse_grab.as_ref().is_some_and(|g| g.pane == pane_id) {
             self.mouse_grab = None;
@@ -1229,6 +1397,7 @@ impl IdeWindow {
             self.editor_cache = None;
             self.update_title();
             self.relayout(config);
+            self.sync_scrollback_limits(config);
             self.sync_terminal_focus();
             self.window.request_redraw();
         }
@@ -1261,6 +1430,7 @@ impl IdeWindow {
         } else {
             self.diff_detail = None;
             self.diff_loading = false;
+            self.diff_cache = None;
         }
     }
 
@@ -1288,14 +1458,17 @@ impl IdeWindow {
             });
     }
 
-    fn collect_live_states(&self) -> HashMap<String, AgentState> {
-        let mut map = HashMap::new();
+    fn ensure_live_states(&mut self) {
+        if !self.live_states_dirty {
+            return;
+        }
+        self.live_states_cache.clear();
         for task in &self.ide.store.tasks {
             if let Some(state) = self.task_agent_state(task) {
-                map.insert(task.id.clone(), state);
+                self.live_states_cache.insert(task.id.clone(), state);
             }
         }
-        map
+        self.live_states_dirty = false;
     }
 
     fn relayout(&mut self, config: &Config) {
@@ -1458,13 +1631,13 @@ impl IdeWindow {
         };
 
         let window_rect = Rect::new(0.0, 0.0, width, height);
-        let live_states = self.collect_live_states();
+        self.ensure_live_states();
         self.ide.last_layout = ide_mode::compute_layout(
             sidebar,
             right_panel,
             window_rect,
             &self.ide,
-            &live_states,
+            &self.live_states_cache,
             &self.explorer.rows,
             scale,
         );
@@ -2328,7 +2501,7 @@ impl IdeWindow {
                 }
                 KeyCode::KeyV if macos || shift || editor_focused => {
                     if let Some(text) = self.clipboard_get() {
-                        self.paste_text_to_focused(text);
+                        self.paste_text_to_focused(text, config);
                     }
                     return;
                 }
@@ -2471,10 +2644,8 @@ impl IdeWindow {
                         mutated = true;
                     }
                     _ => {
-                        if !cmd
-                            && !ctrl
-                            && let Some(text) = &event.text
-                        {
+                        let shortcut_mod = cmd || (ctrl && !alt);
+                        if !shortcut_mod && let Some(text) = &event.text {
                             let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                             if !clean.is_empty() {
                                 editor.insert_str(&clean);
@@ -2501,18 +2672,12 @@ impl IdeWindow {
             self.tabs.get(self.active_tab),
             Some(IdeTab::Editor { editor, .. }) if editor.dirty
         );
-        let highlight_req = match self.tabs.get(self.active_tab) {
-            Some(IdeTab::Editor { path, editor }) if editor.highlight_dirty => {
-                Some(IdeHighlightRequest {
-                    path: path.clone(),
-                    revision: editor.revision,
-                    lines: editor.lines.clone(),
-                })
-            }
-            _ => None,
-        };
-        if let Some(req) = highlight_req {
-            self.send_highlight_request(req);
+        if matches!(
+            self.tabs.get(self.active_tab),
+            Some(IdeTab::Editor { editor, .. })
+                if editor.highlight_dirty && editor_byte_len(editor) <= IDE_HIGHLIGHT_LIMIT
+        ) {
+            self.pending_highlight_at = Some(Instant::now() + IDE_HIGHLIGHT_DEBOUNCE);
         }
         if had_save != now_dirty {
             self.update_title();
@@ -2523,13 +2688,17 @@ impl IdeWindow {
 
     fn ensure_editor_cursor_visible(&mut self) {
         let metrics = self.renderer.cell_metrics();
-        let vis_rows = ((self.layout.center_body.height - 20.0) / metrics.height)
-            .floor()
-            .max(1.0) as usize;
-        let vis_cols = ((self.layout.center_body.width - 70.0) / metrics.width)
-            .floor()
-            .max(1.0) as usize;
+        let scale = self.renderer.scale_factor() as f32;
+        let pad = ui::px(10.0, scale);
+        let gutter_gap = ui::px(12.0, scale);
         if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get_mut(self.active_tab) {
+            let digits = editor.gutter_digits();
+            let gutter_w = (digits as f32 * metrics.width).ceil();
+            let body_w = (self.layout.center_body.width - pad * 2.0 - gutter_w - gutter_gap)
+                .max(metrics.width);
+            let body_h = (self.layout.center_body.height - pad * 2.0).max(metrics.height);
+            let vis_rows = (body_h / metrics.height).floor().max(1.0) as usize;
+            let vis_cols = (body_w / metrics.width).floor().max(1.0) as usize;
             editor.ensure_visible(vis_rows, vis_cols);
         }
     }
@@ -2548,7 +2717,7 @@ impl IdeWindow {
         }
     }
 
-    fn paste_text_to_focused(&mut self, text: String) {
+    fn paste_text_to_focused(&mut self, text: String, config: &Config) {
         if let Some(pane_id) = self.focused_terminal_pane() {
             if let Some(term) = self.terminals.get(&pane_id) {
                 let bytes = input::encode_paste(text, term.terminal.mode());
@@ -2556,10 +2725,10 @@ impl IdeWindow {
             }
             return;
         }
-        self.send_text_to_focused(&text);
+        self.send_text_to_focused(&text, config);
     }
 
-    fn send_text_to_focused(&mut self, text: &str) {
+    fn send_text_to_focused(&mut self, text: &str, config: &Config) {
         if self.focus_split_agent
             && self.layout.center_split_agent.is_some()
             && let Some(pane) = self.active_agent_pane()
@@ -2569,6 +2738,7 @@ impl IdeWindow {
             }
             return;
         }
+        let mut edited = false;
         match self.tabs.get_mut(self.active_tab) {
             Some(IdeTab::Agent { pane_id, .. } | IdeTab::Shell { pane_id, .. }) => {
                 let pid = *pane_id;
@@ -2576,27 +2746,14 @@ impl IdeWindow {
                     term.session.write(text.as_bytes());
                 }
             }
-            Some(IdeTab::Editor { path, editor }) => {
+            Some(IdeTab::Editor { editor, .. }) => {
                 editor.insert_str(text);
-                if editor.highlight_dirty {
-                    if self.highlight_tx.is_none() {
-                        self.highlight_tx = highlight::spawn_ide_worker(self.proxy.clone());
-                    }
-                    let path = path.clone();
-                    let rev = editor.revision;
-                    let lines = editor.lines.clone();
-                    if let Some(tx) = &self.highlight_tx {
-                        let _ = tx.send(IdeHighlightRequest {
-                            path,
-                            revision: rev,
-                            lines,
-                        });
-                    }
-                }
-                self.ensure_editor_cursor_visible();
-                self.window.request_redraw();
+                edited = true;
             }
             _ => {}
+        }
+        if edited {
+            self.after_editor_edit(config);
         }
     }
 
@@ -3019,7 +3176,7 @@ impl IdeWindow {
         let mut labels = std::mem::take(&mut self.label_scratch);
         labels.clear();
 
-        let live_states = self.collect_live_states();
+        self.ensure_live_states();
 
         // 1. Top Window Tab Bar
         let tb = self.layout.tabbar;
@@ -3077,7 +3234,7 @@ impl IdeWindow {
             if let IdeTab::Agent { task_id, .. } = tab
                 && hit.rect.width >= ui::px(24.0, scale)
             {
-                let dot_color = match live_states.get(task_id) {
+                let dot_color = match self.live_states_cache.get(task_id) {
                     Some(AgentState::Blocked(_)) | Some(AgentState::Attention) => theme.ansi[3],
                     Some(AgentState::Error) => theme.ansi[1],
                     Some(AgentState::Done) => theme.ansi[2],
@@ -3274,7 +3431,7 @@ impl IdeWindow {
             &mut labels,
             &self.ide.last_layout,
             &self.ide,
-            &live_states,
+            &self.live_states_cache,
             &self.explorer.rows,
             active_ed_path.as_deref(),
             theme,
@@ -3491,7 +3648,7 @@ impl IdeWindow {
             .then_some(self.ide.last_layout.modal_card);
 
         let pad_x = self.renderer.physical(config.padding_left.max(8.0));
-        let mut owned_frames: Vec<(u64, Rect, Arc<Frame>, bool)> = Vec::new();
+        let mut owned_frames: Vec<OwnedPaneLayer> = Vec::new();
 
         if self.tabs.is_empty() {
             let c = self.layout.center;
@@ -3520,15 +3677,7 @@ impl IdeWindow {
                     let pid = *pane_id;
                     let tab_label = tab.label();
                     if let Some(term) = self.terminals.get_mut(&pid) {
-                        let dirty = term.dirty || term.frame.is_none();
-                        let frame = if dirty {
-                            let f = Arc::new(term.terminal.frame(theme));
-                            term.frame = Some(f.clone());
-                            term.dirty = false;
-                            f
-                        } else {
-                            term.frame.clone().unwrap()
-                        };
+                        let (frame, dirty, dirty_rows) = update_terminal_frame(term, theme);
                         let content = terminal_content_rect(body, pad_x);
                         push_frame_quads(
                             &mut quads,
@@ -3538,7 +3687,13 @@ impl IdeWindow {
                             theme,
                             scale,
                         );
-                        owned_frames.push((pid.0, content, frame, dirty));
+                        owned_frames.push(OwnedPaneLayer {
+                            id: pid.0,
+                            content,
+                            frame,
+                            dirty,
+                            dirty_rows,
+                        });
                     } else if self.pending_spawns.contains(&pid) {
                         labels.push(Label {
                             text: format!("Starting {tab_label}…"),
@@ -3568,44 +3723,74 @@ impl IdeWindow {
                         (body.right() - pad - gutter_rect.right() - gutter_gap).max(1.0),
                         (body.height - pad * 2.0).max(1.0),
                     );
-                    let cache_key = EditorCacheKey {
+                    let body_key = EditorBodyCacheKey {
                         tab_index: self.active_tab,
                         revision: editor.revision,
                         scroll_row: editor.scroll_row,
                         scroll_col: editor.scroll_col,
-                        cursor_row: editor.cursor_row,
-                        cursor_col: editor.cursor_col,
                         highlight_lines: editor.highlight.len(),
                         highlight_dirty: editor.highlight_dirty,
-                        focused: !self.focus_split_agent,
                         width_px: body_rect.width.round() as i32,
                         height_px: body_rect.height.round() as i32,
                     };
-                    let (gutter_frame, body_frame, dirty) = match &self.editor_cache {
-                        Some(cached) if cached.key == cache_key => {
-                            (cached.gutter.clone(), cached.body.clone(), false)
-                        }
-                        _ => {
-                            let gutter = Arc::new(editor.build_gutter_frame(
-                                gutter_rect,
-                                digits,
-                                metrics,
-                                theme,
-                            ));
-                            let body_f = Arc::new(editor.build_frame(
-                                body_rect,
-                                metrics,
-                                theme,
-                                !self.focus_split_agent,
-                            ));
-                            self.editor_cache = Some(EditorFrameCache {
-                                key: cache_key,
-                                gutter: gutter.clone(),
-                                body: body_f.clone(),
-                            });
-                            (gutter, body_f, true)
-                        }
+                    let gutter_key = EditorGutterCacheKey {
+                        tab_index: self.active_tab,
+                        scroll_row: editor.scroll_row,
+                        cursor_row: editor.cursor_row,
+                        line_count: editor.lines.len(),
+                        width_px: gutter_rect.width.round() as i32,
+                        height_px: gutter_rect.height.round() as i32,
                     };
+                    let show_cursor = !self.focus_split_agent;
+                    let (gutter_frame, gutter_dirty, body_frame, body_dirty) =
+                        match &mut self.editor_cache {
+                            Some(cached) if cached.body_key == body_key => {
+                                let (g_frame, g_dirty) = if cached.gutter_key == gutter_key {
+                                    (cached.gutter.clone(), false)
+                                } else {
+                                    let g = Arc::new(editor.build_gutter_frame(
+                                        gutter_rect,
+                                        digits,
+                                        metrics,
+                                        theme,
+                                    ));
+                                    cached.gutter_key = gutter_key;
+                                    cached.gutter = g.clone();
+                                    (g, true)
+                                };
+                                // Update beam cursor in-place without rebuilding or reshaping rows.
+                                let rows = cached.body.rows.len();
+                                let cols = cached.body.cols;
+                                let next_cursor = if show_cursor {
+                                    editor.cursor_in_viewport(rows, cols)
+                                } else {
+                                    None
+                                };
+                                Arc::make_mut(&mut cached.body).cursor = next_cursor;
+                                (g_frame, g_dirty, cached.body.clone(), false)
+                            }
+                            _ => {
+                                let gutter = Arc::new(editor.build_gutter_frame(
+                                    gutter_rect,
+                                    digits,
+                                    metrics,
+                                    theme,
+                                ));
+                                let body_f = Arc::new(editor.build_frame(
+                                    body_rect,
+                                    metrics,
+                                    theme,
+                                    show_cursor,
+                                ));
+                                self.editor_cache = Some(EditorFrameCache {
+                                    body_key,
+                                    gutter_key,
+                                    gutter: gutter.clone(),
+                                    body: body_f.clone(),
+                                });
+                                (gutter, true, body_f, true)
+                            }
+                        };
                     editor.push_overlay_quads(
                         body_rect,
                         Rect::new(body.x, body_rect.y, body.width, body_rect.height),
@@ -3622,8 +3807,20 @@ impl IdeWindow {
                         theme,
                         scale,
                     );
-                    owned_frames.push((EDITOR_GUTTER_LAYER_ID, gutter_rect, gutter_frame, dirty));
-                    owned_frames.push((EDITOR_BODY_LAYER_ID, body_rect, body_frame, dirty));
+                    owned_frames.push(OwnedPaneLayer {
+                        id: EDITOR_GUTTER_LAYER_ID,
+                        content: gutter_rect,
+                        frame: gutter_frame,
+                        dirty: gutter_dirty,
+                        dirty_rows: None,
+                    });
+                    owned_frames.push(OwnedPaneLayer {
+                        id: EDITOR_BODY_LAYER_ID,
+                        content: body_rect,
+                        frame: body_frame,
+                        dirty: body_dirty,
+                        dirty_rows: None,
+                    });
                 }
                 Some(IdeTab::Diff) => {
                     let pad = ui::px(10.0, scale);
@@ -3638,16 +3835,46 @@ impl IdeWindow {
                         .as_ref()
                         .and_then(|d| d.files.get(self.diff_file_index))
                     {
-                        let frame = Arc::new(diff_view::build_file_frame(
-                            file,
-                            body_rect,
-                            metrics,
-                            theme,
-                            self.diff_scroll_row,
-                            self.diff_scroll_col,
-                            &mut quads,
-                        ));
-                        owned_frames.push((DIFF_BODY_LAYER_ID, body_rect, frame, true));
+                        let key = DiffCacheKey {
+                            generation: self.diff_generation,
+                            file_index: self.diff_file_index,
+                            scroll_row: self.diff_scroll_row,
+                            scroll_col: self.diff_scroll_col,
+                            width_px: body_rect.width.round() as i32,
+                            height_px: body_rect.height.round() as i32,
+                        };
+                        let (frame, dirty) = match &self.diff_cache {
+                            Some(cached) if cached.key == key => {
+                                quads.extend_from_slice(&cached.bg_quads);
+                                (cached.frame.clone(), false)
+                            }
+                            _ => {
+                                let mut bg_quads = Vec::new();
+                                let frame = Arc::new(diff_view::build_file_frame(
+                                    file,
+                                    body_rect,
+                                    metrics,
+                                    theme,
+                                    self.diff_scroll_row,
+                                    self.diff_scroll_col,
+                                    &mut bg_quads,
+                                ));
+                                quads.extend_from_slice(&bg_quads);
+                                self.diff_cache = Some(DiffFrameCache {
+                                    key,
+                                    frame: frame.clone(),
+                                    bg_quads,
+                                });
+                                (frame, true)
+                            }
+                        };
+                        owned_frames.push(OwnedPaneLayer {
+                            id: DIFF_BODY_LAYER_ID,
+                            content: body_rect,
+                            frame,
+                            dirty,
+                            dirty_rows: None,
+                        });
                     } else {
                         labels.push(Label {
                             text: "No diff selected.".to_owned(),
@@ -3681,18 +3908,16 @@ impl IdeWindow {
                     ),
                 ));
                 if let Some(term) = self.terminals.get_mut(&agent_pane) {
-                    let dirty = term.dirty || term.frame.is_none();
-                    let frame = if dirty {
-                        let f = Arc::new(term.terminal.frame(theme));
-                        term.frame = Some(f.clone());
-                        term.dirty = false;
-                        f
-                    } else {
-                        term.frame.clone().unwrap()
-                    };
+                    let (frame, dirty, dirty_rows) = update_terminal_frame(term, theme);
                     let content = terminal_content_rect(split_rect, pad_x);
                     push_frame_quads(&mut quads, content, frame.as_ref(), metrics, theme, scale);
-                    owned_frames.push((agent_pane.0, content, frame, dirty));
+                    owned_frames.push(OwnedPaneLayer {
+                        id: agent_pane.0,
+                        content,
+                        frame,
+                        dirty,
+                        dirty_rows,
+                    });
                 }
             }
         }
@@ -3784,12 +4009,12 @@ impl IdeWindow {
 
         let scene_panes: Vec<PaneLayer<'_>> = owned_frames
             .iter()
-            .map(|(id, content, frame, dirty)| PaneLayer {
-                id: *id,
-                content: *content,
-                frame: frame.as_ref(),
-                dirty: *dirty,
-                dirty_rows: None,
+            .map(|layer| PaneLayer {
+                id: layer.id,
+                content: layer.content,
+                frame: layer.frame.as_ref(),
+                dirty: layer.dirty,
+                dirty_rows: layer.dirty_rows.clone(),
                 scroll_shift: 0,
                 ghost: None,
                 text_occlusion: modal_occlusion,
@@ -3812,6 +4037,31 @@ impl IdeWindow {
         self.label_scratch = labels;
         self.quad_scratch = quads;
     }
+}
+
+fn editor_byte_len(editor: &Editor) -> usize {
+    editor.lines.iter().map(|line| line.len() + 1).sum()
+}
+
+fn update_terminal_frame(
+    term: &mut IdeTerminal,
+    theme: &crate::term::color::Theme,
+) -> (Arc<Frame>, bool, Option<Vec<usize>>) {
+    if term.frame.is_none() {
+        let frame = Arc::new(term.terminal.frame(theme));
+        term.frame = Some(frame.clone());
+        term.dirty = false;
+        return (frame, true, None);
+    }
+    if term.dirty {
+        term.dirty = false;
+        let frame = term.frame.as_mut().expect("checked above");
+        let changed = term.terminal.update_frame(theme, Arc::make_mut(frame));
+        let dirty = !changed.is_empty();
+        let dirty_rows = dirty.then_some(changed);
+        return (frame.clone(), dirty, dirty_rows);
+    }
+    (term.frame.clone().expect("checked above"), false, None)
 }
 
 fn terminal_content_rect(pane_rect: Rect, pad_x: f32) -> Rect {

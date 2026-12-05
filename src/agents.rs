@@ -552,8 +552,8 @@ fn scan(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
+            .with_cmd(UpdateKind::OnlyIfNotSet)
+            .with_exe(UpdateKind::OnlyIfNotSet),
     );
 
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();

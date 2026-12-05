@@ -125,20 +125,26 @@ fn walk_directory(
         return;
     };
 
-    let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
-    entries.sort_by_cached_key(|entry| {
-        let is_dir = entry.path().is_dir();
-        (!is_dir, entry.file_name().to_string_lossy().to_lowercase())
-    });
+    let mut entries: Vec<(PathBuf, String, bool)> = read_dir
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_symlink() => path.is_dir(),
+                Ok(ft) => ft.is_dir(),
+                Err(_) => path.is_dir(),
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (path, name, is_dir)
+        })
+        .collect();
+    entries.sort_by_cached_key(|(_, name, is_dir)| (!*is_dir, name.to_lowercase()));
 
-    for entry in entries {
+    for (path, name, is_dir) in entries {
         if rows.len() >= MAX_ROWS {
             return;
         }
 
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let is_dir = path.is_dir();
         let is_expanded = is_dir && expanded.contains(&path);
 
         rows.push(FileRow {

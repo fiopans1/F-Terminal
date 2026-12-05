@@ -1119,7 +1119,7 @@ impl Editor {
 
     /// Number of digits needed for the line-number gutter (minimum 3).
     pub fn gutter_digits(&self) -> usize {
-        self.lines.len().max(1).to_string().len().max(3)
+        (self.lines.len().max(1).ilog10() as usize + 1).max(3)
     }
 
     /// Build the line-number gutter frame for this editor.

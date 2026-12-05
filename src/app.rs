@@ -729,6 +729,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(agent) = &mut self.agent {
                     agent.apply_config(&self.config);
                 }
+                if let Some(ide) = &mut self.ide {
+                    ide.apply_config(&self.config);
+                }
                 if let Err(error) = save_font_size(size) {
                     log::warn!("could not save font size: {error}");
                 }
@@ -857,11 +860,14 @@ impl ApplicationHandler<UserEvent> for App {
                 panes,
                 external,
             } => {
-                if let Some(state) = &mut self.window {
-                    state.on_agents_detected(generation, panes, external);
-                }
+                let include_previews = self.agent.is_some();
+                let changed = if let Some(state) = &mut self.window {
+                    state.on_agents_detected(generation, panes, external, include_previews)
+                } else {
+                    false
+                };
                 self.sync_agent_window();
-                if let Some(state) = &self.window {
+                if changed && let Some(state) = &self.window {
                     state.window.request_redraw();
                 }
                 return;
@@ -1141,11 +1147,16 @@ impl ApplicationHandler<UserEvent> for App {
                 state.last_agent_preview_sync = Instant::now();
                 state.agents_dirty = true;
             }
-            if state.agents_dirty {
-                state.rebuild_agent_snapshot();
+            if state.agents_dirty && state.rebuild_agent_snapshot_inner(agent_open) {
                 state.window.request_redraw();
             }
             wait = state.next_wake();
+        }
+
+        if let Some(ide) = &mut self.ide
+            && let Some(ide_wait) = ide.tick(&self.config)
+        {
+            wait = wait.min(ide_wait);
         }
 
         if let Some(agent) = &mut self.agent {
@@ -4268,7 +4279,7 @@ impl WindowState {
         };
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&pids),
-            false,
+            true,
             ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
         );
 
@@ -5328,9 +5339,10 @@ impl WindowState {
         generation: u64,
         panes: Vec<DetectedAgent>,
         external: Vec<DetectedAgent>,
-    ) {
+        include_previews: bool,
+    ) -> bool {
         if generation != self.agent_watch_generation {
-            return;
+            return false;
         }
         self.agent_watch_pending = false;
 
@@ -5359,12 +5371,13 @@ impl WindowState {
         }
 
         self.agents_dirty = true;
-        self.rebuild_agent_snapshot();
+        let visual_changed = self.rebuild_agent_snapshot_inner(include_previews);
         log::debug!(
             "agent watcher: {} pane agent(s), {} external",
             self.detected_agents.len(),
             self.external_agents.len()
         );
+        visual_changed
     }
 
     fn mark_pane_agents_seen(&mut self, pane: PaneId) {
@@ -5506,8 +5519,12 @@ impl WindowState {
     }
 
     fn rebuild_agent_snapshot(&mut self) {
+        self.rebuild_agent_snapshot_inner(true);
+    }
+
+    fn rebuild_agent_snapshot_inner(&mut self, include_previews: bool) -> bool {
         if !self.agents_dirty && self.agent_snapshot.generated.is_some() {
-            return;
+            return false;
         }
         let now = Instant::now();
         let now_epoch = epoch_seconds();
@@ -5566,7 +5583,7 @@ impl WindowState {
                     .get(&pane.id)
                     .filter(|hook| now.duration_since(hook.at) < Duration::from_secs(1800));
                 let has_agent_in_pane = root.is_some() || hook.is_some() || !detected.is_empty();
-                let preview_lines = if has_agent_in_pane {
+                let preview_lines = if has_agent_in_pane && include_previews {
                     pane.terminal.tail_lines(60)
                 } else {
                     Vec::new()
@@ -5830,6 +5847,11 @@ impl WindowState {
                 .then_with(|| a.pid.cmp(&b.pid))
         });
 
+        let visual_changed = self.agent_snapshot.rows.len() != rows.len()
+            || self.agent_snapshot.rows.iter().zip(&rows).any(|(a, b)| {
+                a.id != b.id || a.state != b.state || a.seen != b.seen || a.pane != b.pane
+            });
+
         self.agent_snapshot = Arc::new(AgentSnapshot {
             rows,
             generated: Some(now),
@@ -5840,6 +5862,7 @@ impl WindowState {
             self.agent_snapshot.rows.len(),
             self.agent_snapshot.attention_count()
         );
+        visual_changed
     }
 
     fn poll_background(&mut self, config: &Config, agent_window_open: bool) {
@@ -10050,7 +10073,11 @@ impl WindowState {
                     pane.session.write(response.as_bytes());
                 }
             }
-            Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {}
+            Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {
+                if !self.view.panes.iter().any(|pane| pane.id == pane_id) {
+                    return;
+                }
+            }
             Event::Exit | Event::ChildExit(_) => {
                 self.close_pane(pane_id, event_loop, config);
                 return;

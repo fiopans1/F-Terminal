@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Instant;
@@ -25,6 +26,15 @@ pub struct HighlightRequest {
     pub lines: Vec<String>,
 }
 
+/// Single process-wide syntect grammar & theme database shared by both the main
+/// window and the Agent IDE window so we never load duplicate ~15-30 MB sets or
+/// reload them when reopening the IDE window.
+static SHARED_HIGHLIGHTER: OnceLock<Highlighter> = OnceLock::new();
+
+fn shared_highlighter() -> &'static Highlighter {
+    SHARED_HIGHLIGHTER.get_or_init(Highlighter::new)
+}
+
 /// Spawn the syntax highlighting worker. Keeping syntect off the UI thread is
 /// what makes typing in large files stay smooth.
 pub fn spawn_worker(proxy: EventLoopProxy<UserEvent>) -> Option<Sender<HighlightRequest>> {
@@ -33,8 +43,6 @@ pub fn spawn_worker(proxy: EventLoopProxy<UserEvent>) -> Option<Sender<Highlight
     thread::Builder::new()
         .name("syntax-highlighter".into())
         .spawn(move || {
-            let mut highlighter: Option<Highlighter> = None;
-
             while let Ok(mut request) = receiver.recv() {
                 // While the UI was busy, several edits may have queued jobs.
                 // Only the newest content matters.
@@ -42,7 +50,7 @@ pub fn spawn_worker(proxy: EventLoopProxy<UserEvent>) -> Option<Sender<Highlight
                     request = newer;
                 }
 
-                let highlighter = highlighter.get_or_insert_with(Highlighter::new);
+                let highlighter = shared_highlighter();
                 let started = Instant::now();
                 let spans = highlighter.highlight(&request.path, &request.lines);
                 log::debug!(
@@ -75,29 +83,39 @@ pub struct IdeHighlightRequest {
 }
 
 /// Spawn a dedicated syntax highlighting worker for `IdeWindow`.
+/// Coalesces queued jobs per file path so opening multiple tabs never drops
+/// another tab's initial highlight.
 pub fn spawn_ide_worker(proxy: EventLoopProxy<UserEvent>) -> Option<Sender<IdeHighlightRequest>> {
     let (sender, receiver) = mpsc::channel::<IdeHighlightRequest>();
 
     thread::Builder::new()
         .name("ide-syntax-highlighter".into())
         .spawn(move || {
-            let mut highlighter: Option<Highlighter> = None;
+            let mut batch: Vec<IdeHighlightRequest> = Vec::new();
 
-            while let Ok(mut request) = receiver.recv() {
+            while let Ok(first) = receiver.recv() {
+                batch.clear();
+                batch.push(first);
                 while let Ok(newer) = receiver.try_recv() {
-                    request = newer;
+                    if let Some(existing) = batch.iter_mut().find(|req| req.path == newer.path) {
+                        *existing = newer;
+                    } else {
+                        batch.push(newer);
+                    }
                 }
-                let highlighter = highlighter.get_or_insert_with(Highlighter::new);
-                let spans = highlighter.highlight(&request.path, &request.lines);
-                if proxy
-                    .send_event(UserEvent::IdeHighlight {
-                        path: request.path,
-                        revision: request.revision,
-                        spans,
-                    })
-                    .is_err()
-                {
-                    break;
+                let highlighter = shared_highlighter();
+                for request in batch.drain(..) {
+                    let spans = highlighter.highlight(&request.path, &request.lines);
+                    if proxy
+                        .send_event(UserEvent::IdeHighlight {
+                            path: request.path,
+                            revision: request.revision,
+                            spans,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             }
         })

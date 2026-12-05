@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -29,6 +31,7 @@ pub struct CellMetrics {
 pub(crate) struct SharedText {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    swash_trims: u32,
     cache: Cache,
     atlases: HashMap<wgpu::TextureFormat, TextAtlasBundle>,
     family: String,
@@ -93,6 +96,7 @@ impl SharedText {
         Self {
             font_system: fonts.font_system,
             swash_cache: fonts.swash_cache,
+            swash_trims: 0,
             cache: Cache::new(device),
             atlases: HashMap::new(),
             family: fonts.family,
@@ -101,20 +105,38 @@ impl SharedText {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct MeasureKey {
+struct MeasureEntry {
     text: String,
     font_bits: u32,
     bold: bool,
+    width: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct LabelKey {
+struct LabelEntry {
     text: String,
     font_bits: u32,
     width_bits: u32,
     color: u32,
     bold: bool,
+    index: usize,
+}
+
+fn hash_measure(text: &str, font_bits: u32, bold: bool) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    font_bits.hash(&mut hasher);
+    bold.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_label(text: &str, font_bits: u32, width_bits: u32, color: u32, bold: bool) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    font_bits.hash(&mut hasher);
+    width_bits.hash(&mut hasher);
+    color.hash(&mut hasher);
+    bold.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Glyphon based text renderer. Terminal panes each keep a shaped buffer so
@@ -131,8 +153,8 @@ pub struct TextPipeline {
     format: wgpu::TextureFormat,
     viewport: Viewport,
     pane_buffers: HashMap<u64, PaneTextBuffers>,
-    measure_cache: HashMap<MeasureKey, f32>,
-    label_cache: HashMap<LabelKey, usize>,
+    measure_cache: HashMap<u64, MeasureEntry>,
+    label_cache: HashMap<u64, LabelEntry>,
     label_buffers: Vec<Buffer>,
     metrics: CellMetrics,
     font_size: f32,
@@ -140,6 +162,7 @@ pub struct TextPipeline {
 
 const MEASURE_CACHE_LIMIT: usize = 512;
 const LABEL_CACHE_LIMIT: usize = 512;
+const SWASH_RESET_INTERVAL: u32 = 256;
 
 /// Basic shaping is cheaper and keeps the terminal grid aligned, but it
 /// deliberately skips font fallback. Any non-ASCII row may need a symbol,
@@ -212,13 +235,14 @@ impl TextPipeline {
 
     /// Shape a short UI string and return its width in physical pixels.
     pub fn measure_ui_text(&mut self, text: &str, font_size: f32, bold: bool) -> f32 {
-        let key = MeasureKey {
-            text: text.to_owned(),
-            font_bits: font_size.to_bits(),
-            bold,
-        };
-        if let Some(width) = self.measure_cache.get(&key) {
-            return *width;
+        let font_bits = font_size.to_bits();
+        let hash = hash_measure(text, font_bits, bold);
+        if let Some(entry) = self.measure_cache.get(&hash)
+            && entry.font_bits == font_bits
+            && entry.bold == bold
+            && entry.text == text
+        {
+            return entry.width;
         }
 
         let line_height = (font_size * 1.35).max(1.0);
@@ -246,7 +270,15 @@ impl TextPipeline {
         if self.measure_cache.len() >= MEASURE_CACHE_LIMIT {
             self.measure_cache.clear();
         }
-        self.measure_cache.insert(key, width);
+        self.measure_cache.insert(
+            hash,
+            MeasureEntry {
+                text: text.to_owned(),
+                font_bits,
+                bold,
+                width,
+            },
+        );
         width
     }
 
@@ -265,6 +297,10 @@ impl TextPipeline {
         let line_height = font_size * config.line_height;
         let metrics = {
             let mut shared = self.shared.borrow_mut();
+            // Drop rasterized glyph bitmaps from the old DPI/font size so
+            // `swash_cache` never accumulates stale sizes across zoom/monitor changes.
+            shared.swash_cache = SwashCache::new();
+            shared.swash_trims = 0;
             let family = shared.family.clone();
             measure_cell(&mut shared.font_system, &family, font_size, line_height)
         };
@@ -302,6 +338,7 @@ impl TextPipeline {
             atlases,
             family,
             ui_family,
+            ..
         } = &mut *shared_ref;
 
         pane_buffers.retain(|id, _| scene.panes.iter().any(|pane| pane.id == *id));
@@ -429,19 +466,31 @@ impl TextPipeline {
             let color = ((label.color.r as u32) << 16)
                 | ((label.color.g as u32) << 8)
                 | label.color.b as u32;
-            let key = LabelKey {
-                text: label.text.clone(),
-                font_bits: label.font_size.to_bits(),
-                width_bits: label.width.to_bits(),
-                color,
-                bold: label.bold,
-            };
-            let index = if let Some(index) = label_cache.get(&key) {
-                *index
+            let font_bits = label.font_size.to_bits();
+            let width_bits = label.width.to_bits();
+            let hash = hash_label(&label.text, font_bits, width_bits, color, label.bold);
+            let index = if let Some(entry) = label_cache.get(&hash)
+                && entry.font_bits == font_bits
+                && entry.width_bits == width_bits
+                && entry.color == color
+                && entry.bold == label.bold
+                && entry.text == label.text
+            {
+                entry.index
             } else {
                 let index = label_buffers.len();
                 label_buffers.push(build_label_buffer(font_system, label, ui_family));
-                label_cache.insert(key, index);
+                label_cache.insert(
+                    hash,
+                    LabelEntry {
+                        text: label.text.clone(),
+                        font_bits,
+                        width_bits,
+                        color,
+                        bold: label.bold,
+                        index,
+                    },
+                );
                 index
             };
             label_indices.push(index);
@@ -560,6 +609,13 @@ impl TextPipeline {
         let mut shared = self.shared.borrow_mut();
         if let Some(bundle) = shared.atlases.get_mut(&self.format) {
             bundle.atlas.trim();
+        }
+        // Periodically reset `swash_cache` so unused Unicode/emoji bitmaps from
+        // long-running sessions do not grow CPU memory indefinitely.
+        shared.swash_trims = shared.swash_trims.wrapping_add(1);
+        if shared.swash_trims >= SWASH_RESET_INTERVAL {
+            shared.swash_trims = 0;
+            shared.swash_cache = SwashCache::new();
         }
     }
 }

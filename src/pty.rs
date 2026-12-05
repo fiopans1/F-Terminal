@@ -133,6 +133,11 @@ impl PtyOutput {
         pending.scheduled = false;
         bytes.clear();
         std::mem::swap(&mut pending.bytes, bytes);
+        // Prevent a one-time burst capacity (up to OUTPUT_LIMIT) from sticking
+        // permanently on every idle pane swapped afterward.
+        if pending.bytes.capacity() > READ_BYTES {
+            pending.bytes.shrink_to(READ_BYTES);
+        }
         self.space_available.notify_one();
         Some(pending.finished)
     }
