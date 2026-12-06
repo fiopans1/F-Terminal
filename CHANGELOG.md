@@ -10,15 +10,17 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 - Vista de **Suscripciones y Harnesses** dentro de **Agent Center** (pestaña
   `Subscriptions` o tecla `U`, y accesible desde la Paleta de Comandos como
-  *Agent Subscriptions & Harness Usage*): escanea en segundo plano y en modo
-  solo lectura el consumo local de tus harnesses de agentes —cuotas en vivo de
-  5 h / 7 días y cuenta atrás de reinicio en **Codex CLI** (`~/.codex/sessions`),
-  tokens deduplicados por mensaje y tasa de acierto de caché en **Claude Code**
-  (`~/.claude/projects` + `stats-cache.json`), mensajes y coste en **OpenCode**
-  (`~/.local/share/opencode`) y sesiones de **Gemini CLI** (`~/.gemini/tmp`),
-  junto con otros harnesses instalados en `PATH`—, mostrando desglose por
-  ventanas de 5 h / 7 d / 30 d, eficiencia de caché, modelos más usados, valor
-  estimado equivalente en API y soporte de planes/cuotas personalizadas en
+  *Agent Subscriptions & Harness Usage*): recopila en segundo plano y en paralelo
+  el consumo y cuotas de tus harnesses de agentes —cuotas en vivo de 5 h y
+  semanales por grupo de modelos en **Antigravity** (`agy usage --json`), cuotas
+  en vivo de 5 h / semanal / mensual de **OpenCode Go** + analítica local de
+  `opencode.db` v2 (`session_message`) y v1 (`message`), cuotas en vivo de 5 h /
+  7 d en **Codex CLI** (`~/.codex/sessions`), tokens deduplicados y caché en
+  **Claude Code** (`~/.claude/projects` + `stats-cache.json`), sesiones de
+  **Gemini CLI** (`~/.gemini/tmp`) y cualquier harness instalado en `PATH`
+  (incluyendo `~/.opencode/bin`)—, mostrando cuadrícula de barras de cuota con
+  cuenta atrás de reinicio, ventanas de 5 h / 7 d / 30 d, eficiencia de caché,
+  modelos más usados, valor estimado en API y soporte de planes/cuotas en
   `[agents.subscriptions.<harness>]`.
 - Nueva ventana dedicada de **Agent IDE** (`Cmd+Shift+I` en macOS;
   `Ctrl+Shift+I` en Linux/Windows) con diseño estilo Orca para orquestar

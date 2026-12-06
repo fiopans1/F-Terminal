@@ -162,15 +162,20 @@ Pulsa `U` (o el selector **Subscriptions** en la cabecera de Agent Center, o
 ejecuta *Agent Subscriptions & Harness Usage* en la Paleta de Comandos) para
 inspeccionar el consumo de tus harnesses de agentes:
 
+- **Antigravity (`agy`)**: ejecuta `agy usage --json` y muestra en vivo las
+  cuotas de 5 h y semanales por grupo de modelos (`Gemini`, `Claude & GPT`) con
+  sus cuentas atrás de reinicio y sesiones recientes.
+- **OpenCode (`opencode`)**: consulta la cuota en vivo de **OpenCode Go**
+  (ventanas de 5 h, semanal y mensual) mediante el endpoint oficial de uso
+  usando la credencial activa pasada por stdin a `curl` (`-H @-`), y la combina
+  con la analítica local de `opencode.db` (`session_message` v2 y `message` v1)
+  para mostrar tokens, tasa de acierto de caché y modelos usados.
 - **Codex CLI**: lee `~/.codex/sessions/**/*.jsonl` y muestra las cuotas en vivo
   de 5 h y 7 días (`used_percent` y cuenta atrás de reinicio) junto con tokens
   por ventana sin doble conteo.
 - **Claude Code**: lee `~/.claude/projects/**/*.jsonl` deduplicado por
   `message.id` (con fallback a `stats-cache.json`), calculando tokens de
   entrada/salida, tasa de acierto de caché de prompt y modelos usados.
-- **OpenCode**: lee `~/.local/share/opencode/storage/message` (o `opencode.db`
-  en solo lectura mediante `sqlite3` si está disponible) con coste exacto y
-  tokens.
 - **Gemini CLI**: lee `~/.gemini/tmp/*/chats/session*.json` incluyendo tokens
   cacheados y de razonamiento.
 - **Otros harnesses**: cualquier CLI instalado en `PATH` o declarado en

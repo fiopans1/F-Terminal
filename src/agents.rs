@@ -204,7 +204,13 @@ fn executable_search_dirs() -> Vec<PathBuf> {
         }
         if let Some(home) = std::env::var_os("HOME") {
             let home = PathBuf::from(home);
-            for rel in [".local/bin", ".cargo/bin", ".npm-global/bin", ".volta/bin"] {
+            for rel in [
+                ".local/bin",
+                ".opencode/bin",
+                ".cargo/bin",
+                ".npm-global/bin",
+                ".volta/bin",
+            ] {
                 let path = home.join(rel);
                 if !dirs.contains(&path) {
                     dirs.push(path);
@@ -215,7 +221,18 @@ fn executable_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Resolve an executable path using `PATH` plus common user-local bin
+/// directories (`~/.local/bin`, `~/.opencode/bin`, Homebrew, etc.).
+pub(crate) fn resolve_executable(name: &str) -> Option<PathBuf> {
+    let dirs = executable_search_dirs();
+    resolve_executable_in_dirs(name, &dirs)
+}
+
 fn find_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> bool {
+    resolve_executable_in_dirs(name, dirs).is_some()
+}
+
+fn resolve_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     #[cfg(windows)]
     let candidates: Vec<String> = vec![
         name.to_owned(),
@@ -236,17 +253,17 @@ fn find_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> bool {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     if meta.permissions().mode() & 0o111 != 0 {
-                        return true;
+                        return Some(full);
                     }
                 }
                 #[cfg(not(unix))]
                 {
-                    return true;
+                    return Some(full);
                 }
             }
         }
     }
-    false
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

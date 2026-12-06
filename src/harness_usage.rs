@@ -1,24 +1,38 @@
 //! Local coding-agent harness usage & subscription tracker.
 //!
-//! Reads documented local session logs and rate-limit snapshots emitted by
-//! coding agent harnesses (Claude Code, Codex CLI, OpenCode, Gemini CLI) and
-//! merges them with installed CLI detection plus optional user-defined
-//! subscription budgets from `[agents.subscriptions.<harness>]`.
+//! Combines official documented local data sources and CLI commands:
 //!
-//! All scanning runs on a one-shot background thread triggered from Agent
-//! Center (`Subscriptions` view). File I/O is strictly read-only, skips files
-//! older than the 30-day window or above size caps, and streams JSONL files
-//! line-by-line with a reused buffer to keep peak memory tiny.
+//! * **Antigravity (`agy`)**: live 5h / weekly quota buckets per model group
+//!   via `agy usage --json` + recent session counts under
+//!   `~/.gemini/antigravity-cli/brain`.
+//! * **OpenCode (`opencode`)**: live OpenCode Go 5h / weekly / monthly
+//!   subscription meters via `https://opencode.ai/inference/go/v1/usage`
+//!   (authenticated with the user's active OpenCode credential passed only on
+//!   `curl` stdin `-H @-`) + local token/model analytics from `opencode.db`
+//!   (`session_message` v2 and `message` v1 via read-only `sqlite3`, falling
+//!   back to `storage/message/**/*.json` or `opencode stats --json`).
+//! * **Codex CLI**: `~/.codex/sessions/**/*.jsonl` live `rate_limits` and
+//!   non-duplicated token deltas.
+//! * **Claude Code**: `~/.claude/projects/**/*.jsonl` deduplicated by
+//!   `message.id` (falling back to `stats-cache.json`).
+//! * **Gemini CLI**: `~/.gemini/tmp/*/chats/session*.json`.
+//! * **Other installed or configured harnesses**: detected via `PATH` and
+//!   optional `[agents.subscriptions.<harness>]` entries in `config.toml`.
+//!
+//! All scanning runs on a one-shot background thread triggered on demand from
+//! Agent Center (`Subscriptions` view).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::agents::{AgentKind, discover_installed_agents};
+use crate::agents::{AgentKind, discover_installed_agents, resolve_executable};
 use crate::config::{AgentsConfig, SubscriptionConfig, normalize_harness_key};
 
 pub const WINDOW_5H_SECS: u64 = 5 * 3_600;
@@ -35,6 +49,9 @@ const MAX_JSON_DOC_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILES_PER_HARNESS: usize = 2_000;
 /// Cap max directory walk depth.
 const MAX_WALK_DEPTH: usize = 5;
+/// Timeout for CLI / HTTP usage probes so a slow command never stalls the UI.
+const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TokenTotals {
@@ -92,15 +109,15 @@ impl TokenTotals {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaWindow {
-    /// Short label for the window (e.g. `"5h session"`, `"7d weekly"`, `"30d budget"`).
+    /// Short label for the window (e.g. `"5h rolling"`, `"Gemini · 5h"`, `"7d weekly"`).
     pub label: String,
     /// Percentage used (`0.0..=100.0+`; values > 100 indicate budget exceeded).
     pub used_percent: f32,
     /// Unix timestamp (seconds) when the quota window resets, if known.
     pub resets_at_unix: Option<u64>,
-    /// Human-readable metric summary (e.g. `"24.5M / 45.0M tok"` or `"Live rate limit"`).
+    /// Human-readable metric summary (e.g. `"30% remaining"`, `"status: ok"`).
     pub detail: String,
-    /// `true` if directly reported by the harness's live rate-limit telemetry;
+    /// `true` if directly reported by the harness's live quota telemetry;
     /// `false` if computed locally against a `[agents.subscriptions.*]` target.
     pub live: bool,
 }
@@ -115,9 +132,9 @@ pub struct ModelUsage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsageSource {
-    /// Live rate-limit percentages + local token logs (e.g. Codex CLI).
+    /// Live quota percentages from CLI/API/rate-limit telemetry.
     LiveRateLimits,
-    /// Local session/message logs (e.g. Claude Code, OpenCode, Gemini CLI).
+    /// Local session/message database or logs.
     LocalLogs,
     /// Aggregate local stats cache fallback (e.g. Claude `stats-cache.json`).
     StatsCache,
@@ -138,9 +155,9 @@ impl UsageSource {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HarnessUsage {
-    /// Canonical lowercase key (`"claude"`, `"codex"`, `"opencode"`, `"gemini"`, ...).
+    /// Canonical lowercase key (`"antigravity"`, `"opencode"`, `"claude"`, `"codex"`, ...).
     pub id: String,
-    /// Human-friendly harness name (`"Claude Code"`, `"Codex"`, ...).
+    /// Human-friendly harness name (`"Antigravity"`, `"OpenCode"`, `"Claude Code"`, ...).
     pub name: String,
     /// Single-letter badge matching Agent Center conventions.
     pub badge: &'static str,
@@ -152,12 +169,8 @@ pub struct HarnessUsage {
     pub plan: Option<String>,
     /// Monthly subscription price configured by the user, if any.
     pub monthly_cost_usd: Option<f64>,
-    /// Primary short-window quota (typically 5-hour rolling session limit).
-    pub primary_quota: Option<QuotaWindow>,
-    /// Secondary medium-window quota (typically 7-day weekly limit).
-    pub secondary_quota: Option<QuotaWindow>,
-    /// Optional 30-day spend budget quota.
-    pub budget_quota: Option<QuotaWindow>,
+    /// Live or target-based quota windows (5h, weekly, monthly, per model group, etc.).
+    pub quotas: Vec<QuotaWindow>,
     pub window_5h: TokenTotals,
     pub window_7d: TokenTotals,
     pub window_30d: TokenTotals,
@@ -169,22 +182,20 @@ pub struct HarnessUsage {
 }
 
 impl HarnessUsage {
-    /// Highest known quota percentage across primary/secondary/budget windows.
+    /// Highest known quota percentage across all reported windows.
     pub fn peak_quota_percent(&self) -> Option<f32> {
-        [
-            self.primary_quota.as_ref().map(|q| q.used_percent),
-            self.secondary_quota.as_ref().map(|q| q.used_percent),
-            self.budget_quota.as_ref().map(|q| q.used_percent),
-        ]
-        .into_iter()
-        .flatten()
-        .fold(None, |acc, v| Some(acc.map_or(v, |prev| prev.max(v))))
+        self.quotas
+            .iter()
+            .map(|q| q.used_percent)
+            .fold(None, |acc, v| Some(acc.map_or(v, |prev| prev.max(v))))
+    }
+
+    pub fn has_live_quota(&self) -> bool {
+        self.quotas.iter().any(|q| q.live)
     }
 
     pub fn has_usage(&self) -> bool {
-        !self.window_30d.is_empty()
-            || self.primary_quota.is_some()
-            || self.secondary_quota.is_some()
+        !self.window_30d.is_empty() || !self.quotas.is_empty()
     }
 }
 
@@ -242,14 +253,6 @@ pub struct UsageEvent {
     pub cost_usd: f64,
 }
 
-#[derive(Clone, Debug)]
-struct LiveQuotaSnapshot {
-    timestamp: u64,
-    plan: Option<String>,
-    primary: Option<QuotaWindow>,
-    secondary: Option<QuotaWindow>,
-}
-
 #[derive(Default)]
 struct ScanAccumulator {
     window_5h: TokenTotals,
@@ -258,9 +261,12 @@ struct ScanAccumulator {
     models_30d: HashMap<String, (u64, u64, f64)>,
     sessions_30d: u32,
     last_activity_unix: Option<u64>,
-    live_quota: Option<LiveQuotaSnapshot>,
+    live_plan: Option<String>,
+    live_quotas: Vec<QuotaWindow>,
+    live_quota_ts: u64,
     source: Option<UsageSource>,
     data_path: Option<String>,
+    note: Option<String>,
 }
 
 impl ScanAccumulator {
@@ -320,25 +326,103 @@ impl ScanAccumulator {
     }
 }
 
-/// Collect a complete local usage and subscription report across all detected
-/// and configured coding agent harnesses.
+/// Collect a complete local + live usage and subscription report across all
+/// detected and configured coding agent harnesses.
 pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsageReport {
     let started = Instant::now();
     let installed_agents = discover_installed_agents(&config.presets);
     let mut installed_ids: HashSet<String> = HashSet::new();
     for agent in &installed_agents {
-        if let Some(cmd) = agent.kind.command_name() {
-            installed_ids.insert(normalize_harness_key(cmd));
+        if agent.installed {
+            if let Some(cmd) = agent.kind.command_name() {
+                installed_ids.insert(normalize_harness_key(cmd));
+            }
+            installed_ids.insert(normalize_harness_key(&agent.command));
         }
-        installed_ids.insert(normalize_harness_key(&agent.command));
     }
+
+    let claude_dirs = claude_data_dirs();
+    let codex_dir = codex_data_dir();
+    let opencode_dirs = opencode_data_dirs();
+    let gemini_dir = gemini_data_dir();
+    let agy_bin = resolve_executable("agy");
+    let opencode_bin = resolve_executable("opencode");
+    let agy_dir = antigravity_data_dir();
+
+    // Run independent harness scanners concurrently so CLI/HTTP probes overlap
+    // with local DB/log reads and finish in ~2-3 s instead of sequentially.
+    let (agy_acc, opencode_acc, claude_acc, codex_acc, gemini_acc) = thread::scope(|scope| {
+        let agy_handle =
+            scope.spawn(|| scan_antigravity(agy_bin.as_deref(), agy_dir.as_deref(), now_secs));
+        let opencode_handle =
+            scope.spawn(|| scan_opencode(&opencode_dirs, opencode_bin.as_deref(), now_secs));
+        let claude_handle = scope.spawn(|| scan_claude_dirs(&claude_dirs, now_secs));
+        let codex_handle = scope.spawn(|| {
+            codex_dir
+                .as_deref()
+                .map(|dir| scan_codex_dir(dir, now_secs))
+                .unwrap_or_default()
+        });
+        let gemini_handle = scope.spawn(|| {
+            gemini_dir
+                .as_deref()
+                .map(|dir| scan_gemini_dir(dir, now_secs))
+                .unwrap_or_default()
+        });
+
+        (
+            agy_handle.join().unwrap_or_default(),
+            opencode_handle.join().unwrap_or_default(),
+            claude_handle.join().unwrap_or_default(),
+            codex_handle.join().unwrap_or_default(),
+            gemini_handle.join().unwrap_or_default(),
+        )
+    });
 
     let mut harnesses = Vec::new();
     let mut handled_ids: HashSet<String> = HashSet::new();
 
-    // 1. Claude Code
-    let claude_dirs = claude_data_dirs();
-    let claude_acc = scan_claude_dirs(&claude_dirs, now_secs);
+    // 1. Antigravity
+    if should_include(
+        "antigravity",
+        &agy_acc,
+        &installed_ids,
+        &config.subscriptions,
+    ) {
+        harnesses.push(build_harness(
+            "antigravity",
+            "Antigravity",
+            "A",
+            installed_ids.contains("antigravity") || agy_bin.is_some() || agy_dir.is_some(),
+            agy_acc,
+            config.subscriptions.get("antigravity"),
+            Some("Live 5h & weekly quotas per model group via `agy usage --json`."),
+        ));
+        handled_ids.insert("antigravity".to_owned());
+    }
+
+    // 2. OpenCode
+    if should_include(
+        "opencode",
+        &opencode_acc,
+        &installed_ids,
+        &config.subscriptions,
+    ) {
+        harnesses.push(build_harness(
+            "opencode",
+            "OpenCode",
+            "O",
+            installed_ids.contains("opencode")
+                || opencode_bin.is_some()
+                || !opencode_dirs.is_empty(),
+            opencode_acc,
+            config.subscriptions.get("opencode"),
+            Some("Reads opencode.db token analytics + live OpenCode Go quota when authenticated."),
+        ));
+        handled_ids.insert("opencode".to_owned());
+    }
+
+    // 3. Claude Code
     if should_include("claude", &claude_acc, &installed_ids, &config.subscriptions) {
         harnesses.push(build_harness(
             "claude",
@@ -352,12 +436,7 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
         handled_ids.insert("claude".to_owned());
     }
 
-    // 2. Codex CLI
-    let codex_dir = codex_data_dir();
-    let codex_acc = codex_dir
-        .as_deref()
-        .map(|dir| scan_codex_dir(dir, now_secs))
-        .unwrap_or_default();
+    // 4. Codex CLI
     if should_include("codex", &codex_acc, &installed_ids, &config.subscriptions) {
         harnesses.push(build_harness(
             "codex",
@@ -371,33 +450,7 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
         handled_ids.insert("codex".to_owned());
     }
 
-    // 3. OpenCode
-    let opencode_dirs = opencode_data_dirs();
-    let opencode_acc = scan_opencode_dirs(&opencode_dirs, now_secs);
-    if should_include(
-        "opencode",
-        &opencode_acc,
-        &installed_ids,
-        &config.subscriptions,
-    ) {
-        harnesses.push(build_harness(
-            "opencode",
-            "OpenCode",
-            "O",
-            installed_ids.contains("opencode") || !opencode_dirs.is_empty(),
-            opencode_acc,
-            config.subscriptions.get("opencode"),
-            Some("Reads ~/.local/share/opencode message storage (and opencode.db via sqlite3 when present)."),
-        ));
-        handled_ids.insert("opencode".to_owned());
-    }
-
-    // 4. Gemini CLI
-    let gemini_dir = gemini_data_dir();
-    let gemini_acc = gemini_dir
-        .as_deref()
-        .map(|dir| scan_gemini_dir(dir, now_secs))
-        .unwrap_or_default();
+    // 5. Gemini CLI
     if should_include("gemini", &gemini_acc, &installed_ids, &config.subscriptions) {
         harnesses.push(build_harness(
             "gemini",
@@ -411,8 +464,11 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
         handled_ids.insert("gemini".to_owned());
     }
 
-    // 5. Other installed CLIs (Antigravity, Junie, Cursor, Aider, Goose, etc.)
+    // 6. Other installed CLIs (Junie, Cursor, Aider, Goose, etc.)
     for agent in &installed_agents {
+        if !agent.installed {
+            continue;
+        }
         let raw_key = agent.kind.command_name().unwrap_or(&agent.command);
         let id = normalize_harness_key(raw_key);
         if id.is_empty() || !handled_ids.insert(id.clone()) {
@@ -427,11 +483,11 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
             true,
             ScanAccumulator::default(),
             config.subscriptions.get(&id),
-            Some("No documented local token log format for this harness yet. Add [agents.subscriptions.<name>] in config.toml to track its subscription plan."),
+            Some("Add [agents.subscriptions.<name>] in config.toml to track this harness's subscription plan."),
         ));
     }
 
-    // 6. Any user-configured subscriptions not yet in the list
+    // 7. Any user-configured subscriptions not yet in the list
     let mut extra_keys: Vec<&String> = config.subscriptions.keys().collect();
     extra_keys.sort();
     for key in extra_keys {
@@ -452,11 +508,12 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
         ));
     }
 
-    // Sort: active/with-usage first (by peak quota desc, then 7d tokens desc, then 30d tokens desc),
-    // then configured plans, then installed harnesses alphabetically.
+    // Sort: active/with-usage first (live quota first, then peak quota desc,
+    // then 7d/30d tokens desc), then configured plans, then alphabetical.
     harnesses.sort_by(|a, b| {
         b.has_usage()
             .cmp(&a.has_usage())
+            .then_with(|| b.has_live_quota().cmp(&a.has_live_quota()))
             .then_with(|| {
                 b.peak_quota_percent()
                     .unwrap_or(-1.0)
@@ -486,7 +543,7 @@ fn should_include(
     subscriptions: &HashMap<String, SubscriptionConfig>,
 ) -> bool {
     !acc.window_30d.is_empty()
-        || acc.live_quota.is_some()
+        || !acc.live_quotas.is_empty()
         || acc.data_path.is_some()
         || installed_ids.contains(id)
         || subscriptions.contains_key(id)
@@ -502,57 +559,54 @@ fn build_harness(
     sub: Option<&SubscriptionConfig>,
     default_note: Option<&str>,
 ) -> HarnessUsage {
-    let live = acc.live_quota.take();
-    let live_plan = live.as_ref().and_then(|q| q.plan.clone());
-    let plan = sub.and_then(|s| s.plan.clone()).or(live_plan);
+    let plan = sub
+        .and_then(|s| s.plan.clone())
+        .or_else(|| acc.live_plan.take());
     let monthly_cost_usd = sub.and_then(|s| s.monthly_cost_usd);
 
-    let mut primary_quota = live.as_ref().and_then(|q| q.primary.clone());
-    let mut secondary_quota = live.as_ref().and_then(|q| q.secondary.clone());
+    let mut quotas = std::mem::take(&mut acc.live_quotas);
+    let has_live = !quotas.is_empty();
 
-    if primary_quota.is_none()
-        && let Some(limit) = sub.and_then(|s| s.window_5h_tokens)
-        && limit > 0
-    {
-        let used = acc.window_5h.total_tokens();
-        primary_quota = Some(QuotaWindow {
-            label: "5h window".to_owned(),
-            used_percent: (used as f64 / limit as f64 * 100.0) as f32,
-            resets_at_unix: None,
-            detail: format!("{} / {} tok", format_tokens(used), format_tokens(limit)),
-            live: false,
-        });
+    if !has_live {
+        if let Some(limit) = sub.and_then(|s| s.window_5h_tokens)
+            && limit > 0
+        {
+            let used = acc.window_5h.total_tokens();
+            quotas.push(QuotaWindow {
+                label: "5h window".to_owned(),
+                used_percent: (used as f64 / limit as f64 * 100.0) as f32,
+                resets_at_unix: None,
+                detail: format!("{} / {} tok", format_tokens(used), format_tokens(limit)),
+                live: false,
+            });
+        }
+
+        if let Some(limit) = sub.and_then(|s| s.weekly_tokens)
+            && limit > 0
+        {
+            let used = acc.window_7d.total_tokens();
+            quotas.push(QuotaWindow {
+                label: "7d weekly".to_owned(),
+                used_percent: (used as f64 / limit as f64 * 100.0) as f32,
+                resets_at_unix: None,
+                detail: format!("{} / {} tok", format_tokens(used), format_tokens(limit)),
+                live: false,
+            });
+        }
     }
 
-    if secondary_quota.is_none()
-        && let Some(limit) = sub.and_then(|s| s.weekly_tokens)
-        && limit > 0
-    {
-        let used = acc.window_7d.total_tokens();
-        secondary_quota = Some(QuotaWindow {
-            label: "7d weekly".to_owned(),
-            used_percent: (used as f64 / limit as f64 * 100.0) as f32,
-            resets_at_unix: None,
-            detail: format!("{} / {} tok", format_tokens(used), format_tokens(limit)),
-            live: false,
-        });
-    }
-
-    let budget_quota = sub.and_then(|s| s.monthly_budget_usd).map(|budget| {
+    if let Some(budget) = sub.and_then(|s| s.monthly_budget_usd) {
         let spent = acc.window_30d.estimated_cost_usd;
-        QuotaWindow {
+        quotas.push(QuotaWindow {
             label: "30d budget".to_owned(),
             used_percent: (spent / budget * 100.0) as f32,
             resets_at_unix: None,
             detail: format!("${spent:.2} / ${budget:.2}"),
             live: false,
-        }
-    });
+        });
+    }
 
-    let source = if live
-        .as_ref()
-        .is_some_and(|q| q.primary.is_some() || q.secondary.is_some())
-    {
+    let source = if has_live {
         UsageSource::LiveRateLimits
     } else if let Some(src) = acc.source {
         src
@@ -568,6 +622,7 @@ fn build_harness(
     let sessions_30d = acc.sessions_30d;
     let last_activity_unix = acc.last_activity_unix;
     let data_path = acc.data_path.take();
+    let note = acc.note.take().or_else(|| default_note.map(str::to_owned));
     let top_models = acc.into_top_models();
 
     HarnessUsage {
@@ -578,9 +633,7 @@ fn build_harness(
         source,
         plan,
         monthly_cost_usd,
-        primary_quota,
-        secondary_quota,
-        budget_quota,
+        quotas,
         window_5h,
         window_7d,
         window_30d,
@@ -588,7 +641,7 @@ fn build_harness(
         last_activity_unix,
         top_models,
         data_path,
-        note: default_note.map(str::to_owned),
+        note,
     }
 }
 
@@ -636,6 +689,62 @@ fn capitalize_first(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Timeout-bounded subprocess execution (never deadlocks stdout or leaks stdin)
+// ---------------------------------------------------------------------------
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Option<String> {
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    if let Some(payload) = stdin_bytes
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(payload);
+        // Drop `stdin` so the child receives EOF right away.
+    }
+
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let bytes = reader.join().ok()?;
+    let status = status?;
+    if !status.success() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+// ---------------------------------------------------------------------------
 // Data directory discovery
 // ---------------------------------------------------------------------------
 
@@ -644,6 +753,11 @@ fn home_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
+}
+
+fn antigravity_data_dir() -> Option<PathBuf> {
+    let p = home_dir()?.join(".gemini").join("antigravity-cli");
+    p.is_dir().then_some(p)
 }
 
 fn claude_data_dirs() -> Vec<PathBuf> {
@@ -731,6 +845,732 @@ fn abbreviate_home(path: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 1. Antigravity scanner (`agy usage --json` + ~/.gemini/antigravity-cli/brain)
+// ---------------------------------------------------------------------------
+
+fn scan_antigravity(
+    agy_bin: Option<&Path>,
+    data_dir: Option<&Path>,
+    now_secs: u64,
+) -> ScanAccumulator {
+    let mut acc = ScanAccumulator::default();
+
+    // Count recent conversations (fast directory metadata scan only).
+    if let Some(dir) = data_dir {
+        let brain = dir.join("brain");
+        if brain.is_dir()
+            && let Ok(entries) = fs::read_dir(&brain)
+        {
+            let cutoff = now_secs.saturating_sub(WINDOW_30D_SECS);
+            for entry in entries.flatten() {
+                if let Ok(ft) = entry.file_type()
+                    && ft.is_dir()
+                    && let Ok(meta) = entry.metadata()
+                    && let Ok(mtime) = meta.modified()
+                    && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+                {
+                    let secs = dur.as_secs();
+                    if secs >= cutoff {
+                        acc.sessions_30d = acc.sessions_30d.saturating_add(1);
+                        acc.last_activity_unix =
+                            Some(acc.last_activity_unix.map_or(secs, |prev| prev.max(secs)));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(bin) = agy_bin else {
+        return acc;
+    };
+    let mut cmd = crate::process::command(bin);
+    cmd.args(["usage", "--json"]);
+    if let Some(stdout) = run_command_with_timeout(cmd, None, CLI_PROBE_TIMEOUT)
+        && parse_antigravity_usage_json(&stdout, now_secs, &mut acc)
+    {
+        acc.data_path = Some("agy usage --json".to_owned());
+        acc.source = Some(UsageSource::LiveRateLimits);
+    }
+    acc
+}
+
+fn parse_antigravity_usage_json(raw: &str, now_secs: u64, acc: &mut ScanAccumulator) -> bool {
+    let trimmed = raw.trim();
+    // `agy usage --json` outputs a single JSON object (tolerating any leading log lines).
+    let json_slice = trimmed
+        .find('{')
+        .map(|idx| &trimmed[idx..])
+        .unwrap_or(trimmed);
+    let Ok(root) = serde_json::from_str::<Value>(json_slice) else {
+        return false;
+    };
+    let Some(groups) = root
+        .pointer("/command/data/groups")
+        .or_else(|| root.pointer("/data/groups"))
+        .or_else(|| root.get("groups"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+
+    let mut quotas = Vec::new();
+    for group in groups {
+        let group_name = group
+            .get("name")
+            .and_then(Value::as_str)
+            .map(shorten_agy_group)
+            .unwrap_or_else(|| "Models".to_owned());
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+
+        let mut group_windows: Vec<(u8, QuotaWindow)> = Vec::new();
+        for bucket in buckets {
+            let Some(remaining) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            if !remaining.is_finite() {
+                continue;
+            }
+            let remaining_clamped = remaining.clamp(0.0, 1.0);
+            let window_raw = bucket.get("window").and_then(Value::as_str).unwrap_or("");
+            let window_lower = window_raw.to_ascii_lowercase();
+            let (order, win_short) = match window_lower.as_str() {
+                "5h" | "five_hour" | "rolling" => (0u8, "5h"),
+                "weekly" | "7d" => (1u8, "7d"),
+                "monthly" | "30d" => (2u8, "30d"),
+                other if !other.is_empty() => (3u8, other),
+                _ => (3u8, "quota"),
+            };
+            let resets_at = bucket
+                .get("reset_time")
+                .or_else(|| bucket.get("resets_at"))
+                .and_then(parse_json_timestamp);
+            let expired = resets_at.is_some_and(|ts| ts <= now_secs);
+            let used_percent = if expired {
+                0.0
+            } else {
+                ((1.0 - remaining_clamped) * 100.0) as f32
+            };
+            let rem_pct = (100.0 - used_percent).clamp(0.0, 100.0);
+            let detail = if expired {
+                "Window reset".to_owned()
+            } else if rem_pct < 0.5 {
+                "0% remaining · limit reached".to_owned()
+            } else {
+                format!("{rem_pct:.0}% remaining")
+            };
+            group_windows.push((
+                order,
+                QuotaWindow {
+                    label: format!("{group_name} · {win_short}"),
+                    used_percent,
+                    resets_at_unix: (!expired).then_some(resets_at).flatten(),
+                    detail,
+                    live: true,
+                },
+            ));
+        }
+        group_windows.sort_by_key(|(order, _)| *order);
+        quotas.extend(group_windows.into_iter().map(|(_, q)| q));
+    }
+
+    if quotas.is_empty() {
+        return false;
+    }
+    acc.live_quotas = quotas;
+    acc.live_plan = Some("Antigravity".to_owned());
+    true
+}
+
+fn shorten_agy_group(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.starts_with("gemini") {
+        "Gemini".to_owned()
+    } else if lower.contains("claude") && lower.contains("gpt") {
+        "Claude & GPT".to_owned()
+    } else {
+        name.trim()
+            .trim_end_matches(" Models")
+            .trim_end_matches(" models")
+            .to_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. OpenCode scanner (`opencode.db` v2/v1 + `storage/message` + live Go quota)
+// ---------------------------------------------------------------------------
+
+fn scan_opencode(dirs: &[PathBuf], opencode_bin: Option<&Path>, now_secs: u64) -> ScanAccumulator {
+    let mut acc = ScanAccumulator::default();
+    let mut sessions: HashSet<String> = HashSet::new();
+    let mut saw_opencode_go = false;
+
+    // 1. Primary local store: `opencode.db` (v2 `session_message`, then v1 `message`)
+    for root in dirs {
+        let db = root.join("opencode.db");
+        if db.is_file()
+            && scan_opencode_sqlite(&db, now_secs, &mut acc, &mut sessions, &mut saw_opencode_go)
+        {
+            acc.data_path = Some(abbreviate_home(&db));
+            acc.sessions_30d = sessions.len() as u32;
+            acc.source = Some(UsageSource::LocalLogs);
+            break;
+        }
+    }
+
+    // 2. Legacy file-per-message JSON store (`storage/message/**/*.json`)
+    if acc.window_30d.is_empty() {
+        let min_mtime = now_secs.saturating_sub(WINDOW_30D_SECS + MTIME_SLACK_SECS);
+        for root in dirs {
+            let msg_dir = root.join("storage").join("message");
+            if msg_dir.is_dir() {
+                if acc.data_path.is_none() {
+                    acc.data_path = Some(abbreviate_home(&msg_dir));
+                }
+                let files = collect_recent_files(
+                    &msg_dir,
+                    "json",
+                    min_mtime,
+                    MAX_JSON_DOC_BYTES,
+                    MAX_FILES_PER_HARNESS,
+                );
+                for file in files {
+                    if let Ok(text) = fs::read_to_string(&file.path)
+                        && let Ok(val) = serde_json::from_str::<Value>(&text)
+                        && let Some((event, sid, is_go)) =
+                            parse_opencode_message(&val, file.mtime_secs, false)
+                    {
+                        acc.record(&event, now_secs);
+                        if let Some(sid) = sid {
+                            sessions.insert(sid);
+                        }
+                        if is_go {
+                            saw_opencode_go = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !acc.window_30d.is_empty() {
+            acc.sessions_30d = sessions.len() as u32;
+            acc.source = Some(UsageSource::LocalLogs);
+        }
+    }
+
+    // 3. Fallback CLI stats if `sqlite3` wasn't installed and JSON store was empty
+    if acc.window_30d.is_empty()
+        && let Some(bin) = opencode_bin
+    {
+        let mut cmd = crate::process::command(bin);
+        cmd.args(["stats", "--json", "--days", "30", "--models", "--cost"]);
+        if let Some(stdout) = run_command_with_timeout(cmd, None, CLI_PROBE_TIMEOUT)
+            && parse_opencode_stats_json(&stdout, now_secs, &mut acc, &mut saw_opencode_go)
+        {
+            acc.data_path = Some("opencode stats --json".to_owned());
+            acc.source = Some(UsageSource::LocalLogs);
+        }
+    }
+
+    // 4. Live OpenCode Go subscription quota via official endpoint
+    //    `https://opencode.ai/inference/go/v1/usage` (Bearer token passed only on curl stdin).
+    if let Some((token, org_name)) = resolve_opencode_token(opencode_bin, dirs) {
+        if let Some(live_quotas) = fetch_opencode_go_usage(&token, now_secs) {
+            acc.live_quotas = live_quotas;
+            acc.source = Some(UsageSource::LiveRateLimits);
+            acc.live_plan = Some(match org_name {
+                Some(org) if !org.is_empty() => format!("OpenCode Go · {org}"),
+                _ => "OpenCode Go".to_owned(),
+            });
+            acc.note = Some(
+                "Live 5h/weekly/monthly quota from OpenCode Go + local opencode.db analytics."
+                    .to_owned(),
+            );
+        } else if saw_opencode_go {
+            acc.live_plan = Some(match org_name {
+                Some(org) if !org.is_empty() => format!("OpenCode Go · {org}"),
+                _ => "OpenCode Go".to_owned(),
+            });
+        }
+    } else if saw_opencode_go {
+        acc.live_plan = Some("OpenCode Go".to_owned());
+    }
+
+    acc
+}
+
+fn scan_opencode_sqlite(
+    db: &Path,
+    now_secs: u64,
+    acc: &mut ScanAccumulator,
+    sessions: &mut HashSet<String>,
+    saw_opencode_go: &mut bool,
+) -> bool {
+    let cutoff_ms = now_secs
+        .saturating_sub(WINDOW_30D_SECS)
+        .saturating_mul(1_000);
+
+    // OpenCode v2 (`session_message`) first, then v1 (`message`).
+    let queries = [
+        format!(
+            "SELECT session_id, time_created, \
+             COALESCE(json_extract(data, '$.model.id'), json_extract(data, '$.modelID'), ''), \
+             COALESCE(json_extract(data, '$.model.providerID'), json_extract(data, '$.providerID'), ''), \
+             COALESCE(json_extract(data, '$.tokens.input'), 0), \
+             COALESCE(json_extract(data, '$.tokens.output'), 0), \
+             COALESCE(json_extract(data, '$.tokens.reasoning'), 0), \
+             COALESCE(json_extract(data, '$.tokens.cache.read'), 0), \
+             COALESCE(json_extract(data, '$.tokens.cache.write'), 0), \
+             COALESCE(json_extract(data, '$.cost'), 0.0) \
+             FROM session_message \
+             WHERE type = 'assistant' AND time_created >= {cutoff_ms};"
+        ),
+        format!(
+            "SELECT session_id, time_created, \
+             COALESCE(json_extract(data, '$.modelID'), json_extract(data, '$.model.modelID'), json_extract(data, '$.model.id'), ''), \
+             COALESCE(json_extract(data, '$.providerID'), json_extract(data, '$.model.providerID'), ''), \
+             COALESCE(json_extract(data, '$.tokens.input'), 0), \
+             COALESCE(json_extract(data, '$.tokens.output'), 0), \
+             COALESCE(json_extract(data, '$.tokens.reasoning'), 0), \
+             COALESCE(json_extract(data, '$.tokens.cache.read'), 0), \
+             COALESCE(json_extract(data, '$.tokens.cache.write'), 0), \
+             COALESCE(json_extract(data, '$.cost'), 0.0) \
+             FROM message \
+             WHERE json_extract(data, '$.role') = 'assistant' AND time_created >= {cutoff_ms};"
+        ),
+    ];
+
+    for sql in queries {
+        let mut cmd = crate::process::command("sqlite3");
+        cmd.arg("-readonly")
+            .arg("-separator")
+            .arg("\t")
+            .arg("-cmd")
+            .arg(".timeout 1500")
+            .arg(db)
+            .arg(sql);
+        let Some(stdout) = run_command_with_timeout(cmd, None, CLI_PROBE_TIMEOUT) else {
+            continue;
+        };
+        let mut found = false;
+        for line in stdout.lines() {
+            if let Some((event, sid, is_go)) = parse_opencode_tsv_row(line) {
+                acc.record(&event, now_secs);
+                if !sid.is_empty() {
+                    sessions.insert(sid);
+                }
+                if is_go {
+                    *saw_opencode_go = true;
+                }
+                found = true;
+            }
+        }
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_opencode_tsv_row(line: &str) -> Option<(UsageEvent, String, bool)> {
+    let mut cols = line.split('\t');
+    let sid = cols.next()?.trim().to_owned();
+    let raw_ts = cols.next()?.trim().parse::<u64>().ok()?;
+    let ts = normalize_unix_ts(raw_ts);
+    let model_raw = cols.next()?.trim();
+    let provider = cols.next()?.trim();
+    let input = cols.next()?.trim().parse::<u64>().unwrap_or(0);
+    let output = cols.next()?.trim().parse::<u64>().unwrap_or(0);
+    let reasoning = cols.next()?.trim().parse::<u64>().unwrap_or(0);
+    let cache_read = cols.next()?.trim().parse::<u64>().unwrap_or(0);
+    let cache_write = cols.next()?.trim().parse::<u64>().unwrap_or(0);
+    let logged_cost = cols.next()?.trim().parse::<f64>().unwrap_or(0.0);
+
+    if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 && cache_write == 0 {
+        return None;
+    }
+    let model = if model_raw.is_empty() {
+        "opencode".to_owned()
+    } else {
+        model_raw.to_owned()
+    };
+    let cost_usd = if logged_cost.is_finite() && logged_cost > 0.0 {
+        logged_cost
+    } else {
+        estimate_cost_usd(&model, input, output, cache_read, cache_write, reasoning)
+    };
+    let is_go = provider.eq_ignore_ascii_case("opencode-go");
+    Some((
+        UsageEvent {
+            timestamp: ts,
+            model,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            reasoning,
+            cost_usd,
+        },
+        sid,
+        is_go,
+    ))
+}
+
+fn parse_opencode_message(
+    val: &Value,
+    fallback_ts: u64,
+    assume_assistant: bool,
+) -> Option<(UsageEvent, Option<String>, bool)> {
+    if !assume_assistant && val.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let tokens = val.get("tokens")?;
+    let input = json_u64(tokens, "input");
+    let output = json_u64(tokens, "output");
+    let reasoning = json_u64(tokens, "reasoning");
+    let cache_read = tokens
+        .pointer("/cache/read")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = tokens
+        .pointer("/cache/write")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 && cache_write == 0 {
+        return None;
+    }
+    let ts = val
+        .pointer("/time/completed")
+        .or_else(|| val.pointer("/time/created"))
+        .or_else(|| val.get("timestamp"))
+        .and_then(parse_json_timestamp)
+        .unwrap_or(fallback_ts);
+    let model = val
+        .pointer("/model/id")
+        .or_else(|| val.get("modelID"))
+        .or_else(|| val.pointer("/model/modelID"))
+        .or_else(|| val.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or("opencode")
+        .to_owned();
+    let provider = val
+        .pointer("/model/providerID")
+        .or_else(|| val.get("providerID"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cost_usd = val
+        .get("cost")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .unwrap_or_else(|| {
+            estimate_cost_usd(&model, input, output, cache_read, cache_write, reasoning)
+        });
+    let session_id = val
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((
+        UsageEvent {
+            timestamp: ts,
+            model,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            reasoning,
+            cost_usd,
+        },
+        session_id,
+        provider.eq_ignore_ascii_case("opencode-go"),
+    ))
+}
+
+fn parse_opencode_stats_json(
+    raw: &str,
+    now_secs: u64,
+    acc: &mut ScanAccumulator,
+    saw_opencode_go: &mut bool,
+) -> bool {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let sessions = json_u64(&root, "sessions");
+    let mut found = false;
+    if let Some(models) = root.get("models").and_then(Value::as_array) {
+        for entry in models {
+            let Some(tokens) = entry.get("tokens") else {
+                continue;
+            };
+            let input = json_u64(tokens, "input");
+            let output = json_u64(tokens, "output");
+            let reasoning = json_u64(tokens, "reasoning");
+            let cache_read = tokens
+                .pointer("/cache/read")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_write = tokens
+                .pointer("/cache/write")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 && cache_write == 0 {
+                continue;
+            }
+            let model = entry
+                .pointer("/model/id")
+                .and_then(Value::as_str)
+                .unwrap_or("opencode")
+                .to_owned();
+            if entry
+                .pointer("/model/providerID")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case("opencode-go"))
+            {
+                *saw_opencode_go = true;
+            }
+            let steps = json_u64(entry, "steps").max(1);
+            let logged_cost = entry.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+            let cost_usd = if logged_cost.is_finite() && logged_cost > 0.0 {
+                logged_cost
+            } else {
+                estimate_cost_usd(&model, input, output, cache_read, cache_write, reasoning)
+            };
+            let total_tokens = input
+                .saturating_add(output)
+                .saturating_add(reasoning)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write);
+            acc.window_30d.input = acc.window_30d.input.saturating_add(input);
+            acc.window_30d.output = acc.window_30d.output.saturating_add(output);
+            acc.window_30d.reasoning = acc.window_30d.reasoning.saturating_add(reasoning);
+            acc.window_30d.cache_read = acc.window_30d.cache_read.saturating_add(cache_read);
+            acc.window_30d.cache_write = acc.window_30d.cache_write.saturating_add(cache_write);
+            acc.window_30d.messages = acc.window_30d.messages.saturating_add(steps);
+            acc.window_30d.estimated_cost_usd += cost_usd;
+            let slot = acc.models_30d.entry(model).or_insert((0, 0, 0.0));
+            slot.0 = slot.0.saturating_add(total_tokens);
+            slot.1 = slot.1.saturating_add(steps);
+            slot.2 += cost_usd;
+            found = true;
+        }
+    }
+    if found {
+        acc.sessions_30d = sessions.min(u64::from(u32::MAX)) as u32;
+        acc.last_activity_unix = Some(now_secs);
+    }
+    found
+}
+
+/// Resolve the user's active OpenCode credential (in-memory only, never logged).
+fn resolve_opencode_token(
+    opencode_bin: Option<&Path>,
+    dirs: &[PathBuf],
+) -> Option<(String, Option<String>)> {
+    // 1. Official `opencode auth export` (reads active v2 OAuth/account credential)
+    if let Some(bin) = opencode_bin {
+        let mut cmd = crate::process::command(bin);
+        cmd.args(["auth", "export"]);
+        if let Some(stdout) = run_command_with_timeout(cmd, None, Duration::from_secs(4))
+            && let Some(found) = parse_opencode_auth_export(&stdout)
+        {
+            return Some(found);
+        }
+    }
+
+    // 2. Environment variables
+    for var in ["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"] {
+        if let Ok(tok) = std::env::var(var) {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                return Some((trimmed.to_owned(), None));
+            }
+        }
+    }
+
+    // 3. Fallback local credential files (`account.json` / `auth.json`)
+    for root in dirs {
+        let account = root.join("account.json");
+        if let Ok(text) = fs::read_to_string(&account)
+            && let Ok(val) = serde_json::from_str::<Value>(&text)
+            && let Some(accounts) = val.get("accounts").and_then(Value::as_object)
+        {
+            for entry in accounts.values() {
+                let sid = entry.get("serviceID").and_then(Value::as_str).unwrap_or("");
+                if sid == "opencode" || sid == "opencode-go" {
+                    let tok = entry
+                        .pointer("/credential/access")
+                        .or_else(|| entry.pointer("/credential/key"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(tok) = tok {
+                        return Some((tok.to_owned(), None));
+                    }
+                }
+            }
+        }
+        let auth = root.join("auth.json");
+        if let Ok(text) = fs::read_to_string(&auth)
+            && let Ok(val) = serde_json::from_str::<Value>(&text)
+        {
+            for key in ["opencode", "opencode-go"] {
+                let tok = val
+                    .get(key)
+                    .and_then(|v| {
+                        v.get("access")
+                            .or_else(|| v.get("key"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(tok) = tok {
+                    return Some((tok.to_owned(), None));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_opencode_auth_export(raw: &str) -> Option<(String, Option<String>)> {
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    let items = val.as_array()?;
+    let mut fallback: Option<(String, Option<String>)> = None;
+
+    for item in items {
+        let integration = item
+            .get("integrationID")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !integration.eq_ignore_ascii_case("opencode")
+            && !integration.eq_ignore_ascii_case("opencode-go")
+        {
+            continue;
+        }
+        let active = item.get("active").and_then(Value::as_bool).unwrap_or(false);
+        let Some(value) = item.get("value").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let tok = value
+            .get("access")
+            .or_else(|| value.get("key"))
+            .or_else(|| value.get("token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let org = value
+            .pointer("/metadata/orgName")
+            .or_else(|| item.get("label"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if active {
+            return Some((tok.to_owned(), org));
+        }
+        if fallback.is_none() {
+            fallback = Some((tok.to_owned(), org));
+        }
+    }
+    fallback
+}
+
+/// Fetch live OpenCode Go subscription quota via `curl`, passing the Bearer
+/// header exclusively on stdin (`-H @-`) so the token never appears in argv.
+fn fetch_opencode_go_usage(token: &str, now_secs: u64) -> Option<Vec<QuotaWindow>> {
+    // Reject CR/LF in token so the header block cannot be injected.
+    if token.contains('\r') || token.contains('\n') {
+        return None;
+    }
+    let headers = format!("Authorization: Bearer {token}\nAccept: application/json\n");
+    let mut cmd = crate::process::command("curl");
+    cmd.args([
+        "-sS",
+        "--fail",
+        "--max-time",
+        "6",
+        "-H",
+        "@-",
+        "https://opencode.ai/inference/go/v1/usage",
+    ]);
+    let body = run_command_with_timeout(cmd, Some(headers.as_bytes()), HTTP_PROBE_TIMEOUT)?;
+    parse_opencode_go_usage_json(&body, now_secs)
+}
+
+fn parse_opencode_go_usage_json(raw: &str, now_secs: u64) -> Option<Vec<QuotaWindow>> {
+    let root = serde_json::from_str::<Value>(raw).ok()?;
+    let usage = root.get("usage").unwrap_or(&root);
+    let mut quotas = Vec::new();
+
+    for (keys, label) in [
+        (&["rolling", "rollingUsage"][..], "5h rolling"),
+        (&["weekly", "weeklyUsage"][..], "7d weekly"),
+        (&["monthly", "monthlyUsage"][..], "30d monthly"),
+    ] {
+        let Some(obj) = keys
+            .iter()
+            .find_map(|k| usage.get(*k).filter(|v| v.is_object()))
+        else {
+            continue;
+        };
+        let raw_pct = obj
+            .get("percent")
+            .or_else(|| obj.get("usagePercent"))
+            .and_then(Value::as_f64);
+        let Some(raw_pct) = raw_pct.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let resets_at = obj
+            .get("resetsAt")
+            .or_else(|| obj.get("resets_at"))
+            .and_then(parse_json_timestamp)
+            .or_else(|| {
+                obj.get("resetInSec")
+                    .and_then(Value::as_u64)
+                    .map(|sec| now_secs.saturating_add(sec))
+            });
+        let expired = resets_at.is_some_and(|ts| ts <= now_secs);
+        let used_percent = if expired {
+            0.0
+        } else {
+            raw_pct.clamp(0.0, 100.0) as f32
+        };
+
+        let status = obj.get("status").and_then(Value::as_str);
+        let dollars_detail = match (
+            obj.get("usageDollars").and_then(Value::as_f64),
+            obj.get("limitDollars").and_then(Value::as_f64),
+        ) {
+            (Some(u), Some(l)) if u.is_finite() && l.is_finite() && l > 0.0 => {
+                Some(format!("${u:.2} / ${l:.2}"))
+            }
+            _ => None,
+        };
+        let detail = if expired {
+            "Window reset".to_owned()
+        } else if let Some(d) = dollars_detail {
+            d
+        } else if let Some(st) = status {
+            format!(
+                "Status: {st} · {:.0}% remaining",
+                (100.0 - used_percent).max(0.0)
+            )
+        } else {
+            format!("{:.0}% remaining", (100.0 - used_percent).max(0.0))
+        };
+
+        quotas.push(QuotaWindow {
+            label: label.to_owned(),
+            used_percent,
+            resets_at_unix: (!expired).then_some(resets_at).flatten(),
+            detail,
+            live: true,
+        });
+    }
+
+    (!quotas.is_empty()).then_some(quotas)
+}
+
+// ---------------------------------------------------------------------------
 // Bounded recent-file collector
 // ---------------------------------------------------------------------------
 
@@ -806,7 +1646,7 @@ fn walk_recent(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Claude Code scanner (~/.claude/projects/**/*.jsonl + stats-cache.json)
+// 3. Claude Code scanner (~/.claude/projects/**/*.jsonl + stats-cache.json)
 // ---------------------------------------------------------------------------
 
 fn scan_claude_dirs(dirs: &[PathBuf], now_secs: u64) -> ScanAccumulator {
@@ -846,7 +1686,6 @@ fn scan_claude_dirs(dirs: &[PathBuf], now_secs: u64) -> ScanAccumulator {
         return acc;
     }
 
-    // Fallback: ~/.claude/stats-cache.json aggregate modelUsage
     for root in dirs {
         let stats = root.join("stats-cache.json");
         if stats.is_file() && parse_claude_stats_cache(&stats, now_secs, &mut acc) {
@@ -869,10 +1708,6 @@ fn scan_claude_jsonl(
         return false;
     };
     let mut reader = BufReader::with_capacity(32 * 1024, file);
-
-    // Claude Code writes one JSONL row per content block of an assistant turn,
-    // repeating `message.id` and usage. Deduplicating per file keeps memory tiny
-    // while retaining the final (highest output_tokens) entry per message ID.
     let mut deduped: HashMap<String, UsageEvent> = HashMap::new();
     let mut anon_events: Vec<UsageEvent> = Vec::new();
     let cutoff = now_secs.saturating_sub(WINDOW_30D_SECS);
@@ -885,7 +1720,6 @@ fn scan_claude_jsonl(
         if read == 0 {
             break;
         }
-        // Fast pre-filter: skip user prompts, tool results, progress rows.
         if !line_buf.contains("\"usage\"") {
             continue;
         }
@@ -1025,7 +1859,7 @@ fn parse_claude_stats_cache(path: &Path, now_secs: u64, acc: &mut ScanAccumulato
 }
 
 // ---------------------------------------------------------------------------
-// 2. Codex CLI scanner (~/.codex/sessions/**/*.jsonl)
+// 4. Codex CLI scanner (~/.codex/sessions/**/*.jsonl)
 // ---------------------------------------------------------------------------
 
 fn scan_codex_dir(root: &Path, now_secs: u64) -> ScanAccumulator {
@@ -1081,7 +1915,6 @@ fn scan_codex_jsonl(
     };
     let mut reader = BufReader::with_capacity(32 * 1024, file);
     let mut current_model = String::from("codex");
-    // Cumulative (input, cached_input, output, reasoning) seen so far in this session file.
     let mut prev_total: Option<(u64, u64, u64, u64)> = None;
     let mut had_events = false;
 
@@ -1129,31 +1962,32 @@ fn scan_codex_jsonl(
             .and_then(parse_json_timestamp)
             .unwrap_or(fallback_ts);
 
-        // Extract live rate_limits snapshot (keep the newest across all files).
         if let Some(rl) = payload.get("rate_limits").filter(|v| v.is_object()) {
             let plan = rl
                 .get("plan_type")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(format_codex_plan);
-            let primary = rl
+            let mut windows = Vec::new();
+            if let Some(w) = rl
                 .get("primary")
-                .and_then(|w| parse_codex_quota_window(w, "5h session", now_secs));
-            let secondary = rl
+                .and_then(|w| parse_codex_quota_window(w, "5h session", now_secs))
+            {
+                windows.push(w);
+            }
+            if let Some(w) = rl
                 .get("secondary")
-                .and_then(|w| parse_codex_quota_window(w, "7d weekly", now_secs));
-            if primary.is_some() || secondary.is_some() || plan.is_some() {
-                let is_newer = acc
-                    .live_quota
-                    .as_ref()
-                    .is_none_or(|existing| ts >= existing.timestamp);
-                if is_newer {
-                    acc.live_quota = Some(LiveQuotaSnapshot {
-                        timestamp: ts,
-                        plan,
-                        primary,
-                        secondary,
-                    });
+                .and_then(|w| parse_codex_quota_window(w, "7d weekly", now_secs))
+            {
+                windows.push(w);
+            }
+            if (!windows.is_empty() || plan.is_some()) && ts >= acc.live_quota_ts {
+                acc.live_quota_ts = ts;
+                if plan.is_some() {
+                    acc.live_plan = plan;
+                }
+                if !windows.is_empty() {
+                    acc.live_quotas = windows;
                 }
             }
         }
@@ -1171,11 +2005,9 @@ fn scan_codex_jsonl(
             current_model.push_str(model);
         }
 
-        // Compute non-duplicated per-turn token deltas.
         let delta = if let Some(total) = info.get("total_token_usage").filter(|v| v.is_object()) {
             let cur = extract_codex_usage_tuple(total);
             if prev_total == Some(cur) {
-                // Codex repeats token_count snapshots with identical totals; skip.
                 continue;
             }
             let d = match prev_total {
@@ -1203,9 +2035,7 @@ fn scan_codex_jsonl(
         if raw_input == 0 && cached_input == 0 && raw_output == 0 && reasoning == 0 {
             continue;
         }
-        // In OpenAI Responses API, `input_tokens` includes `cached_input_tokens`.
         let uncached_input = raw_input.saturating_sub(cached_input);
-        // `output_tokens` in OpenAI Responses API includes `reasoning_output_tokens`.
         let visible_output = raw_output.saturating_sub(reasoning);
         let cost_usd = estimate_cost_usd(
             &current_model,
@@ -1256,8 +2086,6 @@ fn parse_codex_quota_window(
         .map(format_window_minutes)
         .unwrap_or_else(|| default_label.to_owned());
 
-    // If the recorded reset timestamp has already elapsed, the quota window has
-    // rolled over since the last Codex turn.
     let expired = resets_at.is_some_and(|r| r <= now_secs);
     let used_percent = if expired {
         0.0
@@ -1267,7 +2095,10 @@ fn parse_codex_quota_window(
     let detail = if expired {
         "Window reset · awaiting next turn".to_owned()
     } else {
-        format!("{used_percent:.0}% used · live rate limit")
+        format!(
+            "{:.0}% remaining · live rate limit",
+            (100.0 - used_percent).max(0.0)
+        )
     };
     Some(QuotaWindow {
         label,
@@ -1308,168 +2139,7 @@ fn format_codex_plan(raw: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 3. OpenCode scanner (~/.local/share/opencode/storage/message/**/*.json
-//    + optional read-only sqlite3 fallback for opencode.db)
-// ---------------------------------------------------------------------------
-
-fn scan_opencode_dirs(dirs: &[PathBuf], now_secs: u64) -> ScanAccumulator {
-    let mut acc = ScanAccumulator::default();
-    let min_mtime = now_secs.saturating_sub(WINDOW_30D_SECS + MTIME_SLACK_SECS);
-    let mut sessions: HashSet<String> = HashSet::new();
-
-    for root in dirs {
-        let msg_dir = root.join("storage").join("message");
-        if msg_dir.is_dir() {
-            if acc.data_path.is_none() {
-                acc.data_path = Some(abbreviate_home(&msg_dir));
-            }
-            let files = collect_recent_files(
-                &msg_dir,
-                "json",
-                min_mtime,
-                MAX_JSON_DOC_BYTES,
-                MAX_FILES_PER_HARNESS,
-            );
-            for file in files {
-                if let Ok(text) = fs::read_to_string(&file.path)
-                    && let Ok(val) = serde_json::from_str::<Value>(&text)
-                    && let Some((event, sid)) = parse_opencode_message(&val, file.mtime_secs)
-                {
-                    acc.record(&event, now_secs);
-                    if let Some(sid) = sid {
-                        sessions.insert(sid);
-                    }
-                }
-            }
-        }
-    }
-
-    if !acc.window_30d.is_empty() {
-        acc.sessions_30d = sessions.len() as u32;
-        acc.source = Some(UsageSource::LocalLogs);
-        return acc;
-    }
-
-    // Fallback for newer OpenCode SQLite backend (`opencode.db`) when `sqlite3`
-    // is available locally. Strictly read-only (`-readonly`).
-    for root in dirs {
-        let db = root.join("opencode.db");
-        if db.is_file() && scan_opencode_sqlite(&db, now_secs, &mut acc, &mut sessions) {
-            acc.data_path = Some(abbreviate_home(&db));
-            acc.sessions_30d = sessions.len() as u32;
-            acc.source = Some(UsageSource::LocalLogs);
-            break;
-        }
-    }
-    acc
-}
-
-fn parse_opencode_message(val: &Value, fallback_ts: u64) -> Option<(UsageEvent, Option<String>)> {
-    if val.get("role").and_then(Value::as_str) != Some("assistant") {
-        return None;
-    }
-    let tokens = val.get("tokens")?;
-    let input = json_u64(tokens, "input");
-    let output = json_u64(tokens, "output");
-    let reasoning = json_u64(tokens, "reasoning");
-    let cache_read = tokens
-        .pointer("/cache/read")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = tokens
-        .pointer("/cache/write")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 && cache_write == 0 {
-        return None;
-    }
-    let ts = val
-        .pointer("/time/completed")
-        .or_else(|| val.pointer("/time/created"))
-        .or_else(|| val.get("timestamp"))
-        .and_then(parse_json_timestamp)
-        .unwrap_or(fallback_ts);
-    let model = val
-        .get("modelID")
-        .or_else(|| val.pointer("/model/modelID"))
-        .or_else(|| val.get("model"))
-        .and_then(Value::as_str)
-        .unwrap_or("opencode")
-        .to_owned();
-    let cost_usd = val
-        .get("cost")
-        .and_then(Value::as_f64)
-        .filter(|c| c.is_finite() && *c > 0.0)
-        .unwrap_or_else(|| {
-            estimate_cost_usd(&model, input, output, cache_read, cache_write, reasoning)
-        });
-    let session_id = val
-        .get("sessionID")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    Some((
-        UsageEvent {
-            timestamp: ts,
-            model,
-            input,
-            output,
-            cache_read,
-            cache_write,
-            reasoning,
-            cost_usd,
-        },
-        session_id,
-    ))
-}
-
-fn scan_opencode_sqlite(
-    db: &Path,
-    now_secs: u64,
-    acc: &mut ScanAccumulator,
-    sessions: &mut HashSet<String>,
-) -> bool {
-    let cutoff_ms = now_secs
-        .saturating_sub(WINDOW_30D_SECS)
-        .saturating_mul(1000);
-    let sql = format!(
-        "SELECT data FROM message WHERE time_created >= {cutoff_ms} ORDER BY time_created DESC LIMIT 5000;"
-    );
-    let output = crate::process::command("sqlite3")
-        .arg("-readonly")
-        .arg("-cmd")
-        .arg(".timeout 1000")
-        .arg(db)
-        .arg(sql)
-        .output();
-    let Ok(out) = output else {
-        return false;
-    };
-    if !out.status.success() || out.stdout.is_empty() {
-        return false;
-    }
-    let Ok(stdout) = std::str::from_utf8(&out.stdout) else {
-        return false;
-    };
-    let mut found = false;
-    for line in stdout.lines() {
-        if !line.contains("\"assistant\"") || !line.contains("\"tokens\"") {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(line)
-            && let Some((event, sid)) = parse_opencode_message(&val, now_secs)
-        {
-            acc.record(&event, now_secs);
-            if let Some(sid) = sid {
-                sessions.insert(sid);
-            }
-            found = true;
-        }
-    }
-    found
-}
-
-// ---------------------------------------------------------------------------
-// 4. Gemini CLI scanner (~/.gemini/tmp/*/chats/session*.json)
+// 5. Gemini CLI scanner (~/.gemini/tmp/*/chats/session*.json)
 // ---------------------------------------------------------------------------
 
 fn scan_gemini_dir(root: &Path, now_secs: u64) -> ScanAccumulator {
@@ -1540,7 +2210,6 @@ fn scan_gemini_session(
         if raw_input == 0 && output == 0 && cached == 0 && thoughts == 0 && tool == 0 {
             continue;
         }
-        // Gemini's prompt input count includes cached tokens.
         let uncached_input = raw_input.saturating_sub(cached).saturating_add(tool);
         let ts = msg
             .get("timestamp")
@@ -1692,7 +2361,12 @@ pub fn estimate_cost_usd(
     let m = model.to_ascii_lowercase();
     // (input, output, cache_read, cache_write) in USD per 1M tokens
     let (in_rate, out_rate, cr_rate, cw_rate) = if m.contains("opus") {
-        if m.contains("4-5") || m.contains("4.5") || m.contains("4-6") || m.contains("4.6") {
+        if m.contains("4-5")
+            || m.contains("4.5")
+            || m.contains("4-6")
+            || m.contains("4.6")
+            || m.contains("5")
+        {
             (5.0, 25.0, 0.50, 6.25)
         } else {
             (15.0, 75.0, 1.50, 18.75)
@@ -1719,8 +2393,14 @@ pub fn estimate_cost_usd(
         (0.30, 2.50, 0.075, 0.30)
     } else if m.contains("gemini") {
         (1.25, 10.0, 0.31, 1.25)
+    } else if m.contains("deepseek") && m.contains("flash") {
+        (0.28, 0.42, 0.028, 0.28)
     } else if m.contains("deepseek") {
         (0.55, 2.19, 0.14, 0.55)
+    } else if m.contains("kimi") {
+        (0.60, 2.50, 0.15, 0.60)
+    } else if m.contains("glm") || m.contains("minimax") {
+        (0.40, 1.60, 0.10, 0.40)
     } else if m.contains("qwen") {
         (0.30, 1.20, 0.075, 0.30)
     } else {

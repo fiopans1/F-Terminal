@@ -540,14 +540,9 @@ impl AgentWindow {
             let live_sub_countdown = self.view == AgentView::Subscriptions
                 && (self.usage_loading
                     || (self.usage.as_ref().is_some_and(|u| {
-                        u.harnesses.iter().any(|h| {
-                            h.primary_quota
-                                .as_ref()
-                                .is_some_and(|q| q.resets_at_unix.is_some())
-                                || h.secondary_quota
-                                    .as_ref()
-                                    .is_some_and(|q| q.resets_at_unix.is_some())
-                        })
+                        u.harnesses
+                            .iter()
+                            .any(|h| h.quotas.iter().any(|q| q.resets_at_unix.is_some()))
                     }) && now_unix_secs().is_multiple_of(30)));
             if needs_redraw || live_uptime || live_sub_countdown {
                 self.window.request_redraw();
@@ -3621,7 +3616,7 @@ impl AgentWindow {
             let live_count = report
                 .harnesses
                 .iter()
-                .filter(|h| h.primary_quota.as_ref().is_some_and(|q| q.live))
+                .filter(|h| h.has_live_quota())
                 .count();
             let harnesses_val = if live_count > 0 {
                 format!("{tracked}/{} · {live_count} live", report.harnesses.len())
@@ -3935,12 +3930,8 @@ impl AgentWindow {
             let inner_w = (rect.right() - text_x - ui::px(10.0, scale)).max(1.0);
             let mut row_y = rect.y + ui::px(30.0, scale);
 
-            if harness.primary_quota.is_some() || harness.secondary_quota.is_some() {
-                for quota in [&harness.primary_quota, &harness.secondary_quota]
-                    .into_iter()
-                    .flatten()
-                    .take(2)
-                {
+            if !harness.quotas.is_empty() {
+                for quota in top_card_quotas(&harness.quotas) {
                     let q_color = quota_color(theme, quota.used_percent);
                     let reset_suffix = quota
                         .resets_at_unix
@@ -4046,7 +4037,15 @@ impl AgentWindow {
                 })
                 .unwrap_or_else(|| "no recent activity".to_owned());
             let card_foot = if harness.has_usage() {
-                format!("{} · last active {last_seen}", harness.source.label())
+                let extra = if harness.quotas.len() > 2 {
+                    format!("+{} more · ", harness.quotas.len() - 2)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{extra}{} · last active {last_seen}",
+                    harness.source.label()
+                )
             } else if harness.installed {
                 "Installed locally · configure plan in config.toml".to_owned()
             } else {
@@ -4166,42 +4165,78 @@ impl AgentWindow {
             y += tokens.small * 1.65;
         }
 
-        // Section 1: Quota Progress Cards (5h / 7d / 30d budget)
-        let quotas: Vec<&QuotaWindow> = [
-            harness.primary_quota.as_ref(),
-            harness.secondary_quota.as_ref(),
-            harness.budget_quota.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-
-        if !quotas.is_empty() {
-            let q_card_h = ui::px(54.0, scale);
+        // Section 1: Quota Progress Cards (2-column grid when 3+ windows exist)
+        let gap = ui::px(8.0, scale);
+        if !harness.quotas.is_empty() {
+            let q_card_h = ui::px(52.0, scale);
             let q_gap = ui::px(6.0, scale);
-            for quota in quotas {
-                if y + q_card_h > content_bottom {
-                    break;
+            let two_col = harness.quotas.len() >= 3 && width >= ui::px(420.0, scale);
+            if two_col {
+                let col_w = ((width - gap) / 2.0).max(1.0);
+                let mut i = 0;
+                while i < harness.quotas.len() {
+                    if y + q_card_h > content_bottom {
+                        break;
+                    }
+                    if i + 1 < harness.quotas.len() {
+                        draw_quota_card(
+                            quads,
+                            labels,
+                            Rect::new(x, y, col_w, q_card_h),
+                            &harness.quotas[i],
+                            now_secs,
+                            theme,
+                            tokens,
+                        );
+                        draw_quota_card(
+                            quads,
+                            labels,
+                            Rect::new(x + col_w + gap, y, col_w, q_card_h),
+                            &harness.quotas[i + 1],
+                            now_secs,
+                            theme,
+                            tokens,
+                        );
+                        i += 2;
+                    } else {
+                        draw_quota_card(
+                            quads,
+                            labels,
+                            Rect::new(x, y, width, q_card_h),
+                            &harness.quotas[i],
+                            now_secs,
+                            theme,
+                            tokens,
+                        );
+                        i += 1;
+                    }
+                    y += q_card_h + q_gap;
                 }
-                draw_quota_card(
-                    quads,
-                    labels,
-                    Rect::new(x, y, width, q_card_h),
-                    quota,
-                    now_secs,
-                    theme,
-                    tokens,
-                );
-                y += q_card_h + q_gap;
+            } else {
+                for quota in &harness.quotas {
+                    if y + q_card_h > content_bottom {
+                        break;
+                    }
+                    draw_quota_card(
+                        quads,
+                        labels,
+                        Rect::new(x, y, width, q_card_h),
+                        quota,
+                        now_secs,
+                        theme,
+                        tokens,
+                    );
+                    y += q_card_h + q_gap;
+                }
             }
             y += ui::px(4.0, scale);
         }
 
-        // Rolling Window Tiles (5h | 7d | 30d)
-        let gap = ui::px(8.0, scale);
+        // Rolling Window Tiles (5h | 7d | 30d) when local token logs exist,
+        // or compact Quota & Session summary tiles for quota-only harnesses.
         let tile_w = ((width - gap * 2.0) / 3.0).max(1.0);
         let tile_h = ui::px(56.0, scale);
-        if y + tile_h <= content_bottom {
+        if !harness.window_30d.is_empty() && y + tile_h <= content_bottom {
             let windows = [
                 ("5 HOURS", &harness.window_5h),
                 ("7 DAYS", &harness.window_7d),
@@ -4249,6 +4284,75 @@ impl AgentWindow {
                         inner_w,
                         tokens.caption * 0.88,
                     ),
+                    x: tx + ui::px(8.0, scale),
+                    y: y + ui::px(37.0, scale),
+                    width: inner_w,
+                    font_size: tokens.caption * 0.88,
+                    color: theme.sidebar_text_dim,
+                    bold: false,
+                });
+            }
+            y += tile_h + ui::px(12.0, scale);
+        } else if !harness.quotas.is_empty() && y + tile_h <= content_bottom {
+            let peak_str = harness
+                .peak_quota_percent()
+                .map(|p| format!("{p:.0}% used"))
+                .unwrap_or_else(|| "—".to_owned());
+            let last_seen = harness
+                .last_activity_unix
+                .map(|ts| elapsed_label(Duration::from_secs(now_secs.saturating_sub(ts))))
+                .unwrap_or_else(|| "—".to_owned());
+            let summary_tiles = [
+                (
+                    "QUOTA WINDOWS",
+                    format!("{} live", harness.quotas.len()),
+                    format!("Peak: {peak_str}"),
+                ),
+                (
+                    "SESSIONS (30D)",
+                    harness.sessions_30d.to_string(),
+                    format!("Last active: {last_seen}"),
+                ),
+                (
+                    "SOURCE",
+                    harness.source.label().to_owned(),
+                    harness
+                        .data_path
+                        .clone()
+                        .unwrap_or_else(|| "CLI telemetry".to_owned()),
+                ),
+            ];
+            for (i, (title, main_val, sub_val)) in summary_tiles.into_iter().enumerate() {
+                let tx = x + i as f32 * (tile_w + gap);
+                quads.push(Quad::rounded(
+                    tx,
+                    y,
+                    tile_w,
+                    tile_h,
+                    6.0 * scale,
+                    to_linear(theme.sidebar_background, 0.9),
+                ));
+                let inner_w = (tile_w - ui::px(16.0, scale)).max(1.0);
+                labels.push(Label {
+                    text: title.into(),
+                    x: tx + ui::px(8.0, scale),
+                    y: y + ui::px(6.0, scale),
+                    width: inner_w,
+                    font_size: tokens.caption * 0.84,
+                    color: theme.sidebar_text_dim,
+                    bold: true,
+                });
+                labels.push(Label {
+                    text: truncate(&main_val, inner_w, tokens.small),
+                    x: tx + ui::px(8.0, scale),
+                    y: y + ui::px(20.0, scale),
+                    width: inner_w,
+                    font_size: tokens.small,
+                    color: theme.sidebar_text,
+                    bold: true,
+                });
+                labels.push(Label {
+                    text: truncate(&sub_val, inner_w, tokens.caption * 0.88),
                     x: tx + ui::px(8.0, scale),
                     y: y + ui::px(37.0, scale),
                     width: inner_w,
@@ -4607,9 +4711,19 @@ fn draw_quota_card(
 
     let pad_x = ui::px(12.0, scale);
     let inner_w = (rect.width - pad_x * 2.0).max(1.0);
+    let compact = rect.width < ui::px(320.0, scale);
     let tag = if quota.live { "LIVE" } else { "TARGET" };
-    let left_title = format!("{} · {tag}", quota.label);
+    let left_title = if compact {
+        quota.label.clone()
+    } else {
+        format!("{} · {tag}", quota.label)
+    };
     let right_pct = match quota.resets_at_unix {
+        Some(ts) if compact => format!(
+            "{:.0}% · ↻ {}",
+            quota.used_percent.max(0.0),
+            format_reset_countdown(ts, now_secs)
+        ),
         Some(ts) => format!(
             "{:.0}% · resets in {}",
             quota.used_percent.max(0.0),
@@ -4617,12 +4731,20 @@ fn draw_quota_card(
         ),
         None => format!("{:.0}%", quota.used_percent.max(0.0)),
     };
-    let right_w = ui::px(164.0, scale).min(inner_w * 0.52);
+    let right_w = if compact {
+        ui::px(112.0, scale).min(inner_w * 0.48)
+    } else {
+        ui::px(164.0, scale).min(inner_w * 0.52)
+    };
     labels.push(Label {
-        text: truncate(&left_title, inner_w - right_w, tokens.caption),
+        text: truncate(
+            &left_title,
+            inner_w - right_w - ui::px(4.0, scale),
+            tokens.caption,
+        ),
         x: rect.x + pad_x,
         y: rect.y + ui::px(6.0, scale),
-        width: (inner_w - right_w).max(1.0),
+        width: (inner_w - right_w - ui::px(4.0, scale)).max(1.0),
         font_size: tokens.caption,
         color: theme.sidebar_text,
         bold: true,
@@ -4668,6 +4790,24 @@ fn draw_quota_card(
         color: theme.sidebar_text_dim,
         bold: false,
     });
+}
+
+fn top_card_quotas(quotas: &[QuotaWindow]) -> Vec<&QuotaWindow> {
+    if quotas.len() <= 2 {
+        return quotas.iter().collect();
+    }
+    // Highlight the two highest-utilization windows while preserving their
+    // natural order (so e.g. Gemini 5h & Claude/GPT 5h stay cleanly ordered).
+    let mut ranked: Vec<usize> = (0..quotas.len()).collect();
+    ranked.sort_by(|&a, &b| {
+        quotas[b]
+            .used_percent
+            .total_cmp(&quotas[a].used_percent)
+            .then_with(|| a.cmp(&b))
+    });
+    ranked.truncate(2);
+    ranked.sort_unstable();
+    ranked.into_iter().map(|i| &quotas[i]).collect()
 }
 
 fn quota_color(theme: &Theme, used_percent: f32) -> Rgb {
