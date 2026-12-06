@@ -6,6 +6,8 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-06
+
 ### Added
 
 - Vista de **Suscripciones y Harnesses** dentro de **Agent Center** (pestaña
@@ -371,7 +373,9 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 - Las ventanas de Code Review, Git y Agent Mode se pintan una vez ocultas antes
   de mostrarse, evitando el destello blanco inicial en Windows.
 
-## 0.1.0 - 2026-11-22
+## 0.0.0 - 2026-11-22
+
+Base inicial del proyecto, publicada antes de los tags `v0.0.x`.
 
 ### Added
 
