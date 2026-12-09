@@ -269,6 +269,11 @@ impl Drop for SessionWriter {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        // Explicitly unlock the open file description before closing our fd:
+        // on Unix, a concurrently forked child process transiently shares the
+        // file description until `exec`, so `close` alone would not release
+        // `flock` until the child completes `exec`.
+        let _ = self._lock.unlock();
     }
 }
 
