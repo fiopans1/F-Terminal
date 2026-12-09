@@ -162,6 +162,8 @@ Linux/Windows.
 | Action | macOS | Linux / Windows |
 |---|---|---|
 | Quick Open (fuzzy file finder or `:line`) | `Cmd+P` | `Ctrl+P` |
+| Go to definition (Java, JS/TS, Python) | `Cmd+Click` or `F12` | `Ctrl+Click` or `F12` |
+| Navigate back / forward in jump history | `Cmd+[` / `Cmd+]` (or mouse buttons) | `Ctrl+[` / `Ctrl+]` (or mouse buttons) |
 | Go to line | `Ctrl+G` | `Ctrl+G` |
 | Find in current file | `Cmd+F` | `Ctrl+F` |
 | Find in project | `Cmd+Shift+F` | `Ctrl+Shift+F` |

@@ -162,6 +162,8 @@ maximizar el pane necesita el modificador de la aplicación:
 | Acción | macOS | Linux / Windows |
 |---|---|---|
 | Quick Open (abrir archivo por búsqueda difusa o `:línea`) | `Cmd+P` | `Ctrl+P` |
+| Ir a definición (Java, JS/TS, Python) | `Cmd+Click` o `F12` | `Ctrl+Click` o `F12` |
+| Volver / avanzar en el historial de navegación | `Cmd+[` / `Cmd+]` (o botones del ratón) | `Ctrl+[` / `Ctrl+]` (o botones del ratón) |
 | Ir a línea | `Ctrl+G` | `Ctrl+G` |
 | Buscar en el archivo activo | `Cmd+F` | `Ctrl+F` |
 | Buscar en todo el proyecto | `Cmd+Shift+F` | `Ctrl+Shift+F` |

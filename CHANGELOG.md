@@ -6,6 +6,33 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+### Added
+
+- **Ir a definición (*Go to Definition*)** en **Agent IDE** para **Java**,
+  **JavaScript/TypeScript** y **Python** sin dependencias externas ni servidores
+  LSP: al mantener `Cmd` (macOS) o `Ctrl` (Linux/Windows) sobre una clase,
+  método, función, campo o ruta de `import` se subraya y cambia el cursor a
+  puntero; al hacer clic (`Cmd+Click`/`Ctrl+Click`) o pulsar `F12` resuelve en
+  segundo plano `import`s (incluyendo re-exports de archivos *barrel* e
+  `__init__.py`), herencia (`this`/`self`/`super`), tipos de receptor inferidos
+  y búferes abiertos sin guardar, mostrando un selector rápido cuando existen
+  varios candidatos y añadiendo historial de navegación atrás/adelante
+  (`Cmd+[`/`Cmd+]` en macOS, `Ctrl+[`/`Ctrl+]` en Linux/Windows y botones
+  atrás/adelante del ratón).
+
+### Fixed
+
+- En el árbol de archivos (tanto en **Agent IDE** como en la barra lateral de
+  la ventana principal), se amplía el límite de profundidad de carpetas de `8` a
+  `64` (con protección contra ciclos de enlaces simbólicos) y el de filas de
+  `800` a `20 000`, se acota la sangría visual para que los nombres muy anidados
+  no desaparezcan por el borde derecho, y se corrige la barra de desplazamiento
+  y el acotado de scroll en la pestaña *Files* de **Agent IDE**.
+- `SessionWriter` libera explícitamente el bloqueo de `session.lock` (`unlock()`)
+  al cerrarse tras terminar su hilo escritor, evitando que un proceso hijo
+  recién bifurcado (*fork* antes de *exec*) retenga temporalmente el `flock` e
+  impida reabrir la sesión en modo escritura.
+
 ## 0.1.0 - 2026-12-06
 
 ### Added
