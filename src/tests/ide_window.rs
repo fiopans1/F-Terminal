@@ -176,3 +176,30 @@ fn tab_strip_scrolls_clips_and_auto_reveals_active_tab() {
     assert_eq!(back.scroll_x, 0.0);
     assert!(back.hits.iter().any(|h| h.index == 0));
 }
+
+#[test]
+fn definition_picker_keeps_selection_within_visible_window() {
+    let mut picker = DefinitionPickerModal {
+        symbol: "render".to_owned(),
+        origin: NavLocation {
+            path: PathBuf::from("a.ts"),
+            row: 0,
+            col: 0,
+        },
+        candidates: Vec::new(),
+        selected: 0,
+        scroll: 0,
+    };
+
+    picker.selected = 7;
+    keep_picker_selection_visible(&mut picker, 4);
+    assert_eq!(picker.scroll, 4);
+
+    picker.selected = 2;
+    keep_picker_selection_visible(&mut picker, 4);
+    assert_eq!(picker.scroll, 2);
+
+    picker.selected = 4;
+    keep_picker_selection_visible(&mut picker, 4);
+    assert_eq!(picker.scroll, 2);
+}

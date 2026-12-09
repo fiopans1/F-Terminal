@@ -110,6 +110,15 @@ pub enum UserEvent {
         generation: u64,
         statuses: Vec<(PathBuf, crate::git::status::ChangeKind)>,
     },
+    /// Go-to-definition lookup result for the Agent IDE editor.
+    IdeDefinitionResolved {
+        request_id: u64,
+        symbol: String,
+        origin_path: PathBuf,
+        origin_row: usize,
+        origin_col: usize,
+        result: crate::ide_symbols::DefinitionLookup,
+    },
     /// Result of creating an isolated worktree task in the background.
     AgentTaskCreated { result: Result<AgentTask, String> },
     /// Result of deleting a task worktree in the background.

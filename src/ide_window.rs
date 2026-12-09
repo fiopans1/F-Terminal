@@ -34,6 +34,9 @@ use crate::git::worktree::{self as git_worktree, MergeStrategy};
 use crate::highlight::{self, IdeHighlightRequest, StyledSpan};
 use crate::ide_mode::{self, AgentIdeState, DiffCommentPopover, IdeAction, IdeRightTab};
 use crate::ide_search::{self, FileMatch, ProjectMatch};
+use crate::ide_symbols::{
+    self, DefinitionKind, DefinitionLookup, HoverSymbol, ResolveRequest, SymbolDefinition,
+};
 use crate::input;
 use crate::layout::Rect;
 use crate::pty::Session;
@@ -66,6 +69,7 @@ const MAX_RIGHT_WIDTH: f32 = 640.0;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 const IDE_HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(120);
 const IDE_HIGHLIGHT_LIMIT: usize = 64 * 1024;
+const MAX_NAV_HISTORY: usize = 64;
 
 static TASK_SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -192,6 +196,22 @@ struct CloseConfirmModal {
 struct CreatePathModal {
     is_dir: bool,
     input: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NavLocation {
+    path: PathBuf,
+    row: usize,
+    col: usize,
+}
+
+#[derive(Clone, Debug)]
+struct DefinitionPickerModal {
+    symbol: String,
+    origin: NavLocation,
+    candidates: Vec<SymbolDefinition>,
+    selected: usize,
+    scroll: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -354,6 +374,11 @@ pub struct IdeWindow {
     file_find: FileFindState,
     close_confirm: Option<CloseConfirmModal>,
     create_path: Option<CreatePathModal>,
+    definition_picker: Option<DefinitionPickerModal>,
+    definition_req_id: u64,
+    hovered_symbol: Option<HoverSymbol>,
+    nav_back: Vec<NavLocation>,
+    nav_forward: Vec<NavLocation>,
     workspace_files: Vec<String>,
     workspace_files_root: PathBuf,
     workspace_index_gen: u64,
@@ -449,6 +474,11 @@ impl IdeWindow {
             file_find: FileFindState::default(),
             close_confirm: None,
             create_path: None,
+            definition_picker: None,
+            definition_req_id: 0,
+            hovered_symbol: None,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
             workspace_files: Vec::new(),
             workspace_files_root: PathBuf::new(),
             workspace_index_gen: 0,
@@ -848,11 +878,229 @@ impl IdeWindow {
         self.window.request_redraw();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_definition_resolved(
+        &mut self,
+        request_id: u64,
+        symbol: String,
+        origin_path: PathBuf,
+        origin_row: usize,
+        origin_col: usize,
+        result: DefinitionLookup,
+        config: &Config,
+    ) {
+        if request_id != self.definition_req_id {
+            return;
+        }
+        let origin = NavLocation {
+            path: origin_path,
+            row: origin_row,
+            col: origin_col,
+        };
+        match result {
+            DefinitionLookup::Jump(def) => {
+                self.definition_picker = None;
+                self.push_nav_origin(origin);
+                self.open_editor_at(def.path, Some(def.row), Some(def.col), config);
+            }
+            DefinitionLookup::Multiple(candidates) => {
+                self.definition_picker = Some(DefinitionPickerModal {
+                    symbol,
+                    origin,
+                    candidates,
+                    selected: 0,
+                    scroll: 0,
+                });
+                self.hovered_symbol = None;
+                self.relayout(config);
+                self.window.request_redraw();
+            }
+            DefinitionLookup::AlreadyAtDefinition => {
+                if !symbol.is_empty() {
+                    self.ide
+                        .set_notice(format!("Already at definition of '{symbol}'"), false);
+                    self.window.request_redraw();
+                }
+            }
+            DefinitionLookup::NotFound => {
+                if !symbol.is_empty() {
+                    self.ide
+                        .set_notice(format!("No definition found for '{symbol}'"), false);
+                    self.window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn goto_modifier(&self) -> bool {
+        let ctrl = self.modifiers.control_key();
+        let super_key = self.modifiers.super_key();
+        let alt = self.modifiers.alt_key();
+        let shift = self.modifiers.shift_key();
+        if cfg!(target_os = "macos") {
+            super_key && !ctrl && !alt && !shift
+        } else {
+            ctrl && !super_key && !alt && !shift
+        }
+    }
+
+    fn current_editor_nav_location(&self) -> Option<NavLocation> {
+        match self.tabs.get(self.active_tab) {
+            Some(IdeTab::Editor { path, editor, .. }) => Some(NavLocation {
+                path: path.clone(),
+                row: editor.cursor_row,
+                col: editor.cursor_col,
+            }),
+            _ => None,
+        }
+    }
+
+    fn push_nav_origin(&mut self, origin: NavLocation) {
+        if self
+            .nav_back
+            .last()
+            .is_some_and(|prev| prev.path == origin.path && prev.row == origin.row)
+        {
+            return;
+        }
+        self.nav_back.push(origin);
+        if self.nav_back.len() > MAX_NAV_HISTORY {
+            self.nav_back.remove(0);
+        }
+        self.nav_forward.clear();
+    }
+
+    fn navigate_back(&mut self, config: &Config) {
+        let Some(target) = self.nav_back.pop() else {
+            return;
+        };
+        if let Some(current) = self.current_editor_nav_location() {
+            self.nav_forward.push(current);
+            if self.nav_forward.len() > MAX_NAV_HISTORY {
+                self.nav_forward.remove(0);
+            }
+        }
+        self.open_editor_at(target.path, Some(target.row), Some(target.col), config);
+    }
+
+    fn navigate_forward(&mut self, config: &Config) {
+        let Some(target) = self.nav_forward.pop() else {
+            return;
+        };
+        if let Some(current) = self.current_editor_nav_location() {
+            self.nav_back.push(current);
+            if self.nav_back.len() > MAX_NAV_HISTORY {
+                self.nav_back.remove(0);
+            }
+        }
+        self.open_editor_at(target.path, Some(target.row), Some(target.col), config);
+    }
+
+    fn request_goto_definition(&mut self, row: usize, col: usize, allow_trailing_cursor: bool) {
+        let Some(IdeTab::Editor { path, editor, .. }) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Some(lang) = ide_symbols::Language::from_path(path) else {
+            return;
+        };
+        let origin_path = path.clone();
+        let lines = editor.lines.clone();
+        let root = self.active_cwd();
+        let workspace_files = if self.workspace_files_root == root {
+            self.workspace_files.clone()
+        } else {
+            Vec::new()
+        };
+        let mut open_buffers = HashMap::new();
+        for tab in &self.tabs {
+            if let IdeTab::Editor {
+                path: tab_path,
+                editor: tab_editor,
+                ..
+            } = tab
+                && ide_symbols::Language::from_path(tab_path) == Some(lang)
+            {
+                open_buffers.insert(tab_path.clone(), tab_editor.lines.clone());
+            }
+        }
+
+        self.definition_req_id = self.definition_req_id.wrapping_add(1);
+        let request_id = self.definition_req_id;
+        let proxy = self.proxy.clone();
+        let req = ResolveRequest {
+            root,
+            path: origin_path.clone(),
+            row,
+            col,
+            allow_trailing_cursor,
+            lines,
+            workspace_files,
+            open_buffers,
+        };
+        let _ = std::thread::Builder::new()
+            .name("ide-goto-definition".into())
+            .spawn(move || {
+                let (symbol, result) = ide_symbols::resolve_definition(&req);
+                let _ = proxy.send_event(UserEvent::IdeDefinitionResolved {
+                    request_id,
+                    symbol,
+                    origin_path,
+                    origin_row: row,
+                    origin_col: col,
+                    result,
+                });
+            });
+    }
+
+    fn submit_definition_picker(&mut self, config: &Config) {
+        let Some(picker) = self.definition_picker.take() else {
+            return;
+        };
+        if let Some(target) = picker.candidates.get(picker.selected) {
+            self.push_nav_origin(picker.origin);
+            self.open_editor_at(
+                target.path.clone(),
+                Some(target.row),
+                Some(target.col),
+                config,
+            );
+        } else {
+            self.relayout(config);
+            self.window.request_redraw();
+        }
+    }
+
+    fn update_hovered_symbol(&mut self) -> bool {
+        let next = if !self.has_any_modal()
+            && self.goto_modifier()
+            && !self.editor_dragging
+            && self.panel_drag.is_none()
+            && self
+                .layout
+                .center_body
+                .contains(self.cursor.x as f32, self.cursor.y as f32)
+            && let Some((row, col)) =
+                self.editor_exact_cell_at(self.cursor.x as f32, self.cursor.y as f32)
+            && let Some(IdeTab::Editor { path, editor, .. }) = self.tabs.get(self.active_tab)
+        {
+            ide_symbols::hover_symbol_at(path, &editor.lines, row, col)
+        } else {
+            None
+        };
+        if next != self.hovered_symbol {
+            self.hovered_symbol = next;
+            true
+        } else {
+            false
+        }
+    }
+
     fn has_any_modal(&self) -> bool {
         self.ide.has_modal_open()
             || self.quick_open.open
             || self.close_confirm.is_some()
             || self.create_path.is_some()
+            || self.definition_picker.is_some()
     }
 
     fn request_workspace_index(&mut self, root: PathBuf) {
@@ -1256,6 +1504,9 @@ impl IdeWindow {
                     self.selecting_term = None;
                     self.editor_dragging = false;
                     self.panel_drag = None;
+                    if self.hovered_symbol.take().is_some() {
+                        self.window.request_redraw();
+                    }
                 } else {
                     self.sync_open_editors_with_disk(config);
                     let root = self.explorer.root.clone();
@@ -1265,6 +1516,18 @@ impl IdeWindow {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
+                if self.update_hovered_symbol() {
+                    let x = self.cursor.x as f32;
+                    let y = self.cursor.y as f32;
+                    if self.compute_hover(x, y) == HoverTarget::EditorText {
+                        self.set_cursor_icon(if self.hovered_symbol.is_some() {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Text
+                        });
+                    }
+                    self.window.request_redraw();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.on_cursor_moved(position, config);
@@ -1499,9 +1762,11 @@ impl IdeWindow {
 
         self.report_mouse_motion(position);
 
+        let symbol_changed = self.update_hovered_symbol();
         let next_hover = self.compute_hover(x, y);
         let icon = match next_hover {
             HoverTarget::LeftDivider | HoverTarget::RightDivider => CursorIcon::ColResize,
+            HoverTarget::EditorText if self.hovered_symbol.is_some() => CursorIcon::Pointer,
             HoverTarget::EditorText => CursorIcon::Text,
             HoverTarget::None => CursorIcon::Default,
             HoverTarget::Modal => CursorIcon::Default,
@@ -1510,7 +1775,7 @@ impl IdeWindow {
         self.set_cursor_icon(icon);
 
         // Only redraw when hover target actually changes (or inside open modals for button hover).
-        if next_hover != self.hover || next_hover == HoverTarget::Modal {
+        if symbol_changed || next_hover != self.hover || next_hover == HoverTarget::Modal {
             self.hover = next_hover;
             self.window.request_redraw();
         }
@@ -1671,6 +1936,7 @@ impl IdeWindow {
         col_zero_based: Option<usize>,
         config: &Config,
     ) {
+        self.hovered_symbol = None;
         if let Some(idx) = self
             .tabs
             .iter()
@@ -1849,6 +2115,7 @@ impl IdeWindow {
             self.reveal_active_tab = true;
             self.focus_split_agent = false;
             self.project_search_focused = false;
+            self.hovered_symbol = None;
             self.editor_cache = None;
             self.sync_open_editors_with_disk(config);
             self.recompute_file_find(false);
@@ -2250,6 +2517,32 @@ impl IdeWindow {
                 ));
                 ry += row_h;
             }
+        } else if let Some(picker) = &self.definition_picker {
+            let card_w = ui::px(640.0, scale).min((width - ui::px(40.0, scale)).max(300.0));
+            let row_h = ui::px(44.0, scale);
+            let visible_rows = picker.candidates.len().clamp(1, 8);
+            let header_h = ui::px(44.0, scale);
+            let card_h = (header_h + ui::px(14.0, scale) + visible_rows as f32 * row_h)
+                .min((height - ui::px(80.0, scale)).max(180.0));
+            overlay_card = Rect::new(
+                (width - card_w) / 2.0,
+                ui::px(72.0, scale).min((height - card_h) / 2.0).max(16.0),
+                card_w,
+                card_h,
+            );
+            let mut ry = overlay_card.y + header_h;
+            for _ in 0..visible_rows {
+                if ry + row_h > overlay_card.bottom() - ui::px(8.0, scale) {
+                    break;
+                }
+                overlay_rows.push(Rect::new(
+                    overlay_card.x + ui::px(10.0, scale),
+                    ry,
+                    (overlay_card.width - ui::px(20.0, scale)).max(1.0),
+                    row_h - ui::px(3.0, scale),
+                ));
+                ry += row_h;
+            }
         } else if self.close_confirm.is_some() {
             let card_w = ui::px(420.0, scale).min((width - ui::px(40.0, scale)).max(260.0));
             let card_h = ui::px(156.0, scale);
@@ -2616,6 +2909,28 @@ impl IdeWindow {
         Some((row, (editor.scroll_col + rel_col).min(max_col)))
     }
 
+    fn editor_exact_cell_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let Some(IdeTab::Editor { editor, .. }) = self.tabs.get(self.active_tab) else {
+            return None;
+        };
+        let metrics = self.renderer.cell_metrics();
+        let scale = self.renderer.scale_factor() as f32;
+        let pad = ui::px(10.0, scale);
+        let digits = editor.gutter_digits();
+        let gutter_w = (digits as f32 * metrics.width).ceil() + ui::px(12.0, scale);
+        let text_x = self.layout.center_body.x + pad + gutter_w;
+        let text_y = self.layout.center_body.y + pad;
+        if x < text_x || y < text_y {
+            return None;
+        }
+        let rel_row = ((y - text_y) / metrics.height).floor() as usize;
+        let rel_col = ((x - text_x) / metrics.width).floor() as usize;
+        let row = editor.scroll_row + rel_row;
+        let line = editor.lines.get(row)?;
+        let col = editor.scroll_col + rel_col;
+        (col < line.chars().count()).then_some((row, col))
+    }
+
     fn save_active_editor(&mut self, config: &Config) {
         if let Some(IdeTab::Editor {
             editor,
@@ -2659,6 +2974,14 @@ impl IdeWindow {
 
         if button != MouseButton::Left {
             if !self.has_any_modal() {
+                if button == MouseButton::Back {
+                    self.navigate_back(config);
+                    return;
+                }
+                if button == MouseButton::Forward {
+                    self.navigate_forward(config);
+                    return;
+                }
                 if button == MouseButton::Middle && self.layout.tabbar.contains(x, y) {
                     let hits = self.layout.tab_hits.clone();
                     for hit in hits {
@@ -2691,6 +3014,28 @@ impl IdeWindow {
                 if rect.contains(x, y) {
                     self.quick_open.selected = idx;
                     self.submit_quick_open(config);
+                    return;
+                }
+            }
+            return;
+        }
+
+        if self.definition_picker.is_some() {
+            if !self.layout.overlay_card.contains(x, y) {
+                self.definition_picker = None;
+                self.relayout(config);
+                self.window.request_redraw();
+                return;
+            }
+            for (vis_idx, rect) in self.layout.overlay_rows.clone().into_iter().enumerate() {
+                if rect.contains(x, y) {
+                    if let Some(picker) = &mut self.definition_picker {
+                        let candidate_idx = picker.scroll + vis_idx;
+                        if candidate_idx < picker.candidates.len() {
+                            picker.selected = candidate_idx;
+                            self.submit_definition_picker(config);
+                        }
+                    }
                     return;
                 }
             }
@@ -2965,6 +3310,19 @@ impl IdeWindow {
                 return;
             }
 
+            if self.goto_modifier()
+                && let Some((row, col)) = self.editor_exact_cell_at(x, y)
+                && let Some(IdeTab::Editor { path, editor, .. }) =
+                    self.tabs.get_mut(self.active_tab)
+                && ide_symbols::hover_symbol_at(path, &editor.lines, row, col).is_some()
+            {
+                editor.set_cursor(row, col);
+                self.last_editor_click = None;
+                self.request_goto_definition(row, col, false);
+                self.window.request_redraw();
+                return;
+            }
+
             if let Some((row, col)) = self.editor_cell_at(x, y) {
                 let now = Instant::now();
                 let clicks = match self.last_editor_click {
@@ -3036,6 +3394,38 @@ impl IdeWindow {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta, config: &Config) {
+        if let Some(picker) = &mut self.definition_picker {
+            let step: isize = match delta {
+                MouseScrollDelta::LineDelta(_, dy) => {
+                    if dy > 0.0 {
+                        -1
+                    } else if dy < 0.0 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                MouseScrollDelta::PixelDelta(pos) => {
+                    if pos.y > 4.0 {
+                        -1
+                    } else if pos.y < -4.0 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+            };
+            if step != 0 {
+                let vis = self.layout.overlay_rows.len().max(1);
+                let max_scroll = picker.candidates.len().saturating_sub(vis);
+                let next = (picker.scroll as isize + step).clamp(0, max_scroll as isize) as usize;
+                if next != picker.scroll {
+                    picker.scroll = next;
+                    self.window.request_redraw();
+                }
+            }
+            return;
+        }
         if self.has_any_modal() {
             return;
         }
@@ -3195,6 +3585,7 @@ impl IdeWindow {
                 _ => {}
             }
             if changed {
+                self.update_hovered_symbol();
                 self.window.request_redraw();
             }
             return;
@@ -3449,6 +3840,74 @@ impl IdeWindow {
             return;
         }
 
+        // 1b. Go-to-Definition disambiguation modal
+        if self.definition_picker.is_some() {
+            let vis = self.layout.overlay_rows.len().max(1);
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.definition_picker = None;
+                    self.relayout(config);
+                    self.window.request_redraw();
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.submit_definition_picker(config);
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if let Some(picker) = &mut self.definition_picker
+                        && !picker.candidates.is_empty()
+                    {
+                        picker.selected = (picker.selected + 1) % picker.candidates.len();
+                        keep_picker_selection_visible(picker, vis);
+                        self.window.request_redraw();
+                    }
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    if let Some(picker) = &mut self.definition_picker
+                        && !picker.candidates.is_empty()
+                    {
+                        picker.selected = (picker.selected + picker.candidates.len() - 1)
+                            % picker.candidates.len();
+                        keep_picker_selection_visible(picker, vis);
+                        self.window.request_redraw();
+                    }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some(picker) = &mut self.definition_picker {
+                        picker.selected = 0;
+                        picker.scroll = 0;
+                        self.window.request_redraw();
+                    }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some(picker) = &mut self.definition_picker
+                        && !picker.candidates.is_empty()
+                    {
+                        picker.selected = picker.candidates.len() - 1;
+                        keep_picker_selection_visible(picker, vis);
+                        self.window.request_redraw();
+                    }
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    if let Some(picker) = &mut self.definition_picker
+                        && !picker.candidates.is_empty()
+                    {
+                        picker.selected = (picker.selected + vis).min(picker.candidates.len() - 1);
+                        keep_picker_selection_visible(picker, vis);
+                        self.window.request_redraw();
+                    }
+                }
+                Key::Named(NamedKey::PageUp) => {
+                    if let Some(picker) = &mut self.definition_picker {
+                        picker.selected = picker.selected.saturating_sub(vis);
+                        keep_picker_selection_visible(picker, vis);
+                        self.window.request_redraw();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // 2. Unsaved-changes confirmation modal
         if let Some(confirm) = self.close_confirm.clone() {
             match &event.logical_key {
@@ -3643,6 +4102,22 @@ impl IdeWindow {
         let editor_focused = !self.focus_split_agent
             && matches!(self.tabs.get(self.active_tab), Some(IdeTab::Editor { .. }));
 
+        // F12: Go to Definition for symbol under cursor (Java, JS/TS, Python).
+        if editor_focused
+            && !cmd
+            && !ctrl
+            && !alt
+            && !shift
+            && matches!(event.logical_key, Key::Named(NamedKey::F12))
+        {
+            if let Some(IdeTab::Editor { editor, .. }) = self.tabs.get(self.active_tab) {
+                let row = editor.cursor_row;
+                let col = editor.cursor_col;
+                self.request_goto_definition(row, col, true);
+            }
+            return;
+        }
+
         if cmd && let PhysicalKey::Code(code) = event.physical_key {
             // Tab switching: Cmd+1..9 (macOS) / Ctrl+1..9 (Win/Linux)
             let digit_tab = match code {
@@ -3749,6 +4224,14 @@ impl IdeWindow {
                 KeyCode::BracketRight if shift && !self.tabs.is_empty() => {
                     let next = (self.active_tab + 1) % self.tabs.len();
                     self.switch_tab(next, config);
+                    return;
+                }
+                KeyCode::BracketLeft if !shift && !alt && editor_focused => {
+                    self.navigate_back(config);
+                    return;
+                }
+                KeyCode::BracketRight if !shift && !alt && editor_focused => {
+                    self.navigate_forward(config);
                     return;
                 }
                 KeyCode::KeyB if macos || shift => {
@@ -4044,6 +4527,7 @@ impl IdeWindow {
     }
 
     fn after_editor_edit(&mut self, config: &Config) {
+        self.hovered_symbol = None;
         let had_save = self.layout.breadcrumb_save.width > 1.0;
         self.ensure_editor_cursor_visible();
         let now_dirty = matches!(
@@ -5371,14 +5855,17 @@ impl IdeWindow {
         }
 
         // 4. Center Workspace
-        let modal_occlusion =
-            if self.quick_open.open || self.close_confirm.is_some() || self.create_path.is_some() {
-                Some(self.layout.overlay_card)
-            } else if self.ide.has_modal_open() {
-                Some(self.ide.last_layout.modal_card)
-            } else {
-                None
-            };
+        let modal_occlusion = if self.quick_open.open
+            || self.definition_picker.is_some()
+            || self.close_confirm.is_some()
+            || self.create_path.is_some()
+        {
+            Some(self.layout.overlay_card)
+        } else if self.ide.has_modal_open() {
+            Some(self.ide.last_layout.modal_card)
+        } else {
+            None
+        };
 
         let pad_x = self.renderer.physical(config.padding_left.max(8.0));
         let mut owned_frames: Vec<OwnedPaneLayer> = Vec::new();
@@ -5542,6 +6029,42 @@ impl IdeWindow {
                             self.file_find.current,
                             &mut quads,
                         );
+                    }
+                    if let Some(sym) = &self.hovered_symbol {
+                        let visible_rows = body_frame.rows.len();
+                        let visible_cols = body_frame.cols;
+                        if sym.row >= editor.scroll_row
+                            && sym.row < editor.scroll_row + visible_rows
+                            && sym.col_end > editor.scroll_col
+                        {
+                            let vis_start = sym.col_start.saturating_sub(editor.scroll_col);
+                            let vis_end = sym
+                                .col_end
+                                .saturating_sub(editor.scroll_col)
+                                .min(visible_cols);
+                            if vis_end > vis_start {
+                                let sx = body_rect.x + vis_start as f32 * metrics.width;
+                                let sy = body_rect.y
+                                    + (sym.row - editor.scroll_row) as f32 * metrics.height;
+                                let sw = (vis_end - vis_start) as f32 * metrics.width;
+                                quads.push(Quad::rounded(
+                                    sx,
+                                    sy,
+                                    sw,
+                                    metrics.height,
+                                    ui::px(2.0, scale),
+                                    to_linear(theme.accent, 0.14),
+                                ));
+                                let ul_h = ui::px(1.5, scale).max(1.0);
+                                quads.push(Quad::new(
+                                    sx,
+                                    sy + metrics.height - ul_h,
+                                    sw,
+                                    ul_h,
+                                    to_linear(theme.accent, 0.95),
+                                ));
+                            }
+                        }
                     }
                     push_frame_quads(
                         &mut quads,
@@ -5778,6 +6301,18 @@ impl IdeWindow {
                     &mut labels,
                     window_rect,
                     card,
+                    theme,
+                    tokens,
+                    scale,
+                    (cx, cy),
+                );
+            } else if let Some(picker) = self.definition_picker.clone() {
+                self.draw_definition_picker_modal(
+                    &mut quads,
+                    &mut labels,
+                    window_rect,
+                    card,
+                    &picker,
                     theme,
                     tokens,
                     scale,
@@ -6193,6 +6728,178 @@ impl IdeWindow {
                 tokens,
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_definition_picker_modal(
+        &self,
+        quads: &mut Vec<Quad>,
+        labels: &mut Vec<Label>,
+        window_rect: Rect,
+        card: Rect,
+        picker: &DefinitionPickerModal,
+        theme: &crate::term::color::Theme,
+        tokens: Tokens,
+        scale: f32,
+        cursor: (f32, f32),
+    ) {
+        let (cx, cy) = cursor;
+        draw_modal_shell(quads, window_rect, card, theme, scale);
+
+        let pad = ui::px(14.0, scale);
+        let header_h = ui::px(40.0, scale);
+        let hint_w = ui::px(120.0, scale);
+        labels.push(Label {
+            text: format!(
+                "Definitions for {} ({})",
+                picker.symbol,
+                picker.candidates.len()
+            ),
+            x: card.x + pad,
+            y: card.y + ((header_h - tokens.body) / 2.0).max(0.0),
+            width: (card.width - pad * 2.0 - hint_w).max(1.0),
+            font_size: tokens.body,
+            color: theme.foreground,
+            bold: true,
+        });
+        labels.push(Label {
+            text: "↑↓ Enter · Esc".to_owned(),
+            x: card.right() - pad - hint_w,
+            y: card.y + ((header_h - tokens.caption) / 2.0).max(0.0),
+            width: hint_w,
+            font_size: tokens.caption,
+            color: theme.sidebar_text_dim,
+            bold: false,
+        });
+        quads.push(Quad::new(
+            card.x + ui::px(8.0, scale),
+            card.y + header_h,
+            (card.width - ui::px(16.0, scale)).max(1.0),
+            1.0,
+            to_linear(theme.border, 1.0),
+        ));
+
+        let visible = self.layout.overlay_rows.len();
+        for (vis_idx, &row_rect) in self.layout.overlay_rows.iter().enumerate() {
+            let idx = picker.scroll + vis_idx;
+            let Some(def) = picker.candidates.get(idx) else {
+                break;
+            };
+            let selected = idx == picker.selected;
+            let hovered = row_rect.contains(cx, cy);
+            if selected || hovered {
+                quads.push(Quad::rounded(
+                    row_rect.x,
+                    row_rect.y,
+                    row_rect.width,
+                    row_rect.height,
+                    ui::px(5.0, scale),
+                    to_linear(
+                        if selected {
+                            theme.sidebar_active
+                        } else {
+                            theme.sidebar_hover
+                        },
+                        1.0,
+                    ),
+                ));
+            }
+            if selected {
+                quads.push(Quad::new(
+                    row_rect.x,
+                    row_rect.y + ui::px(5.0, scale),
+                    ui::px(2.5, scale),
+                    row_rect.height - ui::px(10.0, scale),
+                    to_linear(theme.accent, 1.0),
+                ));
+            }
+
+            let badge_w = ui::px(50.0, scale);
+            let badge_h = ui::px(16.0, scale);
+            let badge_x = row_rect.x + ui::px(8.0, scale);
+            let badge_y = row_rect.y + ui::px(4.0, scale);
+            let badge_color = match def.kind {
+                DefinitionKind::Class | DefinitionKind::Record => theme.ansi[3],
+                DefinitionKind::Interface | DefinitionKind::TypeAlias => theme.ansi[6],
+                DefinitionKind::Enum => theme.ansi[5],
+                DefinitionKind::Method | DefinitionKind::Function => theme.accent,
+                DefinitionKind::Field | DefinitionKind::Variable => theme.ansi[2],
+                DefinitionKind::Module => theme.sidebar_text_dim,
+            };
+            quads.push(Quad::rounded(
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                ui::px(3.0, scale),
+                to_linear(badge_color, 0.18),
+            ));
+            labels.push(Label {
+                text: def.kind.badge().to_owned(),
+                x: badge_x + ui::px(5.0, scale),
+                y: badge_y + ((badge_h - tokens.caption) / 2.0).max(0.0),
+                width: (badge_w - ui::px(8.0, scale)).max(1.0),
+                font_size: tokens.caption,
+                color: badge_color,
+                bold: true,
+            });
+
+            let loc = match &def.container {
+                Some(container) => format!("{container}  ·  {}:{}", def.rel_path, def.row + 1),
+                None => format!("{}:{}", def.rel_path, def.row + 1),
+            };
+            let text_x = badge_x + badge_w + ui::px(8.0, scale);
+            let text_w = (row_rect.right() - text_x - ui::px(10.0, scale)).max(1.0);
+            labels.push(Label {
+                text: loc,
+                x: text_x,
+                y: row_rect.y + ui::px(4.0, scale),
+                width: text_w,
+                font_size: tokens.small,
+                color: if selected {
+                    theme.foreground
+                } else {
+                    theme.sidebar_text
+                },
+                bold: selected,
+            });
+            labels.push(Label {
+                text: def.preview.clone(),
+                x: row_rect.x + ui::px(10.0, scale),
+                y: row_rect.y + ui::px(22.0, scale),
+                width: (row_rect.width - ui::px(20.0, scale)).max(1.0),
+                font_size: tokens.caption,
+                color: theme.sidebar_text_dim,
+                bold: false,
+            });
+        }
+
+        if picker.candidates.len() > visible {
+            let track = Rect::new(
+                card.right() - ui::px(7.0, scale),
+                card.y + header_h + ui::px(6.0, scale),
+                ui::px(4.0, scale),
+                (card.height - header_h - ui::px(14.0, scale)).max(1.0),
+            );
+            ui::scrollbar(
+                quads,
+                track,
+                picker.scroll,
+                picker.candidates.len(),
+                visible,
+                theme,
+                scale,
+            );
+        }
+    }
+}
+
+fn keep_picker_selection_visible(picker: &mut DefinitionPickerModal, visible: usize) {
+    let vis = visible.max(1);
+    if picker.selected < picker.scroll {
+        picker.scroll = picker.selected;
+    } else if picker.selected >= picker.scroll + vis {
+        picker.scroll = picker.selected + 1 - vis;
     }
 }
 

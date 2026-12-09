@@ -755,6 +755,27 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::IdeDefinitionResolved {
+                request_id,
+                symbol,
+                origin_path,
+                origin_row,
+                origin_col,
+                result,
+            } => {
+                if let Some(ide) = &mut self.ide {
+                    ide.on_definition_resolved(
+                        request_id,
+                        symbol,
+                        origin_path,
+                        origin_row,
+                        origin_col,
+                        result,
+                        &self.config,
+                    );
+                }
+                return;
+            }
             UserEvent::AgentTaskCreated { result } => {
                 if let Some(ide) = &mut self.ide {
                     ide.on_agent_task_created(result, &self.config);
@@ -1239,6 +1260,7 @@ impl ApplicationHandler<UserEvent> for App {
             | UserEvent::IdeWorkspaceIndexed { .. }
             | UserEvent::IdeProjectSearchLoaded { .. }
             | UserEvent::IdeGitStatusLoaded { .. }
+            | UserEvent::IdeDefinitionResolved { .. }
             | UserEvent::AgentTaskCreated { .. }
             | UserEvent::AgentTaskDeleted { .. }
             | UserEvent::AgentTaskMerged { .. }

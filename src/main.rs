@@ -17,6 +17,7 @@ mod harness_usage;
 mod highlight;
 mod ide_mode;
 mod ide_search;
+mod ide_symbols;
 mod ide_window;
 mod input;
 mod layout;
