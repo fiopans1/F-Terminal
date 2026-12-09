@@ -13588,14 +13588,16 @@ impl WindowState {
                         ));
                     }
 
-                    let indent = row.depth as f32 * 12.0 * scale;
+                    let usable_w = (item.rect.right() - item.label.x - 6.0 * scale).max(1.0);
+                    let max_indent = (usable_w - 96.0 * scale).max(0.0);
+                    let indent = (row.depth as f32 * 12.0 * scale).min(max_indent);
                     let icon = if row.is_dir {
                         if row.expanded { "▾" } else { "▸" }
                     } else {
                         "·"
                     };
                     let x = item.label.x + indent;
-                    let width = (item.rect.right() - x - 6.0 * scale).max(1.0);
+                    let width = (usable_w - indent).max(1.0);
 
                     labels.push(Label {
                         text: format!("{icon} {}", row.name),

@@ -52,3 +52,73 @@ fn sorts_names_case_insensitively_with_directories_first() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn expands_deeply_nested_directories_past_previous_depth_cap() {
+    let root = scratch_dir();
+    let segments = [
+        "src", "main", "java", "com", "acme", "platform", "billing", "domain", "service", "impl",
+        "v2", "internal", "handlers",
+    ];
+    let mut current = root.clone();
+    let mut dirs = Vec::new();
+    for seg in segments {
+        current = current.join(seg);
+        fs::create_dir(&current).unwrap();
+        dirs.push(current.clone());
+    }
+    let leaf = current.join("InvoiceService.java");
+    fs::write(&leaf, "class InvoiceService {}").unwrap();
+
+    let mut explorer = FileExplorer::new(root.clone());
+    for dir in &dirs {
+        explorer.toggle_expanded(dir);
+    }
+    explorer.rebuild();
+
+    let leaf_row = explorer
+        .rows
+        .iter()
+        .find(|row| row.name == "InvoiceService.java")
+        .expect("deep Java leaf file should render");
+    assert_eq!(leaf_row.depth, segments.len());
+    assert_eq!(explorer.rows.len(), segments.len() + 1);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn lists_more_than_800_rows_in_large_directories() {
+    let root = scratch_dir();
+    let dir = root.join("many");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..900 {
+        fs::write(dir.join(format!("file_{i:04}.txt")), b"").unwrap();
+    }
+
+    let mut explorer = FileExplorer::new(root.clone());
+    explorer.toggle(&dir);
+    assert_eq!(explorer.rows.len(), 901);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn stops_recursion_on_cyclic_directory_symlinks() {
+    let root = scratch_dir();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let loop_link = sub.join("loop");
+    std::os::unix::fs::symlink(&root, &loop_link).unwrap();
+
+    let mut explorer = FileExplorer::new(root.clone());
+    explorer.toggle_expanded(&sub);
+    explorer.toggle_expanded(&loop_link);
+    explorer.rebuild();
+
+    // `sub` and `loop` appear, but expanding `loop` does not recurse back into `root`.
+    assert_eq!(explorer.rows.len(), 2);
+
+    fs::remove_dir_all(root).unwrap();
+}

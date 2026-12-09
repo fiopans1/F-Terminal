@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAX_ROWS: usize = 800;
-const MAX_DEPTH: usize = 8;
+const MAX_ROWS: usize = 20_000;
+const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct FileRow {
@@ -52,7 +52,8 @@ impl FileExplorer {
         }
 
         let mut rows = Vec::new();
-        walk_directory(root, 0, expanded, &mut rows);
+        let mut ancestors = Vec::new();
+        walk_directory(root, 0, expanded, &mut ancestors, &mut rows);
         (rows, None)
     }
 
@@ -115,13 +116,25 @@ fn walk_directory(
     directory: &Path,
     depth: usize,
     expanded: &HashSet<PathBuf>,
+    ancestors: &mut Vec<PathBuf>,
     rows: &mut Vec<FileRow>,
 ) {
     if depth > MAX_DEPTH || rows.len() >= MAX_ROWS {
         return;
     }
 
+    let canonical = fs::canonicalize(directory).ok();
+    if let Some(ref canon) = canonical {
+        if ancestors.contains(canon) {
+            return;
+        }
+        ancestors.push(canon.clone());
+    }
+
     let Ok(read_dir) = fs::read_dir(directory) else {
+        if canonical.is_some() {
+            ancestors.pop();
+        }
         return;
     };
 
@@ -142,7 +155,7 @@ fn walk_directory(
 
     for (path, name, is_dir) in entries {
         if rows.len() >= MAX_ROWS {
-            return;
+            break;
         }
 
         let is_expanded = is_dir && expanded.contains(&path);
@@ -156,8 +169,12 @@ fn walk_directory(
         });
 
         if is_expanded {
-            walk_directory(&path, depth + 1, expanded, rows);
+            walk_directory(&path, depth + 1, expanded, ancestors, rows);
         }
+    }
+
+    if canonical.is_some() {
+        ancestors.pop();
     }
 }
 

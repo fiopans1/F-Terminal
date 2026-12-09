@@ -473,8 +473,13 @@ pub fn compute_layout(
                 layout.right_btn_new_file = Rect::new(rx, sub_btn_y, file_w, sub_btn_h);
 
                 let file_row_h = ui::px(24.0, scale);
+                let visible_cap = ((layout.right_body.height - ui::px(12.0, scale)) / file_row_h)
+                    .floor()
+                    .max(1.0) as usize;
+                let max_scroll = explorer_rows.len().saturating_sub(visible_cap);
+                let start_idx = state.files_scroll.min(max_scroll);
                 let mut fy = layout.right_body.y + ui::px(6.0, scale);
-                for (idx, _) in explorer_rows.iter().enumerate().skip(state.files_scroll) {
+                for (idx, _) in explorer_rows.iter().enumerate().skip(start_idx) {
                     if fy + file_row_h > layout.right_body.bottom() - ui::px(6.0, scale) {
                         break;
                     }
@@ -1168,7 +1173,9 @@ fn draw_right_panel(
                     } else {
                         0.0
                     };
-                    let indent = (row.depth as f32) * ui::px(14.0, scale);
+                    let usable_w = (hit.rect.width - badge_reserve - ui::px(12.0, scale)).max(1.0);
+                    let max_indent = (usable_w - ui::px(108.0, scale)).max(0.0);
+                    let indent = ((row.depth as f32) * ui::px(12.0, scale)).min(max_indent);
                     let prefix = if row.is_dir {
                         if row.expanded { "▾ " } else { "▸ " }
                     } else {
@@ -1187,8 +1194,7 @@ fn draw_right_panel(
                         text: format!("{prefix}{}", row.name),
                         x: hit.rect.x + ui::px(6.0, scale) + indent,
                         y: hit.rect.y + ((hit.rect.height - tokens.small) / 2.0).max(0.0),
-                        width: (hit.rect.width - indent - badge_reserve - ui::px(12.0, scale))
-                            .max(1.0),
+                        width: (usable_w - indent).max(1.0),
                         font_size: tokens.small,
                         color: name_color,
                         bold: row.is_dir || is_open_file,
@@ -1212,12 +1218,16 @@ fn draw_right_panel(
                         ui::px(4.0, scale),
                         (layout.right_body.height - ui::px(12.0, scale)).max(1.0),
                     );
+                    let visible = layout.right_file_rows.len();
+                    let clamped_scroll = state
+                        .files_scroll
+                        .min(explorer_rows.len().saturating_sub(visible));
                     ui::scrollbar(
                         quads,
                         track,
-                        state.files_scroll,
-                        layout.right_file_rows.len(),
+                        clamped_scroll,
                         explorer_rows.len(),
+                        visible,
                         theme,
                         scale,
                     );

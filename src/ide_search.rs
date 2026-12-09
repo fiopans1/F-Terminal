@@ -8,7 +8,7 @@ use crate::git;
 use crate::process;
 
 const MAX_INDEXED_FILES: usize = 20_000;
-const MAX_WALK_DEPTH: usize = 12;
+const MAX_WALK_DEPTH: usize = 32;
 const MAX_GREP_FILE_BYTES: u64 = 512 * 1024;
 
 const IGNORED_DIRS: &[&str] = &[

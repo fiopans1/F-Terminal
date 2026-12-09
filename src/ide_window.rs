@@ -62,7 +62,7 @@ const DEFAULT_RIGHT_WIDTH: f32 = 284.0;
 const MIN_LEFT_WIDTH: f32 = 180.0;
 const MAX_LEFT_WIDTH: f32 = 420.0;
 const MIN_RIGHT_WIDTH: f32 = 200.0;
-const MAX_RIGHT_WIDTH: f32 = 480.0;
+const MAX_RIGHT_WIDTH: f32 = 640.0;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 const IDE_HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(120);
 const IDE_HIGHLIGHT_LIMIT: usize = 64 * 1024;
@@ -1055,6 +1055,9 @@ impl IdeWindow {
             return;
         }
         self.explorer.apply_scan(rows, error);
+        let vis = self.ide.last_layout.right_file_rows.len().max(1);
+        let max_scroll = self.explorer.rows.len().saturating_sub(vis);
+        self.ide.files_scroll = self.ide.files_scroll.min(max_scroll);
         self.relayout(config);
         self.window.request_redraw();
     }
@@ -3221,7 +3224,8 @@ impl IdeWindow {
         if self.ide.right_panel_open && self.ide.last_layout.right_body.contains(x, y) {
             match self.ide.right_tab {
                 IdeRightTab::Files => {
-                    let max_s = self.explorer.rows.len().saturating_sub(1);
+                    let vis = self.ide.last_layout.right_file_rows.len().max(1);
+                    let max_s = self.explorer.rows.len().saturating_sub(vis);
                     let next =
                         (self.ide.files_scroll as isize + lines).clamp(0, max_s as isize) as usize;
                     if next != self.ide.files_scroll {
