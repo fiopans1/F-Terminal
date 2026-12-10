@@ -196,8 +196,8 @@ de F-Terminal. Para instalar el PKG:
 También puedes quitar la cuarentena y abrirlo desde Terminal:
 
 ```bash
-# Ajusta la versión si es distinta de 0.1.0
-pkg="$HOME/Downloads/F-Terminal-0.1.0-macos-universal.pkg"
+# Ajusta la versión si es distinta de 0.1.1
+pkg="$HOME/Downloads/F-Terminal-0.1.1-macos-universal.pkg"
 xattr -d com.apple.quarantine "$pkg"
 open "$pkg"
 ```
@@ -206,7 +206,7 @@ Si el instalador gráfico sigue bloqueado, instala desde la línea de comandos:
 
 ```bash
 sudo installer -allowUntrusted \
-  -pkg "$HOME/Downloads/F-Terminal-0.1.0-macos-universal.pkg" \
+  -pkg "$HOME/Downloads/F-Terminal-0.1.1-macos-universal.pkg" \
   -target /
 ```
 

@@ -6,6 +6,8 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-10
+
 ### Added
 
 - **Ir a definición (*Go to Definition*)** en **Agent IDE** para **Java**,
