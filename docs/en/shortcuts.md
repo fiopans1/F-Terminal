@@ -139,6 +139,7 @@ Linux/Windows.
 | Delete branch | `D` |
 | Refresh | `R` |
 | Commit | `Enter` in the message field |
+| Paste in the message field | `Cmd/Ctrl+V`, `Shift+Insert` |
 | Close window | `Esc` or `Cmd/Ctrl+W` |
 
 ## Agent Mode

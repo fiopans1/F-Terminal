@@ -41,6 +41,8 @@ cwd del pane enfocado.
 ## Commits
 
 - Campo de mensaje de una línea en la barra inferior.
+- Pega un mensaje con `Cmd/Ctrl+V` o `Shift+Insert`; los saltos de línea y las
+  tabulaciones se convierten en espacios.
 - **Commit** solo con staged y mensaje no vacío.
 - **Amend** activa `git commit --amend`.
 - El mensaje se pasa a Git por stdin (`git commit -F -`), sin shell.

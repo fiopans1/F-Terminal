@@ -41,6 +41,8 @@ the focused pane's cwd.
 ## Commits
 
 - Single-line message field in the bottom bar.
+- Paste a message with `Cmd/Ctrl+V` or `Shift+Insert`; line breaks and tabs are
+  folded into spaces.
 - **Commit** only with staged files and a non-empty message.
 - **Amend** enables `git commit --amend`.
 - The message is passed to Git through stdin (`git commit -F -`), without a

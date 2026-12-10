@@ -6,6 +6,12 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+### Fixed
+
+- El campo de mensaje del **Gestor Git** ahora admite pegar texto desde el
+  portapapeles con `Cmd+V`/`Ctrl+V` o `Shift+Insert`, convirtiendo saltos de
+  línea y tabulaciones en espacios para mantener el mensaje en una sola línea.
+
 ## 0.1.1 - 2026-12-10
 
 ### Added

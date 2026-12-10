@@ -139,6 +139,7 @@ maximizar el pane necesita el modificador de la aplicación:
 | Borrar rama | `D` |
 | Refrescar | `R` |
 | Commit | `Enter` en el campo de mensaje |
+| Pegar en el campo de mensaje | `Cmd/Ctrl+V`, `Shift+Insert` |
 | Cerrar ventana | `Esc` o `Cmd/Ctrl+W` |
 
 ## Agent Mode

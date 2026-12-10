@@ -205,6 +205,7 @@ pub struct GitWindow {
     scroll_row: usize,
     scroll_col: usize,
     message: String,
+    clipboard: Option<arboard::Clipboard>,
     amend: bool,
     detail: Option<ReviewDetail>,
     detail_loading: bool,
@@ -258,6 +259,7 @@ impl GitWindow {
             scroll_row: 0,
             scroll_col: 0,
             message: String::new(),
+            clipboard: None,
             amend: false,
             detail: None,
             detail_loading: false,
@@ -1397,6 +1399,16 @@ impl GitWindow {
     }
 
     fn on_message_key(&mut self, event: KeyEvent, command: bool) {
+        let paste = (command
+            && !self.modifiers.alt_key()
+            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV)))
+            || (self.modifiers.shift_key()
+                && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Insert)));
+        if paste {
+            self.paste_message();
+            return;
+        }
+
         match &event.logical_key {
             Key::Named(NamedKey::Space) => {
                 self.message.push(' ');
@@ -1416,6 +1428,27 @@ impl GitWindow {
             }
             _ => {}
         }
+    }
+
+    fn paste_message(&mut self) {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let text = self
+            .clipboard
+            .as_mut()
+            .and_then(|clipboard| clipboard.get_text().ok());
+        let Some(text) = text else {
+            self.toast = Some((
+                "Could not read text from the clipboard".into(),
+                true,
+                Instant::now(),
+            ));
+            self.window.request_redraw();
+            return;
+        };
+        append_pasted_message(&mut self.message, &text);
+        self.window.request_redraw();
     }
 
     fn on_dialog_key(&mut self, event: KeyEvent) {
@@ -3746,6 +3779,29 @@ fn refresh_scope(action: &GitAction) -> RefreshScope {
     }
 }
 
+fn append_pasted_message(message: &mut String, text: &str) {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for character in text.chars() {
+        if character.is_control() || character.is_whitespace() {
+            pending_space = !cleaned.is_empty();
+            continue;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        cleaned.push(character);
+    }
+    if cleaned.is_empty() {
+        return;
+    }
+    if !message.is_empty() && !message.chars().last().is_some_and(char::is_whitespace) {
+        message.push(' ');
+    }
+    message.push_str(&cleaned);
+}
+
 fn file_status_code(status: FileStatus) -> &'static str {
     match status {
         FileStatus::Modified => "M",
@@ -3803,3 +3859,7 @@ fn push_outline(quads: &mut Vec<Quad>, rect: Rect, thickness: f32, color: [f32; 
         color,
     ));
 }
+
+#[cfg(test)]
+#[path = "tests/git_window.rs"]
+mod tests;
