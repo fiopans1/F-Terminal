@@ -27,9 +27,13 @@ and memory usage low.
   integrates the system traffic lights, the icon, **F-Terminal** and the **?**
   button; Sessions becomes the sidebar header and the terminal starts right
   below the bar.
-- The About panel shows the developer and version, links to the repository and
-  reserves a row for the future updates button. On macOS it also opens from the
-  native application menu.
+- The About panel shows the developer and version, links to the repository, and
+  automatically checks GitHub Releases for newer versions; clicking the update
+  row downloads the platform artifact, verifies `SHA256SUMS`, and installs the
+  update (swapping `F-Terminal.app` and relaunching on macOS, running the silent
+  installer on Windows, or upgrading the `.deb`/`.rpm` via `pkexec` on Linux).
+  Also available from the Command Palette (*Check for Updates*) and on macOS
+  from the native application menu.
 - Mouse selection, clipboard, IME, bracketed paste and alternate screen.
 - 16/256/truecolor ANSI colors, OSC 4/10/11 and DA/DSR queries.
 - Built-in editor with background TextMate highlighting.

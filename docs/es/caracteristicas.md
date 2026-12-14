@@ -26,8 +26,12 @@ consumo de memoria bajos.
   **F-Terminal** y el botón **?**; Sessions queda como cabecera de la sidebar y
   la terminal empieza justo debajo de la barra.
 - El panel About muestra el desarrollador y la versión, enlaza al repositorio y
-  reserva una fila para el futuro botón de actualizaciones. En macOS también se
-  abre desde el menú nativo de la aplicación.
+  comprueba automáticamente en GitHub Releases si existe una versión más nueva;
+  con un clic descarga el instalador de tu plataforma, verifica su `SHA256SUMS`
+  y aplica la actualización (reemplazando `F-Terminal.app` y relanzando en
+  macOS, ejecutando el instalador silencioso en Windows o actualizando el
+  `.deb`/`.rpm` vía `pkexec` en Linux). También es accesible desde la Paleta de
+  Comandos (*Check for Updates*) y en macOS desde el menú nativo de la app.
 - Selección con ratón, portapapeles, IME, bracketed paste y alternate screen.
 - Colores ANSI de 16/256/truecolor, OSC 4/10/11 y consultas DA/DSR.
 - Editor integrado con resaltado TextMate en background.

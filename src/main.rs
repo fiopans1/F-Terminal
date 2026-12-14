@@ -34,6 +34,7 @@ mod sidebar;
 mod tasks;
 mod term;
 mod ui;
+mod updater;
 mod workspace;
 
 use winit::event_loop::{ControlFlow, EventLoop};

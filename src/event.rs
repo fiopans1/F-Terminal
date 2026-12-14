@@ -270,4 +270,25 @@ pub enum UserEvent {
         request_id: u64,
         result: Result<String, String>,
     },
+    /// Query GitHub Releases for a newer F-Terminal version in the background.
+    CheckForUpdates,
+    /// Background GitHub release check completed.
+    UpdateCheckFinished {
+        generation: u64,
+        result: Result<crate::updater::UpdateCheckOutcome, String>,
+    },
+    /// Download, verify, and apply a discovered GitHub release in the background.
+    InstallUpdate {
+        release: Box<crate::updater::ReleaseInfo>,
+    },
+    /// Progress update while downloading/verifying/installing a release.
+    UpdateInstallProgress {
+        generation: u64,
+        stage: crate::updater::UpdateStage,
+    },
+    /// Background update installation finished (or failed).
+    UpdateInstallFinished {
+        generation: u64,
+        result: Result<crate::updater::UpdateInstallOutcome, String>,
+    },
 }

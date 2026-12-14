@@ -32,6 +32,7 @@ pub enum PaletteCommand {
     FontZoomOut,
     FontZoomReset,
     OpenSettings,
+    CheckForUpdates,
     About,
 }
 
@@ -255,6 +256,14 @@ pub const COMMANDS: &[CommandEntry] = &[
         shortcut_mac: "⌘,",
         shortcut_other: "Ctrl+,",
         keywords: "settings preferences config toml",
+    },
+    CommandEntry {
+        command: PaletteCommand::CheckForUpdates,
+        title: "Check for Updates",
+        category: "Help",
+        shortcut_mac: "",
+        shortcut_other: "",
+        keywords: "update upgrade version release github check",
     },
     CommandEntry {
         command: PaletteCommand::About,

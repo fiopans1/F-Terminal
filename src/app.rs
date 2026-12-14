@@ -65,6 +65,7 @@ use crate::term::frame::{Background, CursorShapeKind, Frame, Row, Run};
 use crate::term::program_status::{BlockKind, ProgramRecord, ProgramState};
 use crate::term::{GridSize, SearchQuery};
 use crate::ui;
+use crate::updater::{self, ReleaseInfo, UpdateCheckOutcome, UpdateInstallOutcome, UpdateStage};
 use crate::workspace::{
     CloseOutcome, LayoutNode, Pane, PaneId, PaneRestore, SplitDirection, Tab, TabId, Workspace,
 };
@@ -114,6 +115,8 @@ pub struct App {
     config_modified: Option<SystemTime>,
     last_config_poll: Instant,
     harness_usage_generation: u64,
+    update_check_generation: u64,
+    update_install_generation: u64,
 }
 
 impl App {
@@ -139,6 +142,8 @@ impl App {
             config_modified: config_modified_time(),
             last_config_poll: Instant::now(),
             harness_usage_generation: 0,
+            update_check_generation: 0,
+            update_install_generation: 0,
         }
     }
 
@@ -344,6 +349,50 @@ impl App {
                 agent.set_usage_loading(false);
                 agent.on_action_notice(format!("Could not scan harness usage: {error}"), true);
             }
+        }
+    }
+
+    fn start_update_check(&mut self) {
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        let generation = self.update_check_generation;
+        if let Some(state) = &mut self.window {
+            state.on_update_check_started();
+        }
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || {
+                let result = updater::check_for_updates(APP_VERSION);
+                let _ = proxy.send_event(UserEvent::UpdateCheckFinished { generation, result });
+            });
+        if let Err(error) = spawned
+            && let Some(state) = &mut self.window
+        {
+            state.on_update_check_finished(Err(format!("Could not start update check: {error}")));
+        }
+    }
+
+    fn start_update_install(&mut self, release: ReleaseInfo) {
+        self.update_install_generation = self.update_install_generation.wrapping_add(1);
+        let generation = self.update_install_generation;
+        if let Some(state) = &mut self.window {
+            state.on_update_install_started(&release);
+        }
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("update-install".into())
+            .spawn(move || {
+                let progress_proxy = proxy.clone();
+                let result = updater::download_and_install_update(&release, |stage| {
+                    let _ = progress_proxy
+                        .send_event(UserEvent::UpdateInstallProgress { generation, stage });
+                });
+                let _ = proxy.send_event(UserEvent::UpdateInstallFinished { generation, result });
+            });
+        if let Err(error) = spawned
+            && let Some(state) = &mut self.window
+        {
+            state.on_update_install_finished(Err(format!("Could not start updater: {error}")));
         }
     }
 
@@ -668,6 +717,50 @@ impl ApplicationHandler<UserEvent> for App {
                     && let Some(agent) = &mut self.agent
                 {
                     agent.apply_usage_report(report);
+                }
+                return;
+            }
+            UserEvent::CheckForUpdates => {
+                self.start_update_check();
+                return;
+            }
+            UserEvent::UpdateCheckFinished { generation, result } => {
+                if generation == self.update_check_generation
+                    && let Some(state) = &mut self.window
+                {
+                    state.on_update_check_finished(result);
+                }
+                return;
+            }
+            UserEvent::InstallUpdate { release } => {
+                self.start_update_install(*release);
+                return;
+            }
+            UserEvent::UpdateInstallProgress { generation, stage } => {
+                if generation == self.update_install_generation
+                    && let Some(state) = &mut self.window
+                {
+                    state.on_update_install_progress(stage);
+                }
+                return;
+            }
+            UserEvent::UpdateInstallFinished { generation, result } => {
+                if generation == self.update_install_generation {
+                    let restarting = matches!(result, Ok(UpdateInstallOutcome::Restarting));
+                    if restarting {
+                        self.review = None;
+                        self.git = None;
+                        self.agent = None;
+                        self.ide = None;
+                    }
+                    if let Some(state) = &mut self.window {
+                        state.on_update_install_finished(result);
+                        if restarting {
+                            state.request_close(event_loop, &self.config);
+                        }
+                    } else if restarting {
+                        event_loop.exit();
+                    }
                 }
                 return;
             }
@@ -1276,7 +1369,12 @@ impl ApplicationHandler<UserEvent> for App {
             | UserEvent::MarkAgentSeen { .. }
             | UserEvent::MarkAllAgentsSeen
             | UserEvent::SetFontSize(_)
-            | UserEvent::SetTheme { .. } => {}
+            | UserEvent::SetTheme { .. }
+            | UserEvent::CheckForUpdates
+            | UserEvent::UpdateCheckFinished { .. }
+            | UserEvent::InstallUpdate { .. }
+            | UserEvent::UpdateInstallProgress { .. }
+            | UserEvent::UpdateInstallFinished { .. } => {}
         }
     }
 
@@ -1418,6 +1516,7 @@ struct TitleBarLayout {
 struct AboutLayout {
     rect: Rect,
     update: Rect,
+    update_detail: Option<Rect>,
     github: Rect,
 }
 
@@ -1425,6 +1524,70 @@ struct AboutLayout {
 enum AboutAction {
     Update,
     Github,
+}
+
+#[derive(Clone, Debug, Default)]
+enum UpdateUiState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        checked_at: Instant,
+    },
+    Available {
+        release: ReleaseInfo,
+        checked_at: Instant,
+    },
+    Installing {
+        release: ReleaseInfo,
+        stage: UpdateStage,
+    },
+    OpenedInstaller {
+        version: String,
+        message: String,
+    },
+    Failed {
+        message: String,
+        release: Option<ReleaseInfo>,
+    },
+}
+
+impl UpdateUiState {
+    fn is_busy(&self) -> bool {
+        matches!(self, Self::Checking | Self::Installing { .. })
+    }
+
+    fn is_clickable(&self) -> bool {
+        !self.is_busy()
+    }
+
+    fn should_auto_check(&self) -> bool {
+        const RECHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+        match self {
+            Self::Idle | Self::Failed { release: None, .. } => true,
+            Self::UpToDate { checked_at } | Self::Available { checked_at, .. } => {
+                checked_at.elapsed() >= RECHECK_INTERVAL
+            }
+            Self::Checking
+            | Self::Installing { .. }
+            | Self::OpenedInstaller { .. }
+            | Self::Failed {
+                release: Some(_), ..
+            } => false,
+        }
+    }
+
+    fn detail_line(&self) -> Option<&str> {
+        match self {
+            Self::OpenedInstaller { message, .. } | Self::Failed { message, .. } => {
+                Some(message.as_str())
+            }
+            Self::Available { release, .. } if release.asset.is_none() => {
+                Some("No automatic installer for this OS — opens GitHub")
+            }
+            _ => None,
+        }
+    }
 }
 
 fn title_bar_layout(x: f32, width: f32, height: f32, scale: f32) -> TitleBarLayout {
@@ -1840,6 +2003,7 @@ struct WindowState {
     last_title_click: Option<Instant>,
     about_open: bool,
     about_hover: Option<AboutAction>,
+    update_state: UpdateUiState,
     palette: Option<PaletteState>,
     search: Option<SearchState>,
     search_bar_hover: Option<SearchBarButton>,
@@ -2671,6 +2835,7 @@ impl WindowState {
             last_title_click: None,
             about_open: false,
             about_hover: None,
+            update_state: UpdateUiState::Idle,
             palette: None,
             search: None,
             search_bar_hover: None,
@@ -3759,7 +3924,126 @@ impl WindowState {
         self.about_hover = None;
         self.tab_menu = None;
         self.sidebar.profile_menu = false;
+        if self.update_state.should_auto_check() {
+            self.trigger_update_check();
+        }
         self.window.request_redraw();
+    }
+
+    fn open_about_and_check_updates(&mut self) {
+        self.about_open = true;
+        self.about_hover = None;
+        self.tab_menu = None;
+        self.sidebar.profile_menu = false;
+        if !self.update_state.is_busy() {
+            self.trigger_update_check();
+        }
+        self.window.request_redraw();
+    }
+
+    fn trigger_update_check(&mut self) {
+        if self.update_state.is_busy() {
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        let _ = self.proxy.send_event(UserEvent::CheckForUpdates);
+        self.window.request_redraw();
+    }
+
+    fn on_update_check_started(&mut self) {
+        self.update_state = UpdateUiState::Checking;
+        self.window.request_redraw();
+    }
+
+    fn on_update_check_finished(&mut self, result: Result<UpdateCheckOutcome, String>) {
+        // Ignore late check results if an installation is already underway.
+        if matches!(self.update_state, UpdateUiState::Installing { .. }) {
+            return;
+        }
+        let now = Instant::now();
+        self.update_state = match result {
+            Ok(UpdateCheckOutcome::UpToDate { .. }) => UpdateUiState::UpToDate { checked_at: now },
+            Ok(UpdateCheckOutcome::Available(release)) => UpdateUiState::Available {
+                release,
+                checked_at: now,
+            },
+            Err(message) => UpdateUiState::Failed {
+                message,
+                release: None,
+            },
+        };
+        self.window.request_redraw();
+    }
+
+    fn on_update_install_started(&mut self, release: &ReleaseInfo) {
+        self.update_state = UpdateUiState::Installing {
+            release: release.clone(),
+            stage: UpdateStage::Downloading,
+        };
+        if self.about_hover == Some(AboutAction::Update) {
+            self.about_hover = None;
+        }
+        self.window.request_redraw();
+    }
+
+    fn on_update_install_progress(&mut self, stage: UpdateStage) {
+        if let UpdateUiState::Installing { stage: cur, .. } = &mut self.update_state {
+            *cur = stage;
+            self.window.request_redraw();
+        }
+    }
+
+    fn on_update_install_finished(&mut self, result: Result<UpdateInstallOutcome, String>) {
+        let release = match &self.update_state {
+            UpdateUiState::Installing { release, .. } => Some(release.clone()),
+            _ => None,
+        };
+        self.update_state = match result {
+            Ok(UpdateInstallOutcome::Restarting) => match release {
+                Some(release) => UpdateUiState::Installing {
+                    release,
+                    stage: UpdateStage::Restarting,
+                },
+                None => UpdateUiState::Idle,
+            },
+            Ok(UpdateInstallOutcome::InstallerOpened { message }) => {
+                UpdateUiState::OpenedInstaller {
+                    version: release.map(|r| r.version).unwrap_or_default(),
+                    message,
+                }
+            }
+            Err(message) => UpdateUiState::Failed { message, release },
+        };
+        self.window.request_redraw();
+    }
+
+    fn handle_about_update_click(&mut self) {
+        match self.update_state.clone() {
+            UpdateUiState::Available { release, .. }
+            | UpdateUiState::Failed {
+                release: Some(release),
+                ..
+            } => {
+                if release.asset.is_some() {
+                    self.on_update_install_started(&release);
+                    let _ = self.proxy.send_event(UserEvent::InstallUpdate {
+                        release: Box::new(release),
+                    });
+                } else {
+                    self.about_open = false;
+                    self.about_hover = None;
+                    open_url(&release.html_url);
+                    self.window.request_redraw();
+                }
+            }
+            UpdateUiState::Idle
+            | UpdateUiState::UpToDate { .. }
+            | UpdateUiState::OpenedInstaller { .. }
+            | UpdateUiState::Failed { release: None, .. } => {
+                self.trigger_update_check();
+            }
+            UpdateUiState::Checking | UpdateUiState::Installing { .. } => {}
+        }
     }
 
     fn close_about(&mut self) {
@@ -3786,8 +4070,13 @@ impl WindowState {
         let header_height = (52.0 * scale).max(32.0);
         let line_height = (18.0 * scale).max(12.0);
         let row_height = (32.0 * scale).max(24.0);
-        let width = (340.0 * scale)
-            .max(220.0 * scale)
+        let detail_height = if self.update_state.detail_line().is_some() {
+            (16.0 * scale).max(12.0) + 4.0 * scale
+        } else {
+            0.0
+        };
+        let width = (360.0 * scale)
+            .max(240.0 * scale)
             .min((window_width - 16.0 * scale).max(1.0));
         let height = padding * 2.0
             + header_height
@@ -3796,6 +4085,7 @@ impl WindowState {
             + 1.0
             + 8.0 * scale
             + row_height * 2.0
+            + detail_height
             + 4.0 * scale;
         let x = (bar.about.right() - width)
             .min((window_width - width - 4.0 * scale).max(4.0 * scale))
@@ -3812,9 +4102,15 @@ impl WindowState {
             (width - padding * 2.0).max(1.0),
             row_height,
         );
+        let update_detail = (detail_height > 0.0).then_some(Rect::new(
+            update.x + 8.0 * scale,
+            update.bottom() + 2.0 * scale,
+            (update.width - 16.0 * scale).max(1.0),
+            (16.0 * scale).max(12.0),
+        ));
         let github = Rect::new(
             update.x,
-            update.bottom() + 4.0 * scale,
+            update.bottom() + detail_height + 4.0 * scale,
             update.width,
             row_height,
         );
@@ -3822,6 +4118,7 @@ impl WindowState {
         Some(AboutLayout {
             rect,
             update,
+            update_detail,
             github,
         })
     }
@@ -3861,14 +4158,15 @@ impl WindowState {
             return false;
         }
 
-        if state == ElementState::Pressed
-            && button == MouseButton::Left
-            && layout.github.contains(x, y)
-        {
-            self.about_open = false;
-            self.about_hover = None;
-            open_url(APP_REPOSITORY);
-            self.window.request_redraw();
+        if state == ElementState::Pressed && button == MouseButton::Left {
+            if layout.github.contains(x, y) {
+                self.about_open = false;
+                self.about_hover = None;
+                open_url(APP_REPOSITORY);
+                self.window.request_redraw();
+            } else if layout.update.contains(x, y) {
+                self.handle_about_update_click();
+            }
         }
         true
     }
@@ -8739,6 +9037,7 @@ impl WindowState {
                     .send_event(UserEvent::SetFontSize(Config::default().font_size));
             }
             PaletteCommand::OpenSettings => self.open_settings(config),
+            PaletteCommand::CheckForUpdates => self.open_about_and_check_updates(),
             PaletteCommand::About => self.open_about(),
         }
     }
@@ -9681,8 +9980,10 @@ impl WindowState {
             self.window.request_redraw();
         }
         let about_hover = if self.about_open {
-            self.about_action_at(x, y)
-                .filter(|action| *action == AboutAction::Github)
+            self.about_action_at(x, y).filter(|action| match action {
+                AboutAction::Github => true,
+                AboutAction::Update => self.update_state.is_clickable(),
+            })
         } else {
             None
         };
@@ -13946,7 +14247,7 @@ impl WindowState {
     }
 
     fn build_about_popup(
-        &self,
+        &mut self,
         layout: AboutLayout,
         theme: &Theme,
         quads: &mut Vec<Quad>,
@@ -14028,6 +14329,27 @@ impl WindowState {
 
         let row_font = ui_font_size * 0.9;
         let line_height = row_font * 1.35;
+        let update_hovered =
+            self.about_hover == Some(AboutAction::Update) && self.update_state.is_clickable();
+        if update_hovered {
+            quads.push(Quad::rounded(
+                layout.update.x,
+                layout.update.y,
+                layout.update.width,
+                layout.update.height,
+                4.0 * scale,
+                to_linear(theme.sidebar_hover, 1.0),
+            ));
+        } else if matches!(self.update_state, UpdateUiState::Available { .. }) {
+            quads.push(Quad::rounded(
+                layout.update.x,
+                layout.update.y,
+                layout.update.width,
+                layout.update.height,
+                4.0 * scale,
+                to_linear(theme.accent, 0.14),
+            ));
+        }
         if self.about_hover == Some(AboutAction::Github) {
             quads.push(Quad::rounded(
                 layout.github.x,
@@ -14038,46 +14360,175 @@ impl WindowState {
                 to_linear(theme.sidebar_hover, 1.0),
             ));
         }
+
+        let (
+            update_left,
+            update_left_color,
+            update_left_bold,
+            update_right,
+            update_right_color,
+            update_right_bold,
+        ) = match &self.update_state {
+            UpdateUiState::Idle => (
+                "Check for updates".to_owned(),
+                if update_hovered {
+                    theme.sidebar_text
+                } else {
+                    theme.sidebar_text_dim
+                },
+                update_hovered,
+                "Check".to_owned(),
+                theme.accent,
+                update_hovered,
+            ),
+            UpdateUiState::Checking => (
+                "Checking GitHub…".to_owned(),
+                theme.sidebar_text_dim,
+                false,
+                "…".to_owned(),
+                theme.sidebar_text_dim,
+                false,
+            ),
+            UpdateUiState::UpToDate { .. } => (
+                "Up to date".to_owned(),
+                theme.ansi[2],
+                update_hovered,
+                "Check".to_owned(),
+                if update_hovered {
+                    theme.accent
+                } else {
+                    theme.sidebar_text_dim
+                },
+                update_hovered,
+            ),
+            UpdateUiState::Available { release, .. } => (
+                format!("Update v{} available", release.version),
+                theme.sidebar_text,
+                true,
+                if release.asset.is_some() {
+                    "Update".to_owned()
+                } else {
+                    "Open".to_owned()
+                },
+                theme.accent,
+                true,
+            ),
+            UpdateUiState::Installing { release, stage } => (
+                format!("Updating to v{}", release.version),
+                theme.sidebar_text,
+                false,
+                stage.label().to_owned(),
+                theme.accent,
+                true,
+            ),
+            UpdateUiState::OpenedInstaller { version, .. } => (
+                if version.is_empty() {
+                    "Update ready".to_owned()
+                } else {
+                    format!("v{version} ready")
+                },
+                theme.ansi[2],
+                update_hovered,
+                "Check".to_owned(),
+                if update_hovered {
+                    theme.accent
+                } else {
+                    theme.sidebar_text_dim
+                },
+                update_hovered,
+            ),
+            UpdateUiState::Failed { release, .. } => (
+                if release.is_some() {
+                    "Update failed".to_owned()
+                } else {
+                    "Check failed".to_owned()
+                },
+                theme.ansi[1],
+                update_hovered,
+                "Retry".to_owned(),
+                theme.accent,
+                true,
+            ),
+        };
+        let row_pad_x = 8.0 * scale;
+        let small_line_height = small_font * 1.35;
+        let update_right_w = self
+            .renderer
+            .measure_ui_text(&update_right, small_font, update_right_bold)
+            .ceil()
+            .min((layout.update.width * 0.45).max(1.0));
         labels.push(Label {
-            text: "Check for updates".into(),
-            x: layout.update.x + 6.0 * scale,
+            text: update_left,
+            x: layout.update.x + row_pad_x,
             y: layout.update.y + (layout.update.height - line_height) / 2.0,
-            width: (layout.update.width - 100.0 * scale).max(1.0),
+            width: (layout.update.width - row_pad_x * 2.0 - update_right_w - 10.0 * scale).max(1.0),
             font_size: row_font,
-            color: theme.sidebar_text_dim,
-            bold: false,
+            color: update_left_color,
+            bold: update_left_bold,
         });
         labels.push(Label {
-            text: "Coming soon".into(),
-            x: layout.update.right() - 88.0 * scale,
-            y: layout.update.y + (layout.update.height - line_height) / 2.0,
-            width: 82.0 * scale,
+            text: update_right,
+            x: layout.update.right() - row_pad_x - update_right_w,
+            y: layout.update.y + (layout.update.height - small_line_height) / 2.0,
+            width: (update_right_w + 4.0 * scale).max(1.0),
             font_size: small_font,
-            color: theme.sidebar_text_dim,
-            bold: false,
+            color: update_right_color,
+            bold: update_right_bold,
         });
 
+        if let Some(detail_rect) = layout.update_detail
+            && let Some(detail) = self.update_state.detail_line()
+        {
+            let detail_color = match self.update_state {
+                UpdateUiState::Failed { .. } => theme.ansi[1],
+                _ => theme.sidebar_text_dim,
+            };
+            let detail_text = if detail.chars().count() > 54 {
+                let mut s: String = detail.chars().take(53).collect();
+                s.push('…');
+                s
+            } else {
+                detail.to_owned()
+            };
+            labels.push(Label {
+                text: detail_text,
+                x: detail_rect.x,
+                y: detail_rect.y,
+                width: detail_rect.width,
+                font_size: small_font * 0.92,
+                color: detail_color,
+                bold: false,
+            });
+        }
+
+        let github_hovered = self.about_hover == Some(AboutAction::Github);
+        let github_right = "Open";
+        let github_right_w = self
+            .renderer
+            .measure_ui_text(github_right, small_font, github_hovered)
+            .ceil()
+            .min((layout.github.width * 0.4).max(1.0));
         labels.push(Label {
             text: "GitHub repository".into(),
-            x: layout.github.x + 6.0 * scale,
+            x: layout.github.x + row_pad_x,
             y: layout.github.y + (layout.github.height - line_height) / 2.0,
-            width: (layout.github.width - 60.0 * scale).max(1.0),
+            width: (layout.github.width - row_pad_x * 2.0 - github_right_w - 10.0 * scale).max(1.0),
             font_size: row_font,
-            color: if self.about_hover == Some(AboutAction::Github) {
+            color: if github_hovered {
                 theme.sidebar_text
             } else {
                 theme.sidebar_text_dim
             },
-            bold: self.about_hover == Some(AboutAction::Github),
+            bold: github_hovered,
         });
         labels.push(Label {
-            text: "Open".into(),
-            x: layout.github.right() - 40.0 * scale,
-            y: layout.github.y + (layout.github.height - line_height) / 2.0,
-            width: 34.0 * scale,
+            text: github_right.into(),
+            x: layout.github.right() - row_pad_x - github_right_w,
+            y: layout.github.y + (layout.github.height - small_line_height) / 2.0,
+            width: (github_right_w + 4.0 * scale).max(1.0),
             font_size: small_font,
             color: theme.accent,
-            bold: self.about_hover == Some(AboutAction::Github),
+            bold: github_hovered,
         });
     }
 }
