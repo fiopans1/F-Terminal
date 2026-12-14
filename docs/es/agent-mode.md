@@ -160,7 +160,9 @@ la campana, el título y la actividad del terminal.
 
 Pulsa `U` (o el selector **Subscriptions** en la cabecera de Agent Center, o
 ejecuta *Agent Subscriptions & Harness Usage* en la Paleta de Comandos) para
-inspeccionar el consumo de tus harnesses de agentes:
+inspeccionar el consumo de tus harnesses de agentes **sin configurar nada**:
+F-Terminal detecta automáticamente los agentes instalados y sus sesiones
+activas:
 
 - **Antigravity (`agy`)**: ejecuta `agy usage --json` y muestra en vivo las
   cuotas de 5 h y semanales por grupo de modelos (`Gemini`, `Claude & GPT`) con
@@ -170,17 +172,25 @@ inspeccionar el consumo de tus harnesses de agentes:
   usando la credencial activa pasada por stdin a `curl` (`-H @-`), y la combina
   con la analítica local de `opencode.db` (`session_message` v2 y `message` v1)
   para mostrar tokens, tasa de acierto de caché y modelos usados.
-- **Codex CLI**: lee `~/.codex/sessions/**/*.jsonl` y muestra las cuotas en vivo
-  de 5 h y 7 días (`used_percent` y cuenta atrás de reinicio) junto con tokens
-  por ventana sin doble conteo.
-- **Claude Code**: lee `~/.claude/projects/**/*.jsonl` deduplicado por
-  `message.id` (con fallback a `stats-cache.json`), calculando tokens de
-  entrada/salida, tasa de acierto de caché de prompt y modelos usados.
-- **Gemini CLI**: lee `~/.gemini/tmp/*/chats/session*.json` incluyendo tokens
-  cacheados y de razonamiento.
-- **Otros harnesses**: cualquier CLI instalado en `PATH` o declarado en
-  `[agents.subscriptions.<harness>]` aparece en la lista con su plan y coste
-  mensual configurado.
+- **Claude Code (`claude`)**: detecta tu plan y consulta en vivo las cuotas de
+  5 h y 7 días mediante tu sesión OAuth activa (con caché en memoria para evitar
+  límites de peticiones y token pasado únicamente por stdin a `curl`), además de
+  leer `~/.claude/projects/**/*.jsonl` deduplicado por `message.id` (con
+  fallback a `stats-cache.json`).
+- **Codex CLI (`codex`)**: consulta en vivo las cuotas de 5 h y 7 días usando la
+  sesión activa de `~/.codex/auth.json` (con fallback a `codex app-server`
+  `account/rateLimits/read` y a los snapshots locales de
+  `~/.codex/sessions/**/*.jsonl`) junto con tokens por ventana sin doble conteo.
+- **Gemini CLI (`gemini`)**: consulta en vivo los cubos de cuota de Code Assist
+  por familia (`Gemini Pro`, `Gemini Flash`, `Gemini Lite`) usando
+  `~/.gemini/oauth_creds.json` y lee `~/.gemini/tmp/*/chats/session*.json`
+  incluyendo tokens cacheados y de razonamiento.
+- **GitHub Copilot (`copilot`)**: cuando detecta Copilot CLI o su directorio de
+  configuración, consulta en vivo la cuota mensual de solicitudes premium y
+  chat usando la sesión autenticada.
+- **Otros harnesses**: cualquier CLI instalado en `PATH` (incluyendo gestores
+  como Homebrew, nvm, fnm, mise, bun o pnpm) o declarado opcionalmente en
+  `[agents.subscriptions.<harness>]` aparece automáticamente en la lista.
 
 El escaneo se ejecuta en segundo plano bajo demanda (solo al abrir esta vista o
 pulsar `R`) y en modo estrictamente de solo lectura.

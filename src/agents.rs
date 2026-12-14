@@ -122,19 +122,22 @@ pub fn discover_installed_agents(
     let mut seen_commands: HashSet<String> = HashSet::new();
 
     // Known coding agent CLIs to probe locally.
-    let catalog: [(&[&str], AgentKind); 12] = [
+    let catalog: [(&[&str], AgentKind); 15] = [
         (&["agy", "antigravity"], AgentKind::Antigravity),
         (&["claude"], AgentKind::ClaudeCode),
         (&["codex"], AgentKind::Codex),
         (&["opencode"], AgentKind::OpenCode),
         (&["junie"], AgentKind::Junie),
         (&["gemini"], AgentKind::Other("gemini".into())),
+        (&["copilot"], AgentKind::Other("copilot".into())),
         (&["cursor-agent"], AgentKind::Other("cursor-agent".into())),
         (&["aider"], AgentKind::Other("aider".into())),
         (&["goose"], AgentKind::Other("goose".into())),
         (&["qwen"], AgentKind::Other("qwen".into())),
         (&["crush"], AgentKind::Other("crush".into())),
         (&["amp"], AgentKind::Other("amp".into())),
+        (&["kiro-cli", "kiro"], AgentKind::Other("kiro".into())),
+        (&["droid"], AgentKind::Other("droid".into())),
     ];
 
     for (bins, kind) in catalog {
@@ -189,40 +192,103 @@ pub fn discover_installed_agents(
     found
 }
 
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, path: PathBuf) {
+    if !path.as_os_str().is_empty() && !dirs.contains(&path) {
+        dirs.push(path);
+    }
+}
+
 fn executable_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path_var));
+        for path in std::env::split_paths(&path_var) {
+            push_unique_dir(&mut dirs, path);
+        }
     }
     #[cfg(not(windows))]
     {
-        for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            let path = PathBuf::from(extra);
-            if !dirs.contains(&path) {
-                dirs.push(path);
-            }
+        for extra in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/Applications/Antigravity.app/Contents/Resources/app/bin",
+        ] {
+            push_unique_dir(&mut dirs, PathBuf::from(extra));
         }
         if let Some(home) = std::env::var_os("HOME") {
             let home = PathBuf::from(home);
             for rel in [
                 ".local/bin",
+                ".claude/local/bin",
                 ".opencode/bin",
+                ".antigravity/antigravity/bin",
+                ".bun/bin",
                 ".cargo/bin",
                 ".npm-global/bin",
                 ".volta/bin",
+                ".local/share/mise/shims",
+                ".asdf/shims",
+                ".local/share/pnpm",
+                "Library/pnpm",
+                ".yarn/bin",
+                ".local/share/fnm/aliases/default/bin",
+                "Library/Application Support/fnm/aliases/default/bin",
             ] {
-                let path = home.join(rel);
-                if !dirs.contains(&path) {
-                    dirs.push(path);
+                push_unique_dir(&mut dirs, home.join(rel));
+            }
+            // Pick up CLIs installed under nvm-managed Node versions even when
+            // F-Terminal is launched from Finder/Dock with a minimal GUI PATH.
+            let nvm_nodes = home.join(".nvm").join("versions").join("node");
+            if let Ok(entries) = fs::read_dir(&nvm_nodes) {
+                let mut versions: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path().join("bin"))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                versions.sort();
+                for bin_dir in versions.into_iter().rev().take(8) {
+                    push_unique_dir(&mut dirs, bin_dir);
                 }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            push_unique_dir(&mut dirs, PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            push_unique_dir(&mut dirs, local.join("pnpm"));
+            push_unique_dir(&mut dirs, local.join("Volta").join("bin"));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let home = PathBuf::from(home);
+            for rel in [
+                ".local\\bin",
+                ".claude\\local\\bin",
+                ".opencode\\bin",
+                ".bun\\bin",
+                ".cargo\\bin",
+                ".volta\\bin",
+            ] {
+                push_unique_dir(&mut dirs, home.join(rel));
             }
         }
     }
     dirs
 }
 
+/// Build an augmented `PATH` string including common user/package-manager bin
+/// directories so CLI probes with `#!/usr/bin/env node` shims succeed even when
+/// F-Terminal is launched from a GUI app launcher.
+pub(crate) fn augmented_path() -> Option<OsString> {
+    let dirs = executable_search_dirs();
+    std::env::join_paths(dirs).ok()
+}
+
 /// Resolve an executable path using `PATH` plus common user-local bin
-/// directories (`~/.local/bin`, `~/.opencode/bin`, Homebrew, etc.).
+/// directories (`~/.local/bin`, `~/.opencode/bin`, Homebrew, nvm, etc.).
 pub(crate) fn resolve_executable(name: &str) -> Option<PathBuf> {
     let dirs = executable_search_dirs();
     resolve_executable_in_dirs(name, &dirs)

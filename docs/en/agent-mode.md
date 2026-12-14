@@ -160,7 +160,8 @@ and terminal activity.
 
 Press `U` (or click **Subscriptions** in the Agent Center header, or run *Agent
 Subscriptions & Harness Usage* from the Command Palette) to monitor usage across
-your coding-agent harnesses:
+your coding-agent harnesses **with zero configuration** — F-Terminal
+automatically detects installed CLIs and queries their live subscription quotas:
 
 - **Antigravity (`agy`)**: runs `agy usage --json` to display live 5h and
   weekly quota meters per model group (`Gemini`, `Claude & GPT`) with reset
@@ -170,17 +171,25 @@ your coding-agent harnesses:
   active credential passed exclusively on `curl` stdin (`-H @-`), combined with
   local token/cache/model analytics from `opencode.db` (`session_message` v2 and
   `message` v1).
-- **Codex CLI**: reads `~/.codex/sessions/**/*.jsonl` and displays live 5h and
-  7d rate-limit percentages and reset countdowns alongside non-duplicated token
-  deltas.
-- **Claude Code**: reads `~/.claude/projects/**/*.jsonl` deduplicated by
-  `message.id` (falling back to `stats-cache.json`), reporting input/output
-  tokens, prompt cache hit ratio, and top models.
-- **Gemini CLI**: reads `~/.gemini/tmp/*/chats/session*.json`, including cached
-  and reasoning (`thoughts`) tokens.
-- **Other harnesses**: any installed CLI discovered in `PATH` or declared under
-  `[agents.subscriptions.<harness>]` appears with its configured plan and
-  monthly cost.
+- **Claude Code (`claude`)**: auto-detects your plan and queries live 5h and 7d
+  subscription quotas using your active OAuth session (in-memory cached for
+  rate-limit resilience, token passed strictly on `curl` stdin), alongside
+  `~/.claude/projects/**/*.jsonl` deduplicated by `message.id` (falling back to
+  `stats-cache.json`).
+- **Codex CLI (`codex`)**: queries live 5h and 7d rate limits using your active
+  `~/.codex/auth.json` session (falling back to `codex app-server`
+  `account/rateLimits/read` and offline `~/.codex/sessions/**/*.jsonl`
+  snapshots) alongside non-duplicated token deltas.
+- **Gemini CLI (`gemini`)**: queries live Code Assist quota buckets by model
+  family (`Gemini Pro`, `Gemini Flash`, `Gemini Lite`) via
+  `~/.gemini/oauth_creds.json` and reads `~/.gemini/tmp/*/chats/session*.json`,
+  including cached and reasoning (`thoughts`) tokens.
+- **GitHub Copilot (`copilot`)**: when Copilot CLI or its local config directory
+  is present, queries live monthly premium request and chat quotas from your
+  authenticated session.
+- **Other harnesses**: any installed CLI discovered in `PATH` (including
+  Homebrew, nvm, fnm, mise, bun, and pnpm directories) or optionally declared
+  under `[agents.subscriptions.<harness>]` appears automatically.
 
 Scanning runs on demand on a background thread (only when viewing Subscriptions
 or pressing `R`) and is strictly read-only.

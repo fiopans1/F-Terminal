@@ -3783,7 +3783,7 @@ impl AgentWindow {
                 labels,
                 layout.usage_list_rows,
                 "No harnesses detected",
-                "Install Claude Code, Codex, OpenCode, or Gemini CLI, or add [agents.subscriptions.<name>] to config.toml.",
+                "Install Antigravity, Claude Code, Codex, OpenCode, Gemini CLI, or GitHub Copilot — quotas are detected automatically.",
                 theme,
                 tokens,
             );
@@ -4047,7 +4047,7 @@ impl AgentWindow {
                     harness.source.label()
                 )
             } else if harness.installed {
-                "Installed locally · configure plan in config.toml".to_owned()
+                "Installed locally · no active quota/logs detected".to_owned()
             } else {
                 "Configured in config.toml".to_owned()
             };
@@ -4633,7 +4633,7 @@ impl AgentWindow {
                     .unwrap_or_else(|| "never".into());
                 (
                     format!(
-                        "U agents view · ↑↓/JK select · Enter launch · R rescan · [agents.subscriptions.<name>] in config.toml · updated {updated}"
+                        "U agents view · ↑↓/JK select · Enter launch · R rescan · auto-detected · updated {updated}"
                     ),
                     theme.sidebar_text_dim,
                 )

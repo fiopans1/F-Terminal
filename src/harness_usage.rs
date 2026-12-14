@@ -1,6 +1,6 @@
 //! Local coding-agent harness usage & subscription tracker.
 //!
-//! Combines official documented local data sources and CLI commands:
+//! Combines automatic zero-config live quota probes and local session analytics:
 //!
 //! * **Antigravity (`agy`)**: live 5h / weekly quota buckets per model group
 //!   via `agy usage --json` + recent session counts under
@@ -11,11 +11,21 @@
 //!   `curl` stdin `-H @-`) + local token/model analytics from `opencode.db`
 //!   (`session_message` v2 and `message` v1 via read-only `sqlite3`, falling
 //!   back to `storage/message/**/*.json` or `opencode stats --json`).
-//! * **Codex CLI**: `~/.codex/sessions/**/*.jsonl` live `rate_limits` and
-//!   non-duplicated token deltas.
-//! * **Claude Code**: `~/.claude/projects/**/*.jsonl` deduplicated by
-//!   `message.id` (falling back to `stats-cache.json`).
-//! * **Gemini CLI**: `~/.gemini/tmp/*/chats/session*.json`.
+//! * **Claude Code (`claude`)**: live 5h / weekly subscription quota via
+//!   `https://api.anthropic.com/api/oauth/usage` (using active Claude Code
+//!   OAuth credentials passed only on `curl` stdin `-H @-`, with in-memory
+//!   cache for rate-limit resilience) + plan detection + `~/.claude/projects`
+//!   JSONL deduplicated by `message.id` (falling back to `stats-cache.json`).
+//! * **Codex CLI (`codex`)**: live ChatGPT/Codex quota via
+//!   `https://chatgpt.com/backend-api/wham/usage` (from `~/.codex/auth.json`,
+//!   falling back to `codex app-server` `account/rateLimits/read` and local
+//!   `~/.codex/sessions/**/*.jsonl` `rate_limits`) + non-duplicated token deltas.
+//! * **Gemini CLI (`gemini`)**: live Code Assist quota buckets via
+//!   `loadCodeAssist` + `retrieveUserQuota` (from `~/.gemini/oauth_creds.json`)
+//!   + local `~/.gemini/tmp/*/chats/session*.json` analytics.
+//! * **GitHub Copilot (`copilot`)**: live monthly quota snapshots via
+//!   `https://api.github.com/copilot_internal/user` when Copilot CLI/config is
+//!   installed.
 //! * **Other installed or configured harnesses**: detected via `PATH` and
 //!   optional `[agents.subscriptions.<harness>]` entries in `config.toml`.
 //!
@@ -23,16 +33,18 @@
 //! Agent Center (`Subscriptions` view).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::agents::{AgentKind, discover_installed_agents, resolve_executable};
+use crate::agents::{AgentKind, augmented_path, discover_installed_agents, resolve_executable};
 use crate::config::{AgentsConfig, SubscriptionConfig, normalize_harness_key};
 
 pub const WINDOW_5H_SECS: u64 = 5 * 3_600;
@@ -345,39 +357,50 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
     let codex_dir = codex_data_dir();
     let opencode_dirs = opencode_data_dirs();
     let gemini_dir = gemini_data_dir();
+    let copilot_dirs = copilot_data_dirs();
     let agy_bin = resolve_executable("agy");
     let opencode_bin = resolve_executable("opencode");
+    let claude_bin = resolve_executable("claude");
+    let codex_bin = resolve_executable("codex");
+    let gemini_bin = resolve_executable("gemini");
+    let copilot_bin = resolve_executable("copilot");
+    let gh_bin = resolve_executable("gh");
     let agy_dir = antigravity_data_dir();
+
+    let probe_copilot = copilot_bin.is_some()
+        || !copilot_dirs.is_empty()
+        || config.subscriptions.contains_key("copilot");
 
     // Run independent harness scanners concurrently so CLI/HTTP probes overlap
     // with local DB/log reads and finish in ~2-3 s instead of sequentially.
-    let (agy_acc, opencode_acc, claude_acc, codex_acc, gemini_acc) = thread::scope(|scope| {
-        let agy_handle =
-            scope.spawn(|| scan_antigravity(agy_bin.as_deref(), agy_dir.as_deref(), now_secs));
-        let opencode_handle =
-            scope.spawn(|| scan_opencode(&opencode_dirs, opencode_bin.as_deref(), now_secs));
-        let claude_handle = scope.spawn(|| scan_claude_dirs(&claude_dirs, now_secs));
-        let codex_handle = scope.spawn(|| {
-            codex_dir
-                .as_deref()
-                .map(|dir| scan_codex_dir(dir, now_secs))
-                .unwrap_or_default()
-        });
-        let gemini_handle = scope.spawn(|| {
-            gemini_dir
-                .as_deref()
-                .map(|dir| scan_gemini_dir(dir, now_secs))
-                .unwrap_or_default()
-        });
+    let (agy_acc, opencode_acc, claude_acc, codex_acc, gemini_acc, copilot_acc) =
+        thread::scope(|scope| {
+            let agy_handle =
+                scope.spawn(|| scan_antigravity(agy_bin.as_deref(), agy_dir.as_deref(), now_secs));
+            let opencode_handle =
+                scope.spawn(|| scan_opencode(&opencode_dirs, opencode_bin.as_deref(), now_secs));
+            let claude_handle =
+                scope.spawn(|| scan_claude(&claude_dirs, claude_bin.as_deref(), now_secs));
+            let codex_handle =
+                scope.spawn(|| scan_codex(codex_dir.as_deref(), codex_bin.as_deref(), now_secs));
+            let gemini_handle = scope.spawn(|| scan_gemini(gemini_dir.as_deref(), now_secs));
+            let copilot_handle = scope.spawn(|| {
+                if probe_copilot {
+                    scan_copilot(&copilot_dirs, gh_bin.as_deref(), now_secs)
+                } else {
+                    ScanAccumulator::default()
+                }
+            });
 
-        (
-            agy_handle.join().unwrap_or_default(),
-            opencode_handle.join().unwrap_or_default(),
-            claude_handle.join().unwrap_or_default(),
-            codex_handle.join().unwrap_or_default(),
-            gemini_handle.join().unwrap_or_default(),
-        )
-    });
+            (
+                agy_handle.join().unwrap_or_default(),
+                opencode_handle.join().unwrap_or_default(),
+                claude_handle.join().unwrap_or_default(),
+                codex_handle.join().unwrap_or_default(),
+                gemini_handle.join().unwrap_or_default(),
+                copilot_handle.join().unwrap_or_default(),
+            )
+        });
 
     let mut harnesses = Vec::new();
     let mut handled_ids: HashSet<String> = HashSet::new();
@@ -428,10 +451,10 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
             "claude",
             "Claude Code",
             "C",
-            installed_ids.contains("claude") || !claude_dirs.is_empty(),
+            installed_ids.contains("claude") || claude_bin.is_some() || !claude_dirs.is_empty(),
             claude_acc,
             config.subscriptions.get("claude"),
-            Some("Reads ~/.claude/projects JSONL (deduplicated by message ID). Configure [agents.subscriptions.claude] to track 5h/7d quota %."),
+            Some("Auto-detects live Claude 5h/7d subscription quota when logged in + ~/.claude/projects JSONL."),
         ));
         handled_ids.insert("claude".to_owned());
     }
@@ -442,10 +465,10 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
             "codex",
             "Codex",
             "X",
-            installed_ids.contains("codex") || codex_dir.is_some(),
+            installed_ids.contains("codex") || codex_bin.is_some() || codex_dir.is_some(),
             codex_acc,
             config.subscriptions.get("codex"),
-            Some("Reads ~/.codex/sessions JSONL including live 5h/7d rate-limit snapshots."),
+            Some("Auto-detects live Codex 5h/7d rate limits + ~/.codex/sessions JSONL analytics."),
         ));
         handled_ids.insert("codex".to_owned());
     }
@@ -456,15 +479,34 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
             "gemini",
             "Gemini CLI",
             "G",
-            installed_ids.contains("gemini") || gemini_dir.is_some(),
+            installed_ids.contains("gemini") || gemini_bin.is_some() || gemini_dir.is_some(),
             gemini_acc,
             config.subscriptions.get("gemini"),
-            Some("Reads ~/.gemini/tmp/*/chats/session*.json local session logs."),
+            Some("Auto-detects live Gemini CLI quota buckets when logged in + ~/.gemini session logs."),
         ));
         handled_ids.insert("gemini".to_owned());
     }
 
-    // 6. Other installed CLIs (Junie, Cursor, Aider, Goose, etc.)
+    // 6. GitHub Copilot
+    if should_include(
+        "copilot",
+        &copilot_acc,
+        &installed_ids,
+        &config.subscriptions,
+    ) {
+        harnesses.push(build_harness(
+            "copilot",
+            "GitHub Copilot",
+            "P",
+            installed_ids.contains("copilot") || copilot_bin.is_some() || !copilot_dirs.is_empty(),
+            copilot_acc,
+            config.subscriptions.get("copilot"),
+            Some("Auto-detects live GitHub Copilot monthly quota when authenticated."),
+        ));
+        handled_ids.insert("copilot".to_owned());
+    }
+
+    // 7. Other installed CLIs (Junie, Cursor, Aider, Goose, etc.)
     for agent in &installed_agents {
         if !agent.installed {
             continue;
@@ -483,11 +525,11 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
             true,
             ScanAccumulator::default(),
             config.subscriptions.get(&id),
-            Some("Add [agents.subscriptions.<name>] in config.toml to track this harness's subscription plan."),
+            Some("Detected locally; this CLI does not expose a local quota API yet."),
         ));
     }
 
-    // 7. Any user-configured subscriptions not yet in the list
+    // 8. Any user-configured subscriptions not yet in the list
     let mut extra_keys: Vec<&String> = config.subscriptions.keys().collect();
     extra_keys.sort();
     for key in extra_keys {
@@ -652,6 +694,7 @@ fn display_name_for_key(key: &str, kind: Option<&AgentKind>) -> String {
         "opencode" => "OpenCode".to_owned(),
         "gemini" => "Gemini CLI".to_owned(),
         "antigravity" => "Antigravity".to_owned(),
+        "copilot" => "GitHub Copilot".to_owned(),
         "junie" => "Junie".to_owned(),
         "cursor-agent" | "cursor" => "Cursor Agent".to_owned(),
         "aider" => "Aider".to_owned(),
@@ -659,6 +702,8 @@ fn display_name_for_key(key: &str, kind: Option<&AgentKind>) -> String {
         "qwen" => "Qwen Code".to_owned(),
         "crush" => "Crush".to_owned(),
         "amp" => "Amp".to_owned(),
+        "kiro" => "Kiro".to_owned(),
+        "droid" => "Droid".to_owned(),
         _ => kind
             .map(AgentKind::label)
             .unwrap_or_else(|| capitalize_first(key)),
@@ -672,10 +717,13 @@ fn badge_for_key(key: &str, kind: Option<&AgentKind>) -> &'static str {
         "opencode" => "O",
         "gemini" => "G",
         "antigravity" => "A",
+        "copilot" => "P",
         "junie" => "J",
         "cursor-agent" | "cursor" => "K",
         "aider" => "D",
         "qwen" => "Q",
+        "kiro" => "I",
+        "droid" => "R",
         _ => kind.map(AgentKind::badge).unwrap_or("A"),
     }
 }
@@ -691,6 +739,46 @@ fn capitalize_first(s: &str) -> String {
 // ---------------------------------------------------------------------------
 // Timeout-bounded subprocess execution (never deadlocks stdout or leaks stdin)
 // ---------------------------------------------------------------------------
+
+fn probe_command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = crate::process::command(program);
+    if let Some(path) = augmented_path() {
+        cmd.env("PATH", path);
+    }
+    cmd
+}
+
+fn is_safe_header_value(value: &str) -> bool {
+    !value.is_empty() && !value.contains('\r') && !value.contains('\n')
+}
+
+/// Issue a read-only HTTPS GET via `curl`, passing all headers (including any
+/// Bearer token) exclusively on stdin (`-H @-`) so secrets never appear in argv.
+fn curl_get_with_headers(url: &str, headers: &str) -> Option<String> {
+    let mut cmd = probe_command("curl");
+    cmd.args(["-sS", "--fail", "--max-time", "6", "-H", "@-", url]);
+    run_command_with_timeout(cmd, Some(headers.as_bytes()), HTTP_PROBE_TIMEOUT)
+}
+
+/// Issue a read-only JSON POST via `curl`, passing auth headers exclusively on
+/// stdin (`-H @-`) so secrets never appear in argv.
+fn curl_post_json_with_headers(url: &str, headers: &str, body: &str) -> Option<String> {
+    let mut cmd = probe_command("curl");
+    cmd.args([
+        "-sS",
+        "--fail",
+        "--max-time",
+        "6",
+        "-X",
+        "POST",
+        "-H",
+        "@-",
+        "-d",
+        body,
+        url,
+    ]);
+    run_command_with_timeout(cmd, Some(headers.as_bytes()), HTTP_PROBE_TIMEOUT)
+}
 
 fn run_command_with_timeout(
     mut cmd: Command,
@@ -835,6 +923,34 @@ fn gemini_data_dir() -> Option<PathBuf> {
     p.is_dir().then_some(p)
 }
 
+fn copilot_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg).join("github-copilot");
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    if let Some(home) = home_dir() {
+        for rel in [".copilot", ".config/github-copilot"] {
+            let p = home.join(rel);
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    #[cfg(windows)]
+    for var in ["LOCALAPPDATA", "APPDATA"] {
+        if let Some(base) = std::env::var_os(var) {
+            let p = PathBuf::from(base).join("github-copilot");
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
 fn abbreviate_home(path: &Path) -> String {
     if let Some(home) = home_dir()
         && let Ok(rel) = path.strip_prefix(&home)
@@ -883,7 +999,7 @@ fn scan_antigravity(
     let Some(bin) = agy_bin else {
         return acc;
     };
-    let mut cmd = crate::process::command(bin);
+    let mut cmd = probe_command(bin);
     cmd.args(["usage", "--json"]);
     if let Some(stdout) = run_command_with_timeout(cmd, None, CLI_PROBE_TIMEOUT)
         && parse_antigravity_usage_json(&stdout, now_secs, &mut acc)
@@ -1062,7 +1178,7 @@ fn scan_opencode(dirs: &[PathBuf], opencode_bin: Option<&Path>, now_secs: u64) -
     if acc.window_30d.is_empty()
         && let Some(bin) = opencode_bin
     {
-        let mut cmd = crate::process::command(bin);
+        let mut cmd = probe_command(bin);
         cmd.args(["stats", "--json", "--days", "30", "--models", "--cost"]);
         if let Some(stdout) = run_command_with_timeout(cmd, None, CLI_PROBE_TIMEOUT)
             && parse_opencode_stats_json(&stdout, now_secs, &mut acc, &mut saw_opencode_go)
@@ -1141,7 +1257,7 @@ fn scan_opencode_sqlite(
     ];
 
     for sql in queries {
-        let mut cmd = crate::process::command("sqlite3");
+        let mut cmd = probe_command("sqlite3");
         cmd.arg("-readonly")
             .arg("-separator")
             .arg("\t")
@@ -1367,7 +1483,7 @@ fn resolve_opencode_token(
 ) -> Option<(String, Option<String>)> {
     // 1. Official `opencode auth export` (reads active v2 OAuth/account credential)
     if let Some(bin) = opencode_bin {
-        let mut cmd = crate::process::command(bin);
+        let mut cmd = probe_command(bin);
         cmd.args(["auth", "export"]);
         if let Some(stdout) = run_command_with_timeout(cmd, None, Duration::from_secs(4))
             && let Some(found) = parse_opencode_auth_export(&stdout)
@@ -1477,22 +1593,11 @@ fn parse_opencode_auth_export(raw: &str) -> Option<(String, Option<String>)> {
 /// Fetch live OpenCode Go subscription quota via `curl`, passing the Bearer
 /// header exclusively on stdin (`-H @-`) so the token never appears in argv.
 fn fetch_opencode_go_usage(token: &str, now_secs: u64) -> Option<Vec<QuotaWindow>> {
-    // Reject CR/LF in token so the header block cannot be injected.
-    if token.contains('\r') || token.contains('\n') {
+    if !is_safe_header_value(token) {
         return None;
     }
     let headers = format!("Authorization: Bearer {token}\nAccept: application/json\n");
-    let mut cmd = crate::process::command("curl");
-    cmd.args([
-        "-sS",
-        "--fail",
-        "--max-time",
-        "6",
-        "-H",
-        "@-",
-        "https://opencode.ai/inference/go/v1/usage",
-    ]);
-    let body = run_command_with_timeout(cmd, Some(headers.as_bytes()), HTTP_PROBE_TIMEOUT)?;
+    let body = curl_get_with_headers("https://opencode.ai/inference/go/v1/usage", &headers)?;
     parse_opencode_go_usage_json(&body, now_secs)
 }
 
@@ -1646,8 +1751,353 @@ fn walk_recent(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Claude Code scanner (~/.claude/projects/**/*.jsonl + stats-cache.json)
+// 3. Claude Code scanner (live OAuth quota + ~/.claude/projects/**/*.jsonl)
 // ---------------------------------------------------------------------------
+
+const CLAUDE_CACHE_FRESH_SECS: u64 = 90;
+const CLAUDE_CACHE_FALLBACK_SECS: u64 = 900;
+
+struct ClaudeLiveCache {
+    fetched_at: u64,
+    quotas: Vec<QuotaWindow>,
+}
+
+static CLAUDE_LIVE_CACHE: OnceLock<Mutex<Option<ClaudeLiveCache>>> = OnceLock::new();
+static CLAUDE_VERSION_CACHE: OnceLock<String> = OnceLock::new();
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ClaudeCredential {
+    access_token: Option<String>,
+    expires_at_secs: Option<u64>,
+    plan: Option<String>,
+}
+
+fn scan_claude(dirs: &[PathBuf], claude_bin: Option<&Path>, now_secs: u64) -> ScanAccumulator {
+    let mut acc = scan_claude_dirs(dirs, now_secs);
+    if claude_bin.is_none() && dirs.is_empty() {
+        return acc;
+    }
+
+    let cred = resolve_claude_credential(dirs);
+    if let Some(plan) = cred.as_ref().and_then(|c| c.plan.clone()) {
+        acc.live_plan = Some(plan);
+    }
+    if acc.live_plan.is_none()
+        && let Some(bin) = claude_bin
+        && let Some(plan) = probe_claude_auth_status(bin)
+    {
+        acc.live_plan = Some(plan);
+    }
+
+    let token_valid = cred
+        .as_ref()
+        .and_then(|c| c.expires_at_secs)
+        .is_none_or(|exp| exp > now_secs);
+    if token_valid
+        && let Some(token) = cred.as_ref().and_then(|c| c.access_token.as_deref())
+        && let Some(live_quotas) = fetch_claude_oauth_usage_cached(token, claude_bin, now_secs)
+    {
+        acc.live_quotas = live_quotas;
+        acc.source = Some(UsageSource::LiveRateLimits);
+        if acc.data_path.is_none() {
+            acc.data_path = Some("Claude OAuth usage".to_owned());
+        }
+        acc.note = Some(
+            "Live 5h/7d Claude subscription quota + local ~/.claude/projects analytics.".to_owned(),
+        );
+    }
+
+    acc
+}
+
+/// Resolve active Claude Code OAuth credentials (in-memory only, never logged).
+fn resolve_claude_credential(dirs: &[PathBuf]) -> Option<ClaudeCredential> {
+    for root in dirs {
+        let cred_file = root.join(".credentials.json");
+        if let Ok(text) = fs::read_to_string(&cred_file)
+            && let Some(parsed) = parse_claude_credentials_json(&text)
+        {
+            return Some(parsed);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = crate::process::command("/usr/bin/security");
+        cmd.args([
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials",
+            "-w",
+        ]);
+        if let Some(stdout) = run_command_with_timeout(cmd, None, Duration::from_secs(2))
+            && let Some(parsed) = parse_claude_credentials_json(&stdout)
+        {
+            return Some(parsed);
+        }
+    }
+
+    None
+}
+
+fn parse_claude_credentials_json(raw: &str) -> Option<ClaudeCredential> {
+    let root = serde_json::from_str::<Value>(raw.trim()).ok()?;
+    let oauth = root.get("claudeAiOauth").unwrap_or(&root);
+    let access_token = oauth
+        .get("accessToken")
+        .or_else(|| oauth.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let expires_at_secs = oauth
+        .get("expiresAt")
+        .or_else(|| oauth.get("expires_at"))
+        .and_then(parse_json_timestamp);
+    let sub_type = oauth
+        .get("subscriptionType")
+        .or_else(|| oauth.get("subscription_type"))
+        .and_then(Value::as_str);
+    let rate_tier = oauth
+        .get("rateLimitTier")
+        .or_else(|| oauth.get("rate_limit_tier"))
+        .and_then(Value::as_str);
+    let plan = format_claude_plan(sub_type, rate_tier);
+    if access_token.is_none() && plan.is_none() {
+        return None;
+    }
+    Some(ClaudeCredential {
+        access_token,
+        expires_at_secs,
+        plan,
+    })
+}
+
+fn format_claude_plan(sub_type: Option<&str>, rate_tier: Option<&str>) -> Option<String> {
+    if let Some(tier) = rate_tier {
+        let lower = tier.trim().to_ascii_lowercase();
+        if lower.contains("max_20x") || lower.contains("max-20x") {
+            return Some("Claude Max 20x".to_owned());
+        }
+        if lower.contains("max_5x") || lower.contains("max-5x") {
+            return Some("Claude Max 5x".to_owned());
+        }
+    }
+    let sub = sub_type?.trim();
+    if sub.is_empty() {
+        return None;
+    }
+    Some(match sub.to_ascii_lowercase().as_str() {
+        "max" => "Claude Max".to_owned(),
+        "pro" => "Claude Pro".to_owned(),
+        "team" => "Claude Team".to_owned(),
+        "enterprise" => "Claude Enterprise".to_owned(),
+        "free" => "Claude Free".to_owned(),
+        other => format!("Claude {}", capitalize_first(other)),
+    })
+}
+
+fn probe_claude_auth_status(claude_bin: &Path) -> Option<String> {
+    let mut cmd = probe_command(claude_bin);
+    cmd.args(["auth", "status", "--json"]);
+    let stdout = run_command_with_timeout(cmd, None, Duration::from_secs(3))?;
+    parse_claude_auth_status_json(&stdout)
+}
+
+fn parse_claude_auth_status_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let json_slice = trimmed
+        .find('{')
+        .map(|idx| &trimmed[idx..])
+        .unwrap_or(trimmed);
+    let root = serde_json::from_str::<Value>(json_slice).ok()?;
+    if root.get("loggedIn").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let sub_type = root.get("subscriptionType").and_then(Value::as_str);
+    let rate_tier = root.get("rateLimitTier").and_then(Value::as_str);
+    format_claude_plan(sub_type, rate_tier)
+}
+
+fn detect_claude_version(claude_bin: Option<&Path>) -> &'static str {
+    CLAUDE_VERSION_CACHE
+        .get_or_init(|| {
+            if let Some(bin) = claude_bin {
+                let mut cmd = probe_command(bin);
+                cmd.arg("--version");
+                if let Some(stdout) = run_command_with_timeout(cmd, None, Duration::from_secs(2))
+                    && let Some(ver) = extract_semver_token(&stdout)
+                {
+                    return ver;
+                }
+            }
+            "2.1.80".to_owned()
+        })
+        .as_str()
+}
+
+fn extract_semver_token(raw: &str) -> Option<String> {
+    for tok in raw.split_whitespace() {
+        let cleaned = tok.trim_start_matches('v').trim_end_matches([',', ';']);
+        let mut parts = cleaned.split('.');
+        let major = parts.next();
+        let minor = parts.next();
+        if major.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            && minor.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            && is_safe_header_value(cleaned)
+        {
+            return Some(cleaned.to_owned());
+        }
+    }
+    None
+}
+
+fn fetch_claude_oauth_usage_cached(
+    token: &str,
+    claude_bin: Option<&Path>,
+    now_secs: u64,
+) -> Option<Vec<QuotaWindow>> {
+    let lock = CLAUDE_LIVE_CACHE.get_or_init(|| Mutex::new(None));
+    let cached_snapshot = lock.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .map(|entry| (entry.fetched_at, entry.quotas.clone()))
+    });
+
+    if let Some((fetched_at, ref quotas)) = cached_snapshot
+        && now_secs.saturating_sub(fetched_at) < CLAUDE_CACHE_FRESH_SECS
+    {
+        return Some(refresh_cached_quotas(quotas, now_secs));
+    }
+
+    if let Some(fresh) = fetch_claude_oauth_usage(token, claude_bin, now_secs) {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(ClaudeLiveCache {
+                fetched_at: now_secs,
+                quotas: fresh.clone(),
+            });
+        }
+        return Some(fresh);
+    }
+
+    // Fall back to a recent cached snapshot on transient 429/network errors.
+    if let Some((fetched_at, quotas)) = cached_snapshot
+        && now_secs.saturating_sub(fetched_at) < CLAUDE_CACHE_FALLBACK_SECS
+    {
+        return Some(refresh_cached_quotas(&quotas, now_secs));
+    }
+    None
+}
+
+fn refresh_cached_quotas(quotas: &[QuotaWindow], now_secs: u64) -> Vec<QuotaWindow> {
+    quotas
+        .iter()
+        .map(|q| {
+            let mut next = q.clone();
+            if next.resets_at_unix.is_some_and(|ts| ts <= now_secs) {
+                next.used_percent = 0.0;
+                next.resets_at_unix = None;
+                next.detail = "Window reset".to_owned();
+            }
+            next
+        })
+        .collect()
+}
+
+fn fetch_claude_oauth_usage(
+    token: &str,
+    claude_bin: Option<&Path>,
+    now_secs: u64,
+) -> Option<Vec<QuotaWindow>> {
+    if !is_safe_header_value(token) {
+        return None;
+    }
+    let version = detect_claude_version(claude_bin);
+    let headers = format!(
+        "Authorization: Bearer {token}\n\
+         anthropic-beta: oauth-2025-04-20\n\
+         Accept: application/json\n\
+         User-Agent: claude-code/{version}\n"
+    );
+    let body = curl_get_with_headers("https://api.anthropic.com/api/oauth/usage", &headers)?;
+    parse_claude_oauth_usage_json(&body, now_secs)
+}
+
+fn parse_claude_oauth_usage_json(raw: &str, now_secs: u64) -> Option<Vec<QuotaWindow>> {
+    let root = serde_json::from_str::<Value>(raw).ok()?;
+    let mut quotas = Vec::new();
+
+    for (key, label) in [
+        ("five_hour", "5h session"),
+        ("seven_day", "7d weekly"),
+        ("seven_day_sonnet", "7d Sonnet"),
+        ("seven_day_opus", "7d Opus"),
+    ] {
+        let Some(obj) = root.get(key).filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(raw_pct) = obj
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        else {
+            continue;
+        };
+        let resets_at = obj
+            .get("resets_at")
+            .or_else(|| obj.get("resetsAt"))
+            .and_then(parse_json_timestamp);
+        let expired = resets_at.is_some_and(|ts| ts <= now_secs);
+        let used_percent = if expired {
+            0.0
+        } else {
+            raw_pct.clamp(0.0, 100.0) as f32
+        };
+        let rem_pct = (100.0 - used_percent).max(0.0);
+        let detail = if expired {
+            "Window reset".to_owned()
+        } else if rem_pct < 0.5 {
+            "0% remaining · limit reached".to_owned()
+        } else {
+            format!("{rem_pct:.0}% remaining")
+        };
+        quotas.push(QuotaWindow {
+            label: label.to_owned(),
+            used_percent,
+            resets_at_unix: (!expired).then_some(resets_at).flatten(),
+            detail,
+            live: true,
+        });
+    }
+
+    if let Some(extra) = root.get("extra_usage").filter(|v| v.is_object())
+        && extra.get("is_enabled").and_then(Value::as_bool) == Some(true)
+    {
+        let util = extra
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .or_else(|| {
+                let used = extra.get("used_credits").and_then(Value::as_f64)?;
+                let limit = extra.get("monthly_limit").and_then(Value::as_f64)?;
+                (used.is_finite() && limit.is_finite() && limit > 0.0)
+                    .then_some(used / limit * 100.0)
+            });
+        if let Some(pct) = util {
+            let used_percent = pct.clamp(0.0, 100.0) as f32;
+            let rem_pct = (100.0 - used_percent).max(0.0);
+            quotas.push(QuotaWindow {
+                label: "Extra usage".to_owned(),
+                used_percent,
+                resets_at_unix: None,
+                detail: format!("{rem_pct:.0}% remaining · extra usage"),
+                live: true,
+            });
+        }
+    }
+
+    (!quotas.is_empty()).then_some(quotas)
+}
 
 fn scan_claude_dirs(dirs: &[PathBuf], now_secs: u64) -> ScanAccumulator {
     let mut acc = ScanAccumulator::default();
@@ -1859,8 +2309,327 @@ fn parse_claude_stats_cache(path: &Path, now_secs: u64, acc: &mut ScanAccumulato
 }
 
 // ---------------------------------------------------------------------------
-// 4. Codex CLI scanner (~/.codex/sessions/**/*.jsonl)
+// 4. Codex CLI scanner (live wham/app-server quota + ~/.codex/sessions JSONL)
 // ---------------------------------------------------------------------------
+
+fn scan_codex(root: Option<&Path>, codex_bin: Option<&Path>, now_secs: u64) -> ScanAccumulator {
+    let mut acc = root
+        .map(|dir| scan_codex_dir(dir, now_secs))
+        .unwrap_or_default();
+
+    // 1. Live quota via ChatGPT/Codex usage endpoint using `~/.codex/auth.json`
+    //    (Bearer token passed strictly on curl stdin `-H @-`).
+    if let Some(dir) = root
+        && let Some((token, account_id)) = resolve_codex_auth(dir)
+        && let Some((plan, quotas)) =
+            fetch_codex_wham_usage(&token, account_id.as_deref(), now_secs)
+    {
+        acc.live_quotas = quotas;
+        if plan.is_some() {
+            acc.live_plan = plan;
+        }
+        acc.source = Some(UsageSource::LiveRateLimits);
+        if acc.data_path.is_none() {
+            acc.data_path = Some("Codex live usage".to_owned());
+        }
+        acc.note =
+            Some("Live 5h/7d Codex rate limits + local ~/.codex/sessions analytics.".to_owned());
+        return acc;
+    }
+
+    // 2. Fallback live probe via official `codex app-server` JSON-RPC
+    //    (`account/rateLimits/read`), which also handles OS-keychain creds and
+    //    automatic token refresh.
+    if root.is_some()
+        && let Some(bin) = codex_bin
+        && let Some((plan, quotas)) = fetch_codex_app_server_usage(bin, now_secs)
+    {
+        acc.live_quotas = quotas;
+        if plan.is_some() {
+            acc.live_plan = plan;
+        }
+        acc.source = Some(UsageSource::LiveRateLimits);
+        if acc.data_path.is_none() {
+            acc.data_path = Some("codex app-server".to_owned());
+        }
+        acc.note =
+            Some("Live 5h/7d Codex rate limits via codex app-server + local analytics.".to_owned());
+    }
+
+    acc
+}
+
+fn resolve_codex_auth(root: &Path) -> Option<(String, Option<String>)> {
+    let text = fs::read_to_string(root.join("auth.json")).ok()?;
+    parse_codex_auth_json(&text)
+}
+
+fn parse_codex_auth_json(raw: &str) -> Option<(String, Option<String>)> {
+    let root = serde_json::from_str::<Value>(raw).ok()?;
+    if let Some(mode) = root.get("auth_mode").and_then(Value::as_str)
+        && (mode.eq_ignore_ascii_case("apikey") || mode.eq_ignore_ascii_case("api_key"))
+    {
+        return None;
+    }
+    let tokens = root.get("tokens").unwrap_or(&root);
+    let access = tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let account_id = tokens
+        .get("account_id")
+        .or_else(|| root.get("account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some((access, account_id))
+}
+
+fn fetch_codex_wham_usage(
+    token: &str,
+    account_id: Option<&str>,
+    now_secs: u64,
+) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+    if !is_safe_header_value(token) {
+        return None;
+    }
+    let mut headers = format!("Authorization: Bearer {token}\nAccept: application/json\n");
+    if let Some(acct) = account_id
+        && is_safe_header_value(acct)
+    {
+        headers.push_str(&format!("ChatGPT-Account-Id: {acct}\n"));
+    }
+    let body = curl_get_with_headers("https://chatgpt.com/backend-api/wham/usage", &headers)?;
+    parse_codex_wham_usage_json(&body, now_secs)
+}
+
+fn parse_codex_wham_usage_json(
+    raw: &str,
+    now_secs: u64,
+) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+    let root = serde_json::from_str::<Value>(raw).ok()?;
+    let plan = root
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(format_codex_plan);
+    let mut quotas = Vec::new();
+
+    if let Some(rl) = root.get("rate_limit").filter(|v| v.is_object()) {
+        if let Some(w) = rl
+            .get("primary_window")
+            .and_then(|w| parse_codex_wham_window(w, "5h session", now_secs))
+        {
+            quotas.push(w);
+        }
+        if let Some(w) = rl
+            .get("secondary_window")
+            .and_then(|w| parse_codex_wham_window(w, "7d weekly", now_secs))
+        {
+            quotas.push(w);
+        }
+    }
+
+    if let Some(additional) = root.get("additional_rate_limits").and_then(Value::as_array) {
+        for item in additional {
+            let prefix = item
+                .get("title")
+                .or_else(|| item.get("limit_name"))
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Extra");
+            let container = item
+                .get("rate_limit")
+                .filter(|v| v.is_object())
+                .unwrap_or(item);
+            if let Some(mut w) = container
+                .get("primary_window")
+                .and_then(|w| parse_codex_wham_window(w, prefix, now_secs))
+            {
+                w.label = prefix.to_owned();
+                quotas.push(w);
+            }
+        }
+    }
+
+    if let Some(cr) = root.get("code_review_rate_limit").filter(|v| v.is_object())
+        && let Some(mut w) = cr
+            .get("primary_window")
+            .and_then(|w| parse_codex_wham_window(w, "Code Review", now_secs))
+    {
+        w.label = "Code Review".to_owned();
+        quotas.push(w);
+    }
+
+    (!quotas.is_empty()).then_some((plan, quotas))
+}
+
+fn parse_codex_wham_window(
+    window: &Value,
+    default_label: &str,
+    now_secs: u64,
+) -> Option<QuotaWindow> {
+    let raw_pct = window
+        .get("used_percent")
+        .or_else(|| window.get("usedPercent"))
+        .and_then(Value::as_f64)?;
+    if !raw_pct.is_finite() {
+        return None;
+    }
+    let resets_at = window
+        .get("reset_at")
+        .or_else(|| window.get("resets_at"))
+        .or_else(|| window.get("resetsAt"))
+        .and_then(parse_json_timestamp)
+        .or_else(|| {
+            window
+                .get("reset_after_seconds")
+                .and_then(Value::as_u64)
+                .map(|sec| now_secs.saturating_add(sec))
+        });
+    let label = window
+        .get("limit_window_seconds")
+        .and_then(Value::as_u64)
+        .map(|sec| format_window_minutes(sec / 60))
+        .or_else(|| {
+            window
+                .get("window_minutes")
+                .or_else(|| window.get("windowDurationMins"))
+                .and_then(Value::as_u64)
+                .map(format_window_minutes)
+        })
+        .unwrap_or_else(|| default_label.to_owned());
+
+    let expired = resets_at.is_some_and(|r| r <= now_secs);
+    let used_percent = if expired {
+        0.0
+    } else {
+        raw_pct.clamp(0.0, 100.0) as f32
+    };
+    let rem_pct = (100.0 - used_percent).max(0.0);
+    let detail = if expired {
+        "Window reset".to_owned()
+    } else if rem_pct < 0.5 {
+        "0% remaining · limit reached".to_owned()
+    } else {
+        format!("{rem_pct:.0}% remaining")
+    };
+    Some(QuotaWindow {
+        label,
+        used_percent,
+        resets_at_unix: (!expired).then_some(resets_at).flatten(),
+        detail,
+        live: true,
+    })
+}
+
+fn fetch_codex_app_server_usage(
+    codex_bin: &Path,
+    now_secs: u64,
+) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+    let line = run_codex_app_server_rate_limits(codex_bin, Duration::from_secs(5))?;
+    parse_codex_app_server_rate_limits(&line, now_secs)
+}
+
+fn run_codex_app_server_rate_limits(codex_bin: &Path, timeout: Duration) -> Option<String> {
+    let mut cmd = probe_command(codex_bin);
+    cmd.arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"f-terminal\",\"version\":\"0.1.0\"}}}\n";
+    let result = (|| -> Option<String> {
+        stdin.write_all(init_req.as_bytes()).ok()?;
+        stdin.flush().ok()?;
+
+        // Wait for initialize response (id == 1)
+        loop {
+            let rem = deadline.checked_duration_since(Instant::now())?;
+            let line = rx.recv_timeout(rem).ok()?;
+            if let Ok(val) = serde_json::from_str::<Value>(&line)
+                && val.get("id").and_then(Value::as_u64) == Some(1)
+            {
+                if val.get("error").is_some() {
+                    return None;
+                }
+                break;
+            }
+        }
+
+        let follow_up = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n";
+        stdin.write_all(follow_up.as_bytes()).ok()?;
+        stdin.flush().ok()?;
+
+        // Wait for rateLimits response (id == 2)
+        loop {
+            let rem = deadline.checked_duration_since(Instant::now())?;
+            let line = rx.recv_timeout(rem).ok()?;
+            if let Ok(val) = serde_json::from_str::<Value>(&line)
+                && val.get("id").and_then(Value::as_u64) == Some(2)
+            {
+                return val.get("error").is_none().then_some(line);
+            }
+        }
+    })();
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+fn parse_codex_app_server_rate_limits(
+    raw: &str,
+    now_secs: u64,
+) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+    let root = serde_json::from_str::<Value>(raw).ok()?;
+    let rl = root
+        .pointer("/result/rateLimits")
+        .or_else(|| root.get("rateLimits"))
+        .or_else(|| root.get("result"))
+        .filter(|v| v.is_object())?;
+    let plan = rl
+        .get("planType")
+        .or_else(|| rl.get("plan_type"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(format_codex_plan);
+    let mut quotas = Vec::new();
+    if let Some(w) = rl
+        .get("primary")
+        .and_then(|w| parse_codex_wham_window(w, "5h session", now_secs))
+    {
+        quotas.push(w);
+    }
+    if let Some(w) = rl
+        .get("secondary")
+        .and_then(|w| parse_codex_wham_window(w, "7d weekly", now_secs))
+    {
+        quotas.push(w);
+    }
+    (!quotas.is_empty()).then_some((plan, quotas))
+}
 
 fn scan_codex_dir(root: &Path, now_secs: u64) -> ScanAccumulator {
     let mut acc = ScanAccumulator::default();
@@ -2139,8 +2908,259 @@ fn format_codex_plan(raw: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Gemini CLI scanner (~/.gemini/tmp/*/chats/session*.json)
+// 5. Gemini CLI scanner (live Code Assist quota + ~/.gemini session JSONs)
 // ---------------------------------------------------------------------------
+
+fn scan_gemini(root: Option<&Path>, now_secs: u64) -> ScanAccumulator {
+    let mut acc = root
+        .map(|dir| scan_gemini_dir(dir, now_secs))
+        .unwrap_or_default();
+
+    if let Some(dir) = root
+        && let Some(token) = resolve_gemini_oauth_token(dir, now_secs)
+    {
+        let (project, tier_plan) = fetch_gemini_code_assist_info(&token);
+        if tier_plan.is_some() {
+            acc.live_plan = tier_plan;
+        }
+        if let Some(quotas) = fetch_gemini_quota(&token, project.as_deref(), now_secs) {
+            acc.live_quotas = quotas;
+            acc.source = Some(UsageSource::LiveRateLimits);
+            if acc.data_path.is_none() {
+                acc.data_path = Some("Gemini Code Assist quota".to_owned());
+            }
+            acc.note =
+                Some("Live Gemini CLI quota buckets + local ~/.gemini session logs.".to_owned());
+        }
+    }
+
+    acc
+}
+
+fn resolve_gemini_oauth_token(root: &Path, now_secs: u64) -> Option<String> {
+    let text = fs::read_to_string(root.join("oauth_creds.json")).ok()?;
+    parse_gemini_oauth_creds_json(&text, now_secs)
+}
+
+fn parse_gemini_oauth_creds_json(raw: &str, now_secs: u64) -> Option<String> {
+    let root = serde_json::from_str::<Value>(raw).ok()?;
+    let token = root
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if let Some(exp) = root.get("expiry_date").and_then(parse_json_timestamp)
+        && exp <= now_secs.saturating_add(30)
+    {
+        return None;
+    }
+    Some(token.to_owned())
+}
+
+fn fetch_gemini_code_assist_info(token: &str) -> (Option<String>, Option<String>) {
+    if !is_safe_header_value(token) {
+        return (None, None);
+    }
+    let headers = format!(
+        "Authorization: Bearer {token}\n\
+         Content-Type: application/json\n\
+         Accept: application/json\n"
+    );
+    let body = r#"{"metadata":{"ideType":"GEMINI_CLI","pluginType":"GEMINI"}}"#;
+    let Some(resp) = curl_post_json_with_headers(
+        "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+        &headers,
+        body,
+    ) else {
+        return (None, None);
+    };
+    parse_gemini_load_code_assist_json(&resp)
+}
+
+fn parse_gemini_load_code_assist_json(raw: &str) -> (Option<String>, Option<String>) {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return (None, None);
+    };
+    let project = root
+        .get("cloudaicompanionProject")
+        .and_then(|v| v.as_str().or_else(|| v.get("id").and_then(Value::as_str)))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let tier = root
+        .get("paidTier")
+        .or_else(|| root.get("currentTier"))
+        .and_then(|t| {
+            let name = t.get("name").and_then(Value::as_str);
+            let id = t.get("id").and_then(Value::as_str);
+            format_gemini_tier(name, id)
+        });
+    (project, tier)
+}
+
+fn format_gemini_tier(name: Option<&str>, id: Option<&str>) -> Option<String> {
+    if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(n.to_owned());
+    }
+    let id = id?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(match id.to_ascii_lowercase().as_str() {
+        "free-tier" => "Gemini Free".to_owned(),
+        "standard-tier" => "Gemini Code Assist".to_owned(),
+        "legacy-tier" => "Gemini CLI".to_owned(),
+        other => capitalize_first(other),
+    })
+}
+
+fn fetch_gemini_quota(
+    token: &str,
+    project: Option<&str>,
+    now_secs: u64,
+) -> Option<Vec<QuotaWindow>> {
+    if !is_safe_header_value(token) {
+        return None;
+    }
+    let headers = format!(
+        "Authorization: Bearer {token}\n\
+         Content-Type: application/json\n\
+         Accept: application/json\n"
+    );
+    let payload = match project {
+        Some(p) => serde_json::json!({ "project": p }).to_string(),
+        None => "{}".to_owned(),
+    };
+    let body = curl_post_json_with_headers(
+        "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
+        &headers,
+        &payload,
+    )?;
+    parse_gemini_quota_json(&body, now_secs)
+}
+
+fn parse_gemini_quota_json(raw: &str, now_secs: u64) -> Option<Vec<QuotaWindow>> {
+    let root = serde_json::from_str::<Value>(raw).ok()?;
+    let mut raw_entries: Vec<(String, f64, Option<u64>)> = Vec::new();
+
+    if let Some(buckets) = root.get("buckets").and_then(Value::as_array) {
+        for bucket in buckets {
+            let Some(rem) = bucket
+                .get("remainingFraction")
+                .or_else(|| bucket.get("remaining_fraction"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+            else {
+                continue;
+            };
+            let model_id = bucket
+                .get("modelId")
+                .or_else(|| bucket.get("model_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("gemini");
+            let reset = bucket
+                .get("resetTime")
+                .or_else(|| bucket.get("reset_time"))
+                .and_then(parse_json_timestamp);
+            raw_entries.push((gemini_model_family_label(model_id), rem, reset));
+        }
+    } else if let Some(groups) = root
+        .pointer("/data/quotas")
+        .or_else(|| root.get("quotas"))
+        .and_then(Value::as_array)
+    {
+        for group in groups {
+            let model_id = group
+                .get("modelId")
+                .and_then(Value::as_str)
+                .unwrap_or("gemini");
+            let family = gemini_model_family_label(model_id);
+            if let Some(buckets) = group.get("buckets").and_then(Value::as_array) {
+                for bucket in buckets {
+                    let Some(rem) = bucket
+                        .get("remainingFraction")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                    else {
+                        continue;
+                    };
+                    let reset = bucket.get("resetTime").and_then(parse_json_timestamp);
+                    raw_entries.push((family.clone(), rem, reset));
+                }
+            }
+        }
+    }
+
+    if raw_entries.is_empty() {
+        return None;
+    }
+
+    // Aggregate per model family by taking the tightest (lowest remaining) bucket
+    // so multiple preview model revisions collapse into crisp Pro / Flash / Lite bars.
+    let mut by_family: Vec<(String, f64, Option<u64>)> = Vec::new();
+    for (family, rem, reset) in raw_entries {
+        let clamped = rem.clamp(0.0, 1.0);
+        if let Some(existing) = by_family.iter_mut().find(|(f, _, _)| *f == family) {
+            if clamped < existing.1 {
+                existing.1 = clamped;
+                existing.2 = reset;
+            }
+        } else {
+            by_family.push((family, clamped, reset));
+        }
+    }
+
+    by_family.sort_by_key(|(label, _, _)| match label.as_str() {
+        "Gemini Pro" => 0u8,
+        "Gemini Flash" => 1u8,
+        "Gemini Lite" => 2u8,
+        _ => 3u8,
+    });
+
+    let quotas: Vec<QuotaWindow> = by_family
+        .into_iter()
+        .map(|(label, rem, resets_at)| {
+            let expired = resets_at.is_some_and(|ts| ts <= now_secs);
+            let used_percent = if expired {
+                0.0
+            } else {
+                ((1.0 - rem) * 100.0) as f32
+            };
+            let rem_pct = (100.0 - used_percent).max(0.0);
+            let detail = if expired {
+                "Window reset".to_owned()
+            } else if rem_pct < 0.5 {
+                "0% remaining · limit reached".to_owned()
+            } else {
+                format!("{rem_pct:.0}% remaining")
+            };
+            QuotaWindow {
+                label,
+                used_percent,
+                resets_at_unix: (!expired).then_some(resets_at).flatten(),
+                detail,
+                live: true,
+            }
+        })
+        .collect();
+
+    (!quotas.is_empty()).then_some(quotas)
+}
+
+fn gemini_model_family_label(model_id: &str) -> String {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.contains("lite") {
+        "Gemini Lite".to_owned()
+    } else if lower.contains("flash") {
+        "Gemini Flash".to_owned()
+    } else if lower.contains("pro") {
+        "Gemini Pro".to_owned()
+    } else if lower.starts_with("gemini") {
+        "Gemini".to_owned()
+    } else {
+        capitalize_first(model_id.trim())
+    }
+}
 
 fn scan_gemini_dir(root: &Path, now_secs: u64) -> ScanAccumulator {
     let mut acc = ScanAccumulator::default();
@@ -2235,6 +3255,187 @@ fn scan_gemini_session(
         had_events = true;
     }
     had_events
+}
+
+// ---------------------------------------------------------------------------
+// 6. GitHub Copilot scanner (live monthly quota snapshots)
+// ---------------------------------------------------------------------------
+
+fn scan_copilot(dirs: &[PathBuf], gh_bin: Option<&Path>, now_secs: u64) -> ScanAccumulator {
+    let mut acc = ScanAccumulator::default();
+    let Some(token) = resolve_copilot_token(dirs, gh_bin) else {
+        return acc;
+    };
+    if let Some((plan, quotas)) = fetch_copilot_usage(&token, now_secs) {
+        acc.live_plan = plan;
+        acc.live_quotas = quotas;
+        acc.source = Some(UsageSource::LiveRateLimits);
+        acc.data_path = Some("GitHub Copilot API".to_owned());
+        acc.note = Some("Live GitHub Copilot monthly quota from authenticated session.".to_owned());
+    }
+    acc
+}
+
+/// Resolve active GitHub Copilot OAuth token (in-memory only, never logged).
+fn resolve_copilot_token(dirs: &[PathBuf], gh_bin: Option<&Path>) -> Option<String> {
+    for root in dirs {
+        for name in ["apps.json", "hosts.json"] {
+            let path = root.join(name);
+            if let Ok(text) = fs::read_to_string(&path)
+                && let Some(token) = parse_copilot_hosts_json(&text)
+            {
+                return Some(token);
+            }
+        }
+    }
+
+    if let Some(gh) = gh_bin {
+        let mut cmd = probe_command(gh);
+        cmd.args(["auth", "token"]);
+        if let Some(stdout) = run_command_with_timeout(cmd, None, Duration::from_secs(3)) {
+            let trimmed = stdout.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_copilot_hosts_json(raw: &str) -> Option<String> {
+    let root = serde_json::from_str::<Value>(raw).ok()?;
+    let map = root.as_object()?;
+    let mut fallback: Option<String> = None;
+    for (host, entry) in map {
+        let tok = entry
+            .get("oauth_token")
+            .or_else(|| entry.get("token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(tok) = tok {
+            if host.to_ascii_lowercase().starts_with("github.com") {
+                return Some(tok.to_owned());
+            }
+            if fallback.is_none() {
+                fallback = Some(tok.to_owned());
+            }
+        }
+    }
+    fallback
+}
+
+fn fetch_copilot_usage(token: &str, now_secs: u64) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+    if !is_safe_header_value(token) {
+        return None;
+    }
+    let headers = format!(
+        "Authorization: Bearer {token}\n\
+         Accept: application/json\n\
+         X-GitHub-Api-Version: 2025-04-01\n\
+         Editor-Version: vscode/1.100.0\n\
+         Editor-Plugin-Version: copilot-chat/0.26.0\n\
+         User-Agent: GitHubCopilotChat/0.26.0\n"
+    );
+    let body = curl_get_with_headers("https://api.github.com/copilot_internal/user", &headers)?;
+    parse_copilot_usage_json(&body, now_secs)
+}
+
+fn parse_copilot_usage_json(
+    raw: &str,
+    now_secs: u64,
+) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+    let root = serde_json::from_str::<Value>(raw).ok()?;
+    let plan = root
+        .get("copilot_plan")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(format_copilot_plan);
+    let reset_ts = root
+        .get("quota_reset_date_utc")
+        .or_else(|| root.get("quota_reset_date"))
+        .and_then(parse_json_timestamp);
+    let expired = reset_ts.is_some_and(|ts| ts <= now_secs);
+
+    let snapshots = root.get("quota_snapshots").and_then(Value::as_object)?;
+    let mut quotas = Vec::new();
+    let mut saw_unlimited = false;
+
+    for (key, label) in [
+        ("premium_interactions", "Premium requests"),
+        ("chat", "Chat"),
+        ("completions", "Completions"),
+    ] {
+        let Some(snap) = snapshots.get(key).filter(|v| v.is_object()) else {
+            continue;
+        };
+        if snap.get("unlimited").and_then(Value::as_bool) == Some(true) {
+            saw_unlimited = true;
+            continue;
+        }
+        let entitlement = json_u64(snap, "entitlement");
+        let remaining = json_u64(snap, "remaining");
+        let percent_remaining = snap
+            .get("percent_remaining")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .or_else(|| {
+                (entitlement > 0)
+                    .then_some(remaining.min(entitlement) as f64 / entitlement as f64 * 100.0)
+            });
+        let Some(rem_pct_raw) = percent_remaining else {
+            continue;
+        };
+        // Skip empty 0/0 snapshots that indicate an unallocated tier bucket.
+        if entitlement == 0 && remaining == 0 && rem_pct_raw >= 99.9 {
+            continue;
+        }
+        let used_percent = if expired {
+            0.0
+        } else {
+            (100.0 - rem_pct_raw.clamp(0.0, 100.0)) as f32
+        };
+        let rem_pct = (100.0 - used_percent).max(0.0);
+        let detail = if expired {
+            "Quota reset".to_owned()
+        } else if entitlement > 0 {
+            format!("{remaining}/{entitlement} left ({rem_pct:.0}%)")
+        } else if rem_pct < 0.5 {
+            "0% remaining · limit reached".to_owned()
+        } else {
+            format!("{rem_pct:.0}% remaining")
+        };
+        quotas.push(QuotaWindow {
+            label: label.to_owned(),
+            used_percent,
+            resets_at_unix: (!expired).then_some(reset_ts).flatten(),
+            detail,
+            live: true,
+        });
+    }
+
+    if quotas.is_empty() && saw_unlimited {
+        quotas.push(QuotaWindow {
+            label: "Monthly quota".to_owned(),
+            used_percent: 0.0,
+            resets_at_unix: (!expired).then_some(reset_ts).flatten(),
+            detail: "Unlimited on current plan".to_owned(),
+            live: true,
+        });
+    }
+
+    (!quotas.is_empty()).then_some((plan, quotas))
+}
+
+fn format_copilot_plan(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "individual" | "pro" => "Copilot Pro".to_owned(),
+        "individual_pro" | "pro_plus" => "Copilot Pro+".to_owned(),
+        "business" => "Copilot Business".to_owned(),
+        "enterprise" => "Copilot Enterprise".to_owned(),
+        "free" => "Copilot Free".to_owned(),
+        other => format!("Copilot {}", capitalize_first(other)),
+    }
 }
 
 // ---------------------------------------------------------------------------

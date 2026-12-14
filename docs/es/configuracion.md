@@ -221,10 +221,11 @@ y reinicia F-Terminal.
 ## Suscripciones y cuotas de harnesses (`[agents.subscriptions.*]`)
 
 En **Agent Center** (`Cmd+Shift+A` / `Ctrl+Shift+A`, tecla `U`), la vista
-**Subscriptions** lee automáticamente los registros locales de Claude Code,
-Codex CLI (incluyendo sus límites de tasa en vivo de 5 h y 7 d), OpenCode y
-Gemini CLI. Opcionalmente puedes declarar tu plan mensual y presupuestos de
-tokens o gasto para cualquier harness:
+**Subscriptions** detecta automáticamente los agentes instalados y consulta sus
+cuotas en vivo y registros locales sin necesidad de configuración previa
+(Antigravity, OpenCode Go, Claude Code, Codex CLI, Gemini CLI y GitHub Copilot).
+Opcionalmente puedes sobreescribir el nombre del plan, indicar el coste mensual
+o definir presupuestos personalizados para cualquier harness:
 
 ```toml
 [agents.subscriptions.claude]

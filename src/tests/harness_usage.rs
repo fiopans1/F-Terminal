@@ -409,3 +409,232 @@ fn formats_tokens_and_reset_countdowns() {
     assert_eq!(format_reset_countdown(9_040, 1_000), "2h 14m");
     assert_eq!(format_reset_countdown(271_000, 1_000), "3d 3h");
 }
+
+#[test]
+fn parses_claude_credentials_auth_status_and_oauth_usage() {
+    let creds = r#"{
+        "claudeAiOauth": {
+            "accessToken": "sk-ant-oat01-secret",
+            "expiresAt": 1796600000000,
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_5x"
+        }
+    }"#;
+    let parsed = parse_claude_credentials_json(creds).expect("parsed claude credentials");
+    assert_eq!(parsed.access_token.as_deref(), Some("sk-ant-oat01-secret"));
+    assert_eq!(parsed.expires_at_secs, Some(1_796_600_000));
+    assert_eq!(parsed.plan.as_deref(), Some("Claude Max 5x"));
+
+    assert_eq!(
+        format_claude_plan(Some("max"), Some("default_claude_max_20x")).as_deref(),
+        Some("Claude Max 20x")
+    );
+    assert_eq!(
+        format_claude_plan(Some("pro"), None).as_deref(),
+        Some("Claude Pro")
+    );
+
+    let auth_status = r#"{"loggedIn": true, "subscriptionType": "pro", "authMethod": "claude.ai"}"#;
+    assert_eq!(
+        parse_claude_auth_status_json(auth_status).as_deref(),
+        Some("Claude Pro")
+    );
+    assert_eq!(
+        parse_claude_auth_status_json(r#"{"loggedIn": false, "subscriptionType": "pro"}"#),
+        None
+    );
+
+    let now = parse_timestamp_secs("2026-12-06T00:00:00Z").unwrap();
+    let usage = r#"{
+        "five_hour": {"utilization": 33.0, "resets_at": "2026-12-06T04:00:00Z"},
+        "seven_day": {"utilization": 13.5, "resets_at": "2026-12-12T00:00:00Z"},
+        "seven_day_sonnet": {"utilization": 4.0, "resets_at": "2026-12-12T00:00:00Z"},
+        "seven_day_opus": null,
+        "extra_usage": {"is_enabled": true, "utilization": 25.0, "used_credits": 1250, "monthly_limit": 5000}
+    }"#;
+    let quotas = parse_claude_oauth_usage_json(usage, now).expect("parsed claude oauth usage");
+    assert_eq!(quotas.len(), 4);
+    assert_eq!(quotas[0].label, "5h session");
+    assert!((quotas[0].used_percent - 33.0).abs() < 0.01);
+    assert!(quotas[0].live);
+    assert!(quotas[0].detail.contains("67% remaining"));
+    assert_eq!(quotas[1].label, "7d weekly");
+    assert_eq!(quotas[2].label, "7d Sonnet");
+    assert_eq!(quotas[3].label, "Extra usage");
+    assert!((quotas[3].used_percent - 25.0).abs() < 0.01);
+
+    // Expired cached window resets cleanly to 0%
+    let refreshed = refresh_cached_quotas(&quotas, quotas[0].resets_at_unix.unwrap() + 10);
+    assert_eq!(refreshed[0].used_percent, 0.0);
+    assert_eq!(refreshed[0].resets_at_unix, None);
+    assert_eq!(refreshed[0].detail, "Window reset");
+    assert!((refreshed[1].used_percent - 13.5).abs() < 0.01);
+}
+
+#[test]
+fn parses_codex_auth_wham_usage_and_app_server_rate_limits() {
+    let chatgpt_auth = r#"{
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "access_token": "eyJ-codex-token",
+            "account_id": "org-123"
+        }
+    }"#;
+    let (tok, acct) = parse_codex_auth_json(chatgpt_auth).expect("parsed chatgpt auth");
+    assert_eq!(tok, "eyJ-codex-token");
+    assert_eq!(acct.as_deref(), Some("org-123"));
+
+    let apikey_auth = r#"{"auth_mode": "apikey", "OPENAI_API_KEY": "sk-123"}"#;
+    assert_eq!(parse_codex_auth_json(apikey_auth), None);
+
+    let now = 1_786_500_000;
+    let wham = format!(
+        r#"{{
+            "plan_type": "pro",
+            "rate_limit": {{
+                "primary_window": {{"used_percent": 32, "limit_window_seconds": 18000, "reset_at": {}}},
+                "secondary_window": {{"used_percent": 12, "limit_window_seconds": 604800, "reset_at": {}}}
+            }},
+            "additional_rate_limits": [
+                {{
+                    "id": "codex-spark",
+                    "title": "Codex Spark 5h",
+                    "primary_window": {{"used_percent": 5, "limit_window_seconds": 18000, "reset_after_seconds": 9000}}
+                }}
+            ],
+            "code_review_rate_limit": {{
+                "primary_window": {{"used_percent": 10, "limit_window_seconds": 604800, "reset_at": {}}}
+            }}
+        }}"#,
+        now + 7_200,
+        now + 400_000,
+        now + 400_000
+    );
+    let (plan, quotas) = parse_codex_wham_usage_json(&wham, now).expect("parsed wham usage");
+    assert_eq!(plan.as_deref(), Some("ChatGPT Pro"));
+    assert_eq!(quotas.len(), 4);
+    assert_eq!(quotas[0].label, "5h session");
+    assert!((quotas[0].used_percent - 32.0).abs() < 0.01);
+    assert_eq!(quotas[1].label, "7d weekly");
+    assert_eq!(quotas[2].label, "Codex Spark 5h");
+    assert_eq!(quotas[2].resets_at_unix, Some(now + 9_000));
+    assert_eq!(quotas[3].label, "Code Review");
+
+    let rpc_resp = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"result":{{"rateLimits":{{"planType":"plus","primary":{{"usedPercent":45,"windowDurationMins":300,"resetsAt":{}}},"secondary":{{"usedPercent":20,"windowDurationMins":10080,"resetsAt":{}}}}}}}}}"#,
+        now + 3_600,
+        now + 300_000
+    );
+    let (rpc_plan, rpc_quotas) =
+        parse_codex_app_server_rate_limits(&rpc_resp, now).expect("parsed rpc rateLimits");
+    assert_eq!(rpc_plan.as_deref(), Some("ChatGPT Plus"));
+    assert_eq!(rpc_quotas.len(), 2);
+    assert!((rpc_quotas[0].used_percent - 45.0).abs() < 0.01);
+    assert!((rpc_quotas[1].used_percent - 20.0).abs() < 0.01);
+}
+
+#[test]
+fn parses_gemini_oauth_load_code_assist_and_quota_buckets() {
+    let now = parse_timestamp_secs("2026-12-06T00:00:00Z").unwrap();
+    let fresh_creds = format!(
+        r#"{{"access_token": "ya29.fresh", "expiry_date": {}}}"#,
+        (now + 1_800) * 1_000
+    );
+    assert_eq!(
+        parse_gemini_oauth_creds_json(&fresh_creds, now).as_deref(),
+        Some("ya29.fresh")
+    );
+    let expired_creds = format!(
+        r#"{{"access_token": "ya29.old", "expiry_date": {}}}"#,
+        (now - 60) * 1_000
+    );
+    assert_eq!(parse_gemini_oauth_creds_json(&expired_creds, now), None);
+
+    let load_resp = r#"{
+        "cloudaicompanionProject": "proj-demo-123",
+        "currentTier": {"id": "standard-tier", "name": "Google AI Pro"}
+    }"#;
+    let (project, tier) = parse_gemini_load_code_assist_json(load_resp);
+    assert_eq!(project.as_deref(), Some("proj-demo-123"));
+    assert_eq!(tier.as_deref(), Some("Google AI Pro"));
+
+    let quota_resp = r#"{
+        "buckets": [
+            {"modelId": "gemini-2.5-flash", "remainingFraction": 0.90, "resetTime": "2026-12-06T12:00:00Z"},
+            {"modelId": "gemini-2.5-pro", "remainingFraction": 0.65, "resetTime": "2026-12-06T12:00:00Z"},
+            {"modelId": "gemini-3-pro-preview", "remainingFraction": 0.40, "resetTime": "2026-12-06T08:00:00Z"},
+            {"modelId": "gemini-2.5-flash-lite", "remainingFraction": 1.0, "resetTime": "2026-12-06T12:00:00Z"}
+        ]
+    }"#;
+    let quotas = parse_gemini_quota_json(quota_resp, now).expect("parsed gemini quotas");
+    assert_eq!(quotas.len(), 3);
+    // Ordered Pro -> Flash -> Lite; Pro takes tightest remaining (0.40 -> 60% used)
+    assert_eq!(quotas[0].label, "Gemini Pro");
+    assert!((quotas[0].used_percent - 60.0).abs() < 0.01);
+    assert_eq!(quotas[1].label, "Gemini Flash");
+    assert!((quotas[1].used_percent - 10.0).abs() < 0.01);
+    assert_eq!(quotas[2].label, "Gemini Lite");
+    assert!((quotas[2].used_percent - 0.0).abs() < 0.01);
+}
+
+#[test]
+fn parses_copilot_hosts_and_monthly_usage_snapshots() {
+    let hosts = r#"{
+        "github.com:Iv1.abc": {"user": "octocat", "oauth_token": "ghu_secret_token"}
+    }"#;
+    assert_eq!(
+        parse_copilot_hosts_json(hosts).as_deref(),
+        Some("ghu_secret_token")
+    );
+
+    let now = parse_timestamp_secs("2026-12-06T00:00:00Z").unwrap();
+    let usage = r#"{
+        "copilot_plan": "individual",
+        "quota_reset_date_utc": "2027-01-01T00:00:00Z",
+        "quota_snapshots": {
+            "premium_interactions": {"entitlement": 300, "remaining": 210, "percent_remaining": 70.0, "unlimited": false},
+            "chat": {"entitlement": 0, "remaining": 0, "percent_remaining": 100.0, "unlimited": true},
+            "completions": {"entitlement": 0, "remaining": 0, "percent_remaining": 100.0, "unlimited": true}
+        }
+    }"#;
+    let (plan, quotas) = parse_copilot_usage_json(usage, now).expect("parsed copilot usage");
+    assert_eq!(plan.as_deref(), Some("Copilot Pro"));
+    assert_eq!(quotas.len(), 1);
+    assert_eq!(quotas[0].label, "Premium requests");
+    assert!((quotas[0].used_percent - 30.0).abs() < 0.01);
+    assert_eq!(quotas[0].detail, "210/300 left (70%)");
+    assert!(quotas[0].resets_at_unix.is_some());
+
+    let all_unlimited = r#"{
+        "copilot_plan": "enterprise",
+        "quota_reset_date_utc": "2027-01-01T00:00:00Z",
+        "quota_snapshots": {
+            "chat": {"unlimited": true},
+            "completions": {"unlimited": true}
+        }
+    }"#;
+    let (ent_plan, ent_quotas) =
+        parse_copilot_usage_json(all_unlimited, now).expect("parsed unlimited copilot");
+    assert_eq!(ent_plan.as_deref(), Some("Copilot Enterprise"));
+    assert_eq!(ent_quotas.len(), 1);
+    assert_eq!(ent_quotas[0].detail, "Unlimited on current plan");
+}
+
+#[test]
+fn extracts_semver_tokens_and_validates_headers_and_keys() {
+    assert_eq!(
+        extract_semver_token("2.1.92 (Claude Code)").as_deref(),
+        Some("2.1.92")
+    );
+    assert_eq!(extract_semver_token("v1.4.0").as_deref(), Some("1.4.0"));
+    assert_eq!(extract_semver_token("no-version-here"), None);
+
+    assert!(is_safe_header_value("abc-123.token"));
+    assert!(!is_safe_header_value(""));
+    assert!(!is_safe_header_value("tok\nEvil: header"));
+    assert!(!is_safe_header_value("tok\r\nEvil: header"));
+
+    assert_eq!(normalize_harness_key("github-copilot"), "copilot");
+    assert_eq!(normalize_harness_key("gh-copilot"), "copilot");
+    assert_eq!(normalize_harness_key("kiro-cli"), "kiro");
+}
