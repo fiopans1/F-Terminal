@@ -6,6 +6,32 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+## 0.1.2 - 2026-12-15
+
+### Added
+
+- **Comprobación y actualización automática desde GitHub Releases** en la
+  ventana **About** (y comando *Check for Updates* en la Paleta de Comandos):
+  al abrir **About** consulta automáticamente el último release en GitHub,
+  compara la versión por SemVer y, si hay actualización disponible, permite
+  instalarla con un clic tras verificar su huella en `SHA256SUMS` (en macOS
+  monta el `.dmg`, sustituye `F-Terminal.app` atómicamente y relanza la app; en
+  Windows lanza el instalador silencioso y relanza; en Linux actualiza el
+  `.deb`/`.rpm` con `pkexec` o abre el paquete verificado si no está disponible).
+- Detección automática sin configuración de cuotas de suscripción en vivo al
+  abrir la vista **Subscriptions** de **Agent Center** (`U`): ahora consulta
+  automáticamente **Claude Code** (cuotas de 5 h / 7 d / por modelo y detección
+  de plan desde su sesión OAuth activa, con caché en memoria frente a límites de
+  peticiones), **Codex CLI** (cuotas en vivo desde `~/.codex/auth.json` y
+  fallback a `codex app-server` `account/rateLimits/read` además de los logs de
+  sesión), **Gemini CLI** (cuotas por familia `Pro` / `Flash` / `Lite` desde
+  `~/.gemini/oauth_creds.json`) y **GitHub Copilot** (cuota mensual de
+  solicitudes premium y chat cuando el CLI o su configuración están presentes),
+  sumándose a **Antigravity** y **OpenCode Go**; además se amplía la búsqueda de
+  binarios y `PATH` de los probes (nvm, fnm, mise, asdf, bun, pnpm, Homebrew y
+  rutas de usuario en Windows) para que funcione también al abrir la app desde
+  lanzadores gráficos.
+
 ### Fixed
 
 - El campo de mensaje del **Gestor Git** ahora admite pegar texto desde el
