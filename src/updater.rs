@@ -79,6 +79,7 @@ pub enum UpdateInstallOutcome {
     Restarting,
     /// Verified installer/package was opened for the user (e.g. non-writable
     /// `/Applications`, dev build outside `.app`, or Linux without `pkexec`).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     InstallerOpened { message: String },
 }
 
@@ -841,7 +842,7 @@ fn install_windows_update(
     on_stage(UpdateStage::Verifying);
     verify_asset_checksum(&downloaded, &asset.name, release.checksums_url.as_deref())?;
 
-    on_stage(UpdateStage::Restarting);
+    on_stage(UpdateStage::Installing);
     let current_exe = std::env::current_exe().unwrap_or_default();
     let script = r#"
 $pidToWait = [int]$env:FT_UPDATER_PID
@@ -867,6 +868,7 @@ if ($p -and $p.ExitCode -eq 0 -and $relaunch -and (Test-Path $relaunch)) {
         .spawn()
         .map_err(|err| format!("Could not launch Windows installer: {err}"))?;
 
+    on_stage(UpdateStage::Restarting);
     Ok(UpdateInstallOutcome::Restarting)
 }
 
