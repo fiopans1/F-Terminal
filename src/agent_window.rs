@@ -3783,7 +3783,7 @@ impl AgentWindow {
                 labels,
                 layout.usage_list_rows,
                 "No harnesses detected",
-                "Install Antigravity, Claude Code, Codex, OpenCode, Gemini CLI, or GitHub Copilot — quotas are detected automatically.",
+                "Install Antigravity, Claude Code, Codex, OpenCode, Junie, Gemini CLI, or GitHub Copilot — quotas are detected automatically.",
                 theme,
                 tokens,
             );
@@ -3977,6 +3977,26 @@ impl AgentWindow {
                         ));
                     }
                     row_y += ui::px(20.0, scale);
+                }
+                if harness.quotas.len() == 1 {
+                    let detail_line = if !harness.window_30d.is_empty() {
+                        format!(
+                            "{} · 30d: {} tok",
+                            harness.quotas[0].detail,
+                            format_tokens(harness.window_30d.total_tokens())
+                        )
+                    } else {
+                        harness.quotas[0].detail.clone()
+                    };
+                    labels.push(Label {
+                        text: truncate(&detail_line, inner_w, tokens.caption * 0.88),
+                        x: text_x,
+                        y: row_y + ui::px(2.0, scale),
+                        width: inner_w,
+                        font_size: tokens.caption * 0.88,
+                        color: theme.sidebar_text_dim,
+                        bold: false,
+                    });
                 }
             } else if harness.has_usage() {
                 let burn_line = format!(

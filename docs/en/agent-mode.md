@@ -187,6 +187,12 @@ automatically detects installed CLIs and queries their live subscription quotas:
 - **GitHub Copilot (`copilot`)**: when Copilot CLI or its local config directory
   is present, queries live monthly premium request and chat quotas from your
   authenticated session.
+- **Junie (`junie`)**: queries live monthly (and top-up) **JetBrains AI /
+  Junie** token and credit quotas via `central limit --json` (falling back to
+  the local JetBrains IDE `AIAssistantQuotaManager2.xml` cache when `central`
+  is not installed) showing remaining tokens, credits, and reset countdown,
+  combined with local `~/.junie/sessions` (`stats-aggregate.json` /
+  `summary.json`) token and model analytics.
 - **Other harnesses**: any installed CLI discovered in `PATH` (including
   Homebrew, nvm, fnm, mise, bun, and pnpm directories) or optionally declared
   under `[agents.subscriptions.<harness>]` appears automatically.

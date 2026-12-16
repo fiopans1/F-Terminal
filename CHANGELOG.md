@@ -6,6 +6,30 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+### Added
+
+- Soporte de cuota de suscripción en vivo y consumo local para **Junie** en la
+  vista **Subscriptions** de **Agent Center** (`U`): consulta automáticamente tu
+  cuota mensual y recargas (*top-up*) de **JetBrains AI / Junie** mediante
+  `central limit --json` (con fallback a la caché local
+  `AIAssistantQuotaManager2.xml` de JetBrains IDE), mostrando los tokens y
+  créditos restantes por consumir y la cuenta atrás de reinicio junto con la
+  analítica local de sesiones y modelos de `~/.junie/sessions`.
+
+### Fixed
+
+- Detección de la suscripción de **OpenCode Go** en **Subscriptions** (`U`): en
+  Windows `resolve_executable` ya no selecciona el shim POSIX sin extensión que
+  `npm`/`pnpm`/`yarn` colocan junto a `<bin>.cmd` (lo que impedía ejecutar
+  `opencode auth export` y `opencode stats --json`), se consulta el endpoint
+  oficial `https://opencode.ai/zen/go/v1/usage` (con fallback a
+  `/inference/go/v1/usage`), se prueban en orden de prioridad todas las
+  credenciales candidatas (`opencode auth export`, `OPENCODE_GO_API_KEY` /
+  `OPENCODE_API_KEY` y `account.json` / `auth.json` tanto en datos como en
+  `~/.config/opencode` / `%APPDATA%\opencode`) para que una clave caducada en
+  `auth.json` no oculte la sesión activa, y se añade la ventana de 7 días con
+  `opencode stats --json --days 7` cuando `sqlite3` no está instalado.
+
 ## 0.1.2 - 2026-12-15
 
 ### Added

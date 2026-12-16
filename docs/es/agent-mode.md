@@ -188,6 +188,13 @@ activas:
 - **GitHub Copilot (`copilot`)**: cuando detecta Copilot CLI o su directorio de
   configuración, consulta en vivo la cuota mensual de solicitudes premium y
   chat usando la sesión autenticada.
+- **Junie (`junie`)**: consulta en vivo tu cuota mensual (y recargas *top-up*)
+  de tokens/créditos de **JetBrains AI / Junie** mediante `central limit --json`
+  (con fallback a la caché local `AIAssistantQuotaManager2.xml` del IDE de
+  JetBrains cuando `central` no está instalado) mostrando cuántos tokens y
+  créditos te quedan por consumir y su cuenta atrás de reinicio, además de leer
+  las sesiones locales de `~/.junie/sessions` (`stats-aggregate.json` /
+  `summary.json`).
 - **Otros harnesses**: cualquier CLI instalado en `PATH` (incluyendo gestores
   como Homebrew, nvm, fnm, mise, bun o pnpm) o declarado opcionalmente en
   `[agents.subscriptions.<harness>]` aparece automáticamente en la lista.

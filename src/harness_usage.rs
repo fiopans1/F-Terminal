@@ -6,11 +6,12 @@
 //!   via `agy usage --json` + recent session counts under
 //!   `~/.gemini/antigravity-cli/brain`.
 //! * **OpenCode (`opencode`)**: live OpenCode Go 5h / weekly / monthly
-//!   subscription meters via `https://opencode.ai/inference/go/v1/usage`
-//!   (authenticated with the user's active OpenCode credential passed only on
-//!   `curl` stdin `-H @-`) + local token/model analytics from `opencode.db`
-//!   (`session_message` v2 and `message` v1 via read-only `sqlite3`, falling
-//!   back to `storage/message/**/*.json` or `opencode stats --json`).
+//!   subscription meters via `https://opencode.ai/zen/go/v1/usage` (falling
+//!   back to `/inference/go/v1/usage`, authenticated with the user's active
+//!   OpenCode credential passed only on `curl` stdin `-H @-`) + local
+//!   token/model analytics from `opencode.db` (`session_message` v2 and
+//!   `message` v1 via read-only `sqlite3`, falling back to
+//!   `storage/message/**/*.json` or `opencode stats --json`).
 //! * **Claude Code (`claude`)**: live 5h / weekly subscription quota via
 //!   `https://api.anthropic.com/api/oauth/usage` (using active Claude Code
 //!   OAuth credentials passed only on `curl` stdin `-H @-`, with in-memory
@@ -26,6 +27,10 @@
 //! * **GitHub Copilot (`copilot`)**: live monthly quota snapshots via
 //!   `https://api.github.com/copilot_internal/user` when Copilot CLI/config is
 //!   installed.
+//! * **Junie (`junie`)**: live JetBrains AI / Junie monthly & top-up token/credit
+//!   quota via `central limit --json` (falling back to local JetBrains IDE
+//!   `AIAssistantQuotaManager2.xml`) + local `~/.junie/sessions` token and
+//!   model analytics.
 //! * **Other installed or configured harnesses**: detected via `PATH` and
 //!   optional `[agents.subscriptions.<harness>]` entries in `config.toml`.
 //!
@@ -108,13 +113,13 @@ impl TokenTotals {
         Some((self.cache_read as f64 / prompt_total as f64).clamp(0.0, 1.0) as f32)
     }
 
-    pub fn add_event(&mut self, event: &UsageEvent) {
+    pub fn add_event_with_calls(&mut self, event: &UsageEvent, calls: u64) {
         self.input = self.input.saturating_add(event.input);
         self.output = self.output.saturating_add(event.output);
         self.cache_read = self.cache_read.saturating_add(event.cache_read);
         self.cache_write = self.cache_write.saturating_add(event.cache_write);
         self.reasoning = self.reasoning.saturating_add(event.reasoning);
-        self.messages = self.messages.saturating_add(1);
+        self.messages = self.messages.saturating_add(calls.max(1));
         self.estimated_cost_usd += event.cost_usd;
     }
 }
@@ -283,6 +288,10 @@ struct ScanAccumulator {
 
 impl ScanAccumulator {
     fn record(&mut self, event: &UsageEvent, now_secs: u64) {
+        self.record_with_calls(event, 1, now_secs);
+    }
+
+    fn record_with_calls(&mut self, event: &UsageEvent, calls: u64, now_secs: u64) {
         if event.timestamp > now_secs.saturating_add(300) {
             return;
         }
@@ -290,12 +299,13 @@ impl ScanAccumulator {
         if age > WINDOW_30D_SECS {
             return;
         }
-        self.window_30d.add_event(event);
+        let turn_count = calls.max(1);
+        self.window_30d.add_event_with_calls(event, turn_count);
         if age <= WINDOW_7D_SECS {
-            self.window_7d.add_event(event);
+            self.window_7d.add_event_with_calls(event, turn_count);
         }
         if age <= WINDOW_5H_SECS {
-            self.window_5h.add_event(event);
+            self.window_5h.add_event_with_calls(event, turn_count);
         }
         let total = event
             .input
@@ -310,7 +320,7 @@ impl ScanAccumulator {
         };
         let entry = self.models_30d.entry(model_key).or_insert((0, 0, 0.0));
         entry.0 = entry.0.saturating_add(total);
-        entry.1 = entry.1.saturating_add(1);
+        entry.1 = entry.1.saturating_add(turn_count);
         entry.2 += event.cost_usd;
 
         self.last_activity_unix = Some(
@@ -358,6 +368,8 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
     let opencode_dirs = opencode_data_dirs();
     let gemini_dir = gemini_data_dir();
     let copilot_dirs = copilot_data_dirs();
+    let junie_dir = junie_data_dir();
+    let junie_installed_dir = junie_install_dir();
     let agy_bin = resolve_executable("agy");
     let opencode_bin = resolve_executable("opencode");
     let claude_bin = resolve_executable("claude");
@@ -365,15 +377,23 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
     let gemini_bin = resolve_executable("gemini");
     let copilot_bin = resolve_executable("copilot");
     let gh_bin = resolve_executable("gh");
+    let junie_bin = resolve_executable("junie");
+    let central_bin = resolve_executable("central");
     let agy_dir = antigravity_data_dir();
 
     let probe_copilot = copilot_bin.is_some()
         || !copilot_dirs.is_empty()
         || config.subscriptions.contains_key("copilot");
+    let probe_junie = junie_bin.is_some()
+        || junie_dir.is_some()
+        || junie_installed_dir.is_some()
+        || central_bin.is_some()
+        || installed_ids.contains("junie")
+        || config.subscriptions.contains_key("junie");
 
     // Run independent harness scanners concurrently so CLI/HTTP probes overlap
     // with local DB/log reads and finish in ~2-3 s instead of sequentially.
-    let (agy_acc, opencode_acc, claude_acc, codex_acc, gemini_acc, copilot_acc) =
+    let (agy_acc, opencode_acc, claude_acc, codex_acc, gemini_acc, copilot_acc, junie_acc) =
         thread::scope(|scope| {
             let agy_handle =
                 scope.spawn(|| scan_antigravity(agy_bin.as_deref(), agy_dir.as_deref(), now_secs));
@@ -391,6 +411,13 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
                     ScanAccumulator::default()
                 }
             });
+            let junie_handle = scope.spawn(|| {
+                if probe_junie {
+                    scan_junie(junie_dir.as_deref(), central_bin.as_deref(), now_secs)
+                } else {
+                    ScanAccumulator::default()
+                }
+            });
 
             (
                 agy_handle.join().unwrap_or_default(),
@@ -399,6 +426,7 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
                 codex_handle.join().unwrap_or_default(),
                 gemini_handle.join().unwrap_or_default(),
                 copilot_handle.join().unwrap_or_default(),
+                junie_handle.join().unwrap_or_default(),
             )
         });
 
@@ -506,7 +534,28 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
         handled_ids.insert("copilot".to_owned());
     }
 
-    // 7. Other installed CLIs (Junie, Cursor, Aider, Goose, etc.)
+    // 7. Junie (JetBrains AI / Central quota + ~/.junie/sessions analytics)
+    if should_include("junie", &junie_acc, &installed_ids, &config.subscriptions)
+        || junie_bin.is_some()
+        || junie_installed_dir.is_some()
+    {
+        harnesses.push(build_harness(
+            "junie",
+            "Junie",
+            "J",
+            installed_ids.contains("junie")
+                || junie_bin.is_some()
+                || junie_dir.is_some()
+                || junie_installed_dir.is_some()
+                || central_bin.is_some(),
+            junie_acc,
+            config.subscriptions.get("junie"),
+            Some("Auto-detects JetBrains AI / Junie token quota via `central limit` + ~/.junie/sessions analytics."),
+        ));
+        handled_ids.insert("junie".to_owned());
+    }
+
+    // 8. Other installed CLIs (Cursor, Aider, Goose, etc.)
     for agent in &installed_agents {
         if !agent.installed {
             continue;
@@ -529,7 +578,7 @@ pub fn collect_usage_report(config: &AgentsConfig, now_secs: u64) -> HarnessUsag
         ));
     }
 
-    // 8. Any user-configured subscriptions not yet in the list
+    // 9. Any user-configured subscriptions not yet in the list
     let mut extra_keys: Vec<&String> = config.subscriptions.keys().collect();
     extra_keys.sort();
     for key in extra_keys {
@@ -912,6 +961,115 @@ fn opencode_data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn opencode_auth_dirs(data_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = data_dirs.to_vec();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg).join("opencode");
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    if let Some(home) = home_dir() {
+        let cfg = home.join(".config").join("opencode");
+        if cfg.is_dir() && !dirs.contains(&cfg) {
+            dirs.push(cfg);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let p = PathBuf::from(appdata).join("opencode");
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+fn junie_data_dir() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("JUNIE_HOME") {
+        let p = PathBuf::from(custom);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let p = home_dir()?.join(".junie");
+    p.is_dir().then_some(p)
+}
+
+fn junie_install_dir() -> Option<PathBuf> {
+    for var in ["JUNIE_DATA_DIR", "JUNIE_DATA"] {
+        if let Some(custom) = std::env::var_os(var) {
+            let p = PathBuf::from(custom);
+            if p.join("current").is_file() || p.join("versions").is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let p = home_dir()?.join(".local").join("share").join("junie");
+    (p.join("current").is_file() || p.join("versions").is_dir()).then_some(p)
+}
+
+fn jetbrains_quota_xml_files() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg).join("JetBrains");
+        if p.is_dir() {
+            roots.push(p);
+        }
+    }
+    if let Some(home) = home_dir() {
+        let linux_cfg = home.join(".config").join("JetBrains");
+        if linux_cfg.is_dir() && !roots.contains(&linux_cfg) {
+            roots.push(linux_cfg);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mac_cfg = home
+                .join("Library")
+                .join("Application Support")
+                .join("JetBrains");
+            if mac_cfg.is_dir() && !roots.contains(&mac_cfg) {
+                roots.push(mac_cfg);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let win_cfg = PathBuf::from(appdata).join("JetBrains");
+        if win_cfg.is_dir() && !roots.contains(&win_cfg) {
+            roots.push(win_cfg);
+        }
+    }
+
+    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
+    for root in roots {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let xml = entry
+                .path()
+                .join("options")
+                .join("AIAssistantQuotaManager2.xml");
+            if let Ok(meta) = fs::metadata(&xml)
+                && meta.is_file()
+                && meta.len() > 0
+                && meta.len() <= MAX_JSON_DOC_BYTES
+            {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                candidates.push((mtime, xml));
+            }
+        }
+    }
+    candidates.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    candidates.into_iter().map(|(_, p)| p).collect()
+}
+
 fn gemini_data_dir() -> Option<PathBuf> {
     if let Some(custom) = std::env::var_os("GEMINI_CLI_HOME") {
         let p = PathBuf::from(custom).join(".gemini");
@@ -1185,31 +1343,40 @@ fn scan_opencode(dirs: &[PathBuf], opencode_bin: Option<&Path>, now_secs: u64) -
         {
             acc.data_path = Some("opencode stats --json".to_owned());
             acc.source = Some(UsageSource::LocalLogs);
+
+            // Populate the 7-day rolling window too when `sqlite3` is absent (e.g. on Windows).
+            let mut cmd_7d = probe_command(bin);
+            cmd_7d.args(["stats", "--json", "--days", "7", "--models", "--cost"]);
+            if let Some(stdout_7d) = run_command_with_timeout(cmd_7d, None, CLI_PROBE_TIMEOUT) {
+                parse_opencode_stats_window_json(&stdout_7d, &mut acc.window_7d);
+            }
         }
     }
 
     // 4. Live OpenCode Go subscription quota via official endpoint
-    //    `https://opencode.ai/inference/go/v1/usage` (Bearer token passed only on curl stdin).
-    if let Some((token, org_name)) = resolve_opencode_token(opencode_bin, dirs) {
+    //    `https://opencode.ai/zen/go/v1/usage` (falling back to `/inference/go/v1/usage`,
+    //    Bearer token passed exclusively on curl stdin).
+    let auth_dirs = opencode_auth_dirs(dirs);
+    let candidates = resolve_opencode_tokens(opencode_bin, &auth_dirs);
+    let mut matched_org: Option<String> = candidates.first().and_then(|(_, org)| org.clone());
+    for (token, org_name) in candidates {
         if let Some(live_quotas) = fetch_opencode_go_usage(&token, now_secs) {
             acc.live_quotas = live_quotas;
             acc.source = Some(UsageSource::LiveRateLimits);
-            acc.live_plan = Some(match org_name {
-                Some(org) if !org.is_empty() => format!("OpenCode Go · {org}"),
-                _ => "OpenCode Go".to_owned(),
-            });
+            acc.live_plan = Some(format_opencode_go_plan(org_name.as_deref()));
+            if acc.data_path.is_none() {
+                acc.data_path = Some("OpenCode Go live usage".to_owned());
+            }
             acc.note = Some(
-                "Live 5h/weekly/monthly quota from OpenCode Go + local opencode.db analytics."
+                "Live 5h/weekly/monthly quota from OpenCode Go + local OpenCode analytics."
                     .to_owned(),
             );
-        } else if saw_opencode_go {
-            acc.live_plan = Some(match org_name {
-                Some(org) if !org.is_empty() => format!("OpenCode Go · {org}"),
-                _ => "OpenCode Go".to_owned(),
-            });
+            matched_org = org_name;
+            break;
         }
-    } else if saw_opencode_go {
-        acc.live_plan = Some("OpenCode Go".to_owned());
+    }
+    if acc.live_quotas.is_empty() && saw_opencode_go {
+        acc.live_plan = Some(format_opencode_go_plan(matched_org.as_deref()));
     }
 
     acc
@@ -1407,7 +1574,12 @@ fn parse_opencode_stats_json(
     acc: &mut ScanAccumulator,
     saw_opencode_go: &mut bool,
 ) -> bool {
-    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+    let trimmed = raw.trim();
+    let json_slice = trimmed
+        .find('{')
+        .map(|idx| &trimmed[idx..])
+        .unwrap_or(trimmed);
+    let Ok(root) = serde_json::from_str::<Value>(json_slice) else {
         return false;
     };
     let sessions = json_u64(&root, "sessions");
@@ -1428,6 +1600,13 @@ fn parse_opencode_stats_json(
                 .pointer("/cache/write")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            if entry
+                .pointer("/model/providerID")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case("opencode-go"))
+            {
+                *saw_opencode_go = true;
+            }
             if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 && cache_write == 0 {
                 continue;
             }
@@ -1436,13 +1615,6 @@ fn parse_opencode_stats_json(
                 .and_then(Value::as_str)
                 .unwrap_or("opencode")
                 .to_owned();
-            if entry
-                .pointer("/model/providerID")
-                .and_then(Value::as_str)
-                .is_some_and(|p| p.eq_ignore_ascii_case("opencode-go"))
-            {
-                *saw_opencode_go = true;
-            }
             let steps = json_u64(entry, "steps").max(1);
             let logged_cost = entry.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
             let cost_usd = if logged_cost.is_finite() && logged_cost > 0.0 {
@@ -1469,6 +1641,9 @@ fn parse_opencode_stats_json(
             found = true;
         }
     }
+    if !found && parse_opencode_stats_window_json(json_slice, &mut acc.window_30d) {
+        found = true;
+    }
     if found {
         acc.sessions_30d = sessions.min(u64::from(u32::MAX)) as u32;
         acc.last_activity_unix = Some(now_secs);
@@ -1476,118 +1651,315 @@ fn parse_opencode_stats_json(
     found
 }
 
-/// Resolve the user's active OpenCode credential (in-memory only, never logged).
-fn resolve_opencode_token(
+fn parse_opencode_stats_window_json(raw: &str, target: &mut TokenTotals) -> bool {
+    let trimmed = raw.trim();
+    let json_slice = trimmed
+        .find('{')
+        .map(|idx| &trimmed[idx..])
+        .unwrap_or(trimmed);
+    let Ok(root) = serde_json::from_str::<Value>(json_slice) else {
+        return false;
+    };
+    let mut found = false;
+    if let Some(models) = root.get("models").and_then(Value::as_array) {
+        for entry in models {
+            let Some(tokens) = entry.get("tokens") else {
+                continue;
+            };
+            let input = json_u64(tokens, "input");
+            let output = json_u64(tokens, "output");
+            let reasoning = json_u64(tokens, "reasoning");
+            let cache_read = tokens
+                .pointer("/cache/read")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_write = tokens
+                .pointer("/cache/write")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 && cache_write == 0 {
+                continue;
+            }
+            let model = entry
+                .pointer("/model/id")
+                .and_then(Value::as_str)
+                .unwrap_or("opencode");
+            let steps = json_u64(entry, "steps").max(1);
+            let logged_cost = entry.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+            let cost_usd = if logged_cost.is_finite() && logged_cost > 0.0 {
+                logged_cost
+            } else {
+                estimate_cost_usd(model, input, output, cache_read, cache_write, reasoning)
+            };
+            target.input = target.input.saturating_add(input);
+            target.output = target.output.saturating_add(output);
+            target.reasoning = target.reasoning.saturating_add(reasoning);
+            target.cache_read = target.cache_read.saturating_add(cache_read);
+            target.cache_write = target.cache_write.saturating_add(cache_write);
+            target.messages = target.messages.saturating_add(steps);
+            target.estimated_cost_usd += cost_usd;
+            found = true;
+        }
+    }
+    if !found && let Some(tokens) = root.get("tokens").filter(|v| v.is_object()) {
+        let input = json_u64(tokens, "input");
+        let output = json_u64(tokens, "output");
+        let reasoning = json_u64(tokens, "reasoning");
+        let cache_read = tokens
+            .pointer("/cache/read")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_write = tokens
+            .pointer("/cache/write")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if input > 0 || output > 0 || reasoning > 0 || cache_read > 0 || cache_write > 0 {
+            let steps = json_u64(&root, "steps").max(1);
+            let logged_cost = root.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+            let cost_usd = if logged_cost.is_finite() && logged_cost > 0.0 {
+                logged_cost
+            } else {
+                estimate_cost_usd(
+                    "opencode",
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    reasoning,
+                )
+            };
+            target.input = target.input.saturating_add(input);
+            target.output = target.output.saturating_add(output);
+            target.reasoning = target.reasoning.saturating_add(reasoning);
+            target.cache_read = target.cache_read.saturating_add(cache_read);
+            target.cache_write = target.cache_write.saturating_add(cache_write);
+            target.messages = target.messages.saturating_add(steps);
+            target.estimated_cost_usd += cost_usd;
+            found = true;
+        }
+    }
+    found
+}
+
+fn format_opencode_go_plan(org: Option<&str>) -> String {
+    match org.and_then(clean_opencode_org_label) {
+        Some(clean) => format!("OpenCode Go · {clean}"),
+        None => "OpenCode Go".to_owned(),
+    }
+}
+
+fn clean_opencode_org_label(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "opencode" | "opencode-go" | "opencode go" | "api" | "api key" | "apikey" | "oauth"
+        | "default" => None,
+        _ => Some(trimmed),
+    }
+}
+
+fn push_unique_opencode_candidate(
+    out: &mut Vec<(String, Option<String>)>,
+    token: &str,
+    org: Option<String>,
+) {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(existing) = out.iter_mut().find(|(t, _)| t == trimmed) {
+        if existing.1.is_none() && org.is_some() {
+            existing.1 = org;
+        }
+    } else {
+        out.push((trimmed.to_owned(), org));
+    }
+}
+
+/// Resolve all candidate OpenCode credentials in priority order (in-memory only,
+/// never logged) so a stale `auth.json` entry or secondary Zen key cannot mask
+/// a valid active OpenCode Go credential.
+fn resolve_opencode_tokens(
     opencode_bin: Option<&Path>,
     dirs: &[PathBuf],
-) -> Option<(String, Option<String>)> {
-    // 1. Official `opencode auth export` (reads active v2 OAuth/account credential)
+) -> Vec<(String, Option<String>)> {
+    let mut candidates = Vec::new();
+
+    // 1. Official `opencode auth export` (reads active v2 OAuth/account store)
     if let Some(bin) = opencode_bin {
         let mut cmd = probe_command(bin);
         cmd.args(["auth", "export"]);
-        if let Some(stdout) = run_command_with_timeout(cmd, None, Duration::from_secs(4))
-            && let Some(found) = parse_opencode_auth_export(&stdout)
-        {
-            return Some(found);
+        if let Some(stdout) = run_command_with_timeout(cmd, None, Duration::from_secs(5)) {
+            for (tok, org) in parse_opencode_auth_export_candidates(&stdout) {
+                push_unique_opencode_candidate(&mut candidates, &tok, org);
+            }
         }
     }
 
-    // 2. Environment variables
-    for var in ["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"] {
+    // 2. Environment variables (`OPENCODE_GO_API_KEY` first, then `OPENCODE_API_KEY`)
+    for var in [
+        "OPENCODE_GO_API_KEY",
+        "OPENCODE_API_KEY",
+        "OPENCODE_ZEN_API_KEY",
+    ] {
         if let Ok(tok) = std::env::var(var) {
-            let trimmed = tok.trim();
-            if !trimmed.is_empty() {
-                return Some((trimmed.to_owned(), None));
-            }
+            push_unique_opencode_candidate(&mut candidates, &tok, None);
         }
     }
 
     // 3. Fallback local credential files (`account.json` / `auth.json`)
     for root in dirs {
         let account = root.join("account.json");
-        if let Ok(text) = fs::read_to_string(&account)
-            && let Ok(val) = serde_json::from_str::<Value>(&text)
-            && let Some(accounts) = val.get("accounts").and_then(Value::as_object)
-        {
-            for entry in accounts.values() {
-                let sid = entry.get("serviceID").and_then(Value::as_str).unwrap_or("");
-                if sid == "opencode" || sid == "opencode-go" {
-                    let tok = entry
-                        .pointer("/credential/access")
-                        .or_else(|| entry.pointer("/credential/key"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(tok) = tok {
-                        return Some((tok.to_owned(), None));
-                    }
-                }
+        if let Ok(text) = fs::read_to_string(&account) {
+            for (tok, org) in parse_opencode_account_file_candidates(&text) {
+                push_unique_opencode_candidate(&mut candidates, &tok, org);
             }
         }
         let auth = root.join("auth.json");
-        if let Ok(text) = fs::read_to_string(&auth)
-            && let Ok(val) = serde_json::from_str::<Value>(&text)
-        {
-            for key in ["opencode", "opencode-go"] {
-                let tok = val
-                    .get(key)
-                    .and_then(|v| {
-                        v.get("access")
-                            .or_else(|| v.get("key"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(tok) = tok {
-                    return Some((tok.to_owned(), None));
-                }
+        if let Ok(text) = fs::read_to_string(&auth) {
+            for tok in parse_opencode_auth_file_candidates(&text) {
+                push_unique_opencode_candidate(&mut candidates, &tok, None);
             }
         }
     }
-    None
+
+    candidates
 }
 
-fn parse_opencode_auth_export(raw: &str) -> Option<(String, Option<String>)> {
-    let val = serde_json::from_str::<Value>(raw).ok()?;
-    let items = val.as_array()?;
-    let mut fallback: Option<(String, Option<String>)> = None;
+fn parse_opencode_account_file_candidates(raw: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return out;
+    };
+    let Some(accounts) = val.get("accounts").and_then(Value::as_object) else {
+        return out;
+    };
+    for target_sid in ["opencode-go", "opencode"] {
+        for entry in accounts.values() {
+            let sid = entry.get("serviceID").and_then(Value::as_str).unwrap_or("");
+            if !sid.eq_ignore_ascii_case(target_sid) {
+                continue;
+            }
+            if let Some(tok) = entry
+                .pointer("/credential/access")
+                .or_else(|| entry.pointer("/credential/key"))
+                .or_else(|| entry.pointer("/credential/token"))
+                .or_else(|| entry.pointer("/credential/apiKey"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let org = entry
+                    .pointer("/metadata/orgName")
+                    .or_else(|| entry.get("orgName"))
+                    .and_then(Value::as_str)
+                    .and_then(clean_opencode_org_label)
+                    .map(str::to_owned);
+                push_unique_opencode_candidate(&mut out, tok, org);
+            }
+        }
+    }
+    out
+}
 
-    for item in items {
+fn parse_opencode_auth_file_candidates(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return out;
+    };
+    for key in ["opencode-go", "opencode"] {
+        if let Some(entry) = val.get(key) {
+            let tok = entry
+                .as_str()
+                .or_else(|| {
+                    entry
+                        .get("access")
+                        .or_else(|| entry.get("key"))
+                        .or_else(|| entry.get("token"))
+                        .or_else(|| entry.get("apiKey"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(tok) = tok
+                && !out.iter().any(|existing| existing == tok)
+            {
+                out.push(tok.to_owned());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn parse_opencode_auth_export(raw: &str) -> Option<(String, Option<String>)> {
+    parse_opencode_auth_export_candidates(raw)
+        .into_iter()
+        .next()
+}
+
+fn parse_opencode_auth_export_candidates(raw: &str) -> Vec<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    let json_slice = trimmed
+        .find('[')
+        .map(|idx| &trimmed[idx..])
+        .unwrap_or(trimmed);
+    let Ok(val) = serde_json::from_str::<Value>(json_slice) else {
+        return Vec::new();
+    };
+    let Some(items) = val.as_array() else {
+        return Vec::new();
+    };
+
+    let mut ranked: Vec<(u8, usize, String, Option<String>)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
         let integration = item
             .get("integrationID")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if !integration.eq_ignore_ascii_case("opencode")
-            && !integration.eq_ignore_ascii_case("opencode-go")
-        {
+        let is_go = integration.eq_ignore_ascii_case("opencode-go");
+        let is_oc = integration.eq_ignore_ascii_case("opencode");
+        if !is_go && !is_oc {
             continue;
         }
         let active = item.get("active").and_then(Value::as_bool).unwrap_or(false);
         let Some(value) = item.get("value").filter(|v| v.is_object()) else {
             continue;
         };
-        let tok = value
+        let Some(tok) = value
             .get("access")
             .or_else(|| value.get("key"))
             .or_else(|| value.get("token"))
+            .or_else(|| value.get("apiKey"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())?;
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
         let org = value
             .pointer("/metadata/orgName")
             .or_else(|| item.get("label"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(clean_opencode_org_label)
             .map(str::to_owned);
-        if active {
-            return Some((tok.to_owned(), org));
-        }
-        if fallback.is_none() {
-            fallback = Some((tok.to_owned(), org));
-        }
+        let rank = match (active, is_go) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        ranked.push((rank, idx, tok.to_owned(), org));
     }
-    fallback
+
+    ranked.sort_by_key(|(rank, idx, _, _)| (*rank, *idx));
+    let mut out = Vec::new();
+    for (_, _, tok, org) in ranked {
+        push_unique_opencode_candidate(&mut out, &tok, org);
+    }
+    out
 }
 
 /// Fetch live OpenCode Go subscription quota via `curl`, passing the Bearer
@@ -1597,8 +1969,17 @@ fn fetch_opencode_go_usage(token: &str, now_secs: u64) -> Option<Vec<QuotaWindow
         return None;
     }
     let headers = format!("Authorization: Bearer {token}\nAccept: application/json\n");
-    let body = curl_get_with_headers("https://opencode.ai/inference/go/v1/usage", &headers)?;
-    parse_opencode_go_usage_json(&body, now_secs)
+    for url in [
+        "https://opencode.ai/zen/go/v1/usage",
+        "https://opencode.ai/inference/go/v1/usage",
+    ] {
+        if let Some(body) = curl_get_with_headers(url, &headers)
+            && let Some(quotas) = parse_opencode_go_usage_json(&body, now_secs)
+        {
+            return Some(quotas);
+        }
+    }
+    None
 }
 
 fn parse_opencode_go_usage_json(raw: &str, now_secs: u64) -> Option<Vec<QuotaWindow>> {
@@ -3439,6 +3820,515 @@ fn format_copilot_plan(raw: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 7. Junie & JetBrains Central scanner (`central limit --json` + IDE XML + ~/.junie)
+// ---------------------------------------------------------------------------
+
+/// JetBrains Grazie / Junie maps 1 AI Credit to 100,000 raw quota tokens/units
+/// (e.g. a 20.00-credit plan reports `maximum: "2000000"` in raw Grazie quotaInfo
+/// and `maximum: "20.00"` in `central limit --json`).
+const JETBRAINS_TOKENS_PER_CREDIT: f64 = 100_000.0;
+
+fn scan_junie(
+    junie_dir: Option<&Path>,
+    central_bin: Option<&Path>,
+    now_secs: u64,
+) -> ScanAccumulator {
+    let mut acc = junie_dir
+        .map(|dir| scan_junie_dir(dir, now_secs))
+        .unwrap_or_default();
+
+    // 1. Primary live quota probe via JetBrains Central CLI (`central limit --json`).
+    if let Some(bin) = central_bin {
+        let mut cmd = probe_command(bin);
+        cmd.args(["limit", "--json"]);
+        if let Some(stdout) = run_command_with_timeout(cmd, None, CLI_PROBE_TIMEOUT)
+            && let Some((plan, quotas)) = parse_central_limit_json(&stdout, now_secs)
+        {
+            acc.live_quotas = quotas;
+            if plan.is_some() {
+                acc.live_plan = plan;
+            }
+            acc.source = Some(UsageSource::LiveRateLimits);
+            if acc.data_path.is_none() {
+                acc.data_path = Some("central limit --json".to_owned());
+            }
+            acc.note = Some(
+                "Live JetBrains AI / Junie token quota via `central limit --json` + local ~/.junie/sessions analytics."
+                    .to_owned(),
+            );
+            return acc;
+        }
+    }
+
+    // 2. Fallback to local JetBrains IDE `AIAssistantQuotaManager2.xml` cache
+    //    when `central` is not installed or not logged in.
+    for xml_path in jetbrains_quota_xml_files() {
+        if let Ok(xml) = fs::read_to_string(&xml_path)
+            && let Some((plan, quotas)) = parse_jetbrains_quota_xml(&xml, now_secs)
+        {
+            acc.live_quotas = quotas;
+            if plan.is_some() {
+                acc.live_plan = plan;
+            }
+            acc.source = Some(UsageSource::LiveRateLimits);
+            if acc.data_path.is_none() {
+                acc.data_path = Some(abbreviate_home(&xml_path));
+            }
+            acc.note = Some(
+                "JetBrains AI / Junie token quota from IDE cache + local ~/.junie/sessions analytics."
+                    .to_owned(),
+            );
+            return acc;
+        }
+    }
+
+    if !acc.window_30d.is_empty() && acc.note.is_none() {
+        acc.note = Some(
+            "Local ~/.junie/sessions token analytics. Install/log into `central` (`central limit`) for live quota."
+                .to_owned(),
+        );
+    }
+    acc
+}
+
+fn scan_junie_dir(root: &Path, now_secs: u64) -> ScanAccumulator {
+    let mut acc = ScanAccumulator::default();
+    let sessions_dir = root.join("sessions");
+    if !sessions_dir.is_dir() {
+        return acc;
+    }
+    acc.data_path = Some(abbreviate_home(&sessions_dir));
+
+    let min_mtime = now_secs.saturating_sub(WINDOW_30D_SECS + MTIME_SLACK_SECS);
+    let Ok(entries) = fs::read_dir(&sessions_dir) else {
+        return acc;
+    };
+
+    let mut session_dirs: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if mtime >= min_mtime {
+            session_dirs.push((mtime, path));
+        }
+    }
+    session_dirs.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    session_dirs.truncate(MAX_FILES_PER_HARNESS);
+
+    let cutoff = now_secs.saturating_sub(WINDOW_30D_SECS);
+    for (dir_mtime, sdir) in session_dirs {
+        let agg = sdir.join("stats-aggregate.json");
+        let sum = sdir.join("summary.json");
+        let parsed = if agg.is_file() {
+            read_bounded_string(&agg, MAX_JSON_DOC_BYTES).and_then(|text| {
+                parse_junie_session_stats_json(&text, dir_mtime, cutoff, now_secs, &mut acc)
+            })
+        } else if sum.is_file() {
+            read_bounded_string(&sum, MAX_JSON_DOC_BYTES).and_then(|text| {
+                parse_junie_session_stats_json(&text, dir_mtime, cutoff, now_secs, &mut acc)
+            })
+        } else {
+            None
+        };
+        if parsed == Some(true) {
+            acc.sessions_30d = acc.sessions_30d.saturating_add(1);
+        }
+    }
+
+    if !acc.window_30d.is_empty() {
+        acc.source = Some(UsageSource::LocalLogs);
+    }
+    acc
+}
+
+fn read_bounded_string(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn parse_junie_session_stats_json(
+    raw: &str,
+    fallback_ts: u64,
+    cutoff_secs: u64,
+    now_secs: u64,
+    acc: &mut ScanAccumulator,
+) -> Option<bool> {
+    let root = serde_json::from_str::<Value>(raw).ok()?;
+    let ts = root
+        .get("eventsModifiedAt")
+        .or_else(|| root.get("lastPromptAt"))
+        .or_else(|| root.get("updatedAt"))
+        .or_else(|| root.get("createdAt"))
+        .and_then(parse_json_timestamp)
+        .unwrap_or(fallback_ts);
+    if ts < cutoff_secs {
+        return Some(false);
+    }
+
+    let models = root
+        .pointer("/stats/byModel")
+        .or_else(|| root.pointer("/mainAgent/modelUsage"))
+        .or_else(|| root.get("byModel"))
+        .and_then(Value::as_array)?;
+
+    let mut had_events = false;
+    for entry in models {
+        let input = json_u64(entry, "inputTokens");
+        let cache_read =
+            json_u64(entry, "cacheInputTokens").max(json_u64(entry, "cacheReadTokens"));
+        let cache_write =
+            json_u64(entry, "cacheCreateTokens").max(json_u64(entry, "cacheCreateInputTokens"));
+        let output = json_u64(entry, "outputTokens");
+        let reasoning = json_u64(entry, "reasoningTokens");
+        if input == 0 && cache_read == 0 && cache_write == 0 && output == 0 && reasoning == 0 {
+            continue;
+        }
+        let model = entry
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("junie")
+            .to_owned();
+        let calls = json_u64(entry, "calls").max(1);
+        let logged_cost = entry.get("cost").and_then(json_f64_flexible).unwrap_or(0.0);
+        let cost_usd = if logged_cost > 0.0 {
+            logged_cost
+        } else {
+            estimate_cost_usd(&model, input, output, cache_read, cache_write, reasoning)
+        };
+        let event = UsageEvent {
+            timestamp: ts,
+            model,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            reasoning,
+            cost_usd,
+        };
+        acc.record_with_calls(&event, calls, now_secs);
+        had_events = true;
+    }
+    Some(had_events)
+}
+
+fn parse_central_limit_json(
+    raw: &str,
+    now_secs: u64,
+) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+    let trimmed = raw.trim();
+    let json_slice = trimmed
+        .find('{')
+        .map(|idx| &trimmed[idx..])
+        .unwrap_or(trimmed);
+    let root = serde_json::from_str::<Value>(json_slice).ok()?;
+
+    let license = root
+        .get("licenseName")
+        .or_else(|| root.get("planName"))
+        .or_else(|| root.get("plan"))
+        .or_else(|| root.get("tier"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let plan = Some(format_jetbrains_plan(license));
+
+    let resets_at = root
+        .get("refillNext")
+        .and_then(parse_json_timestamp)
+        .or_else(|| {
+            root.get("nextRefill").and_then(|nr| {
+                parse_json_timestamp(nr).or_else(|| nr.get("next").and_then(parse_json_timestamp))
+            })
+        })
+        .or_else(|| root.get("resetsAt").and_then(parse_json_timestamp))
+        .or_else(|| root.get("resets_at").and_then(parse_json_timestamp));
+
+    let credit_hint = root.get("maxDollars").is_some() || root.get("usedDollars").is_some();
+    let quotas = extract_jetbrains_quotas(&root, resets_at, credit_hint, now_secs)?;
+    Some((plan, quotas))
+}
+
+fn parse_jetbrains_quota_xml(
+    xml: &str,
+    now_secs: u64,
+) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+    let quota_raw = extract_xml_option_value(xml, "quotaInfo")?;
+    let quota_json = decode_xml_entities(&quota_raw);
+    let root = serde_json::from_str::<Value>(&quota_json).ok()?;
+
+    // Skip licenses whose subscription expiration (`until`) is already in the past.
+    if let Some(until_ts) = root.get("until").and_then(parse_json_timestamp)
+        && until_ts <= now_secs
+    {
+        return None;
+    }
+
+    let resets_at = extract_xml_option_value(xml, "nextRefill")
+        .map(|s| decode_xml_entities(&s))
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|nr| {
+            nr.get("next")
+                .and_then(parse_json_timestamp)
+                .or_else(|| parse_json_timestamp(&nr))
+        });
+
+    let quotas = extract_jetbrains_quotas(&root, resets_at, false, now_secs)?;
+    Some((Some("JetBrains AI".to_owned()), quotas))
+}
+
+fn extract_jetbrains_quotas(
+    root: &Value,
+    resets_at: Option<u64>,
+    credit_hint: bool,
+    now_secs: u64,
+) -> Option<Vec<QuotaWindow>> {
+    let mut quotas = Vec::new();
+
+    let tariff = root.get("tariffQuota").filter(|v| v.is_object());
+    let max_val = tariff
+        .and_then(|t| t.get("maximum").or_else(|| t.get("total")))
+        .and_then(json_f64_flexible)
+        .or_else(|| {
+            root.get("maxDollars")
+                .or_else(|| root.get("maximum"))
+                .or_else(|| root.get("total"))
+                .or_else(|| root.get("limit"))
+                .and_then(json_f64_flexible)
+        });
+    let cur_val = tariff
+        .and_then(|t| t.get("current").or_else(|| t.get("used")))
+        .and_then(json_f64_flexible)
+        .or_else(|| {
+            root.get("usedDollars")
+                .or_else(|| root.get("current"))
+                .or_else(|| root.get("used"))
+                .and_then(json_f64_flexible)
+        });
+    let avail_val = tariff
+        .and_then(|t| t.get("available").or_else(|| t.get("remaining")))
+        .and_then(json_f64_flexible)
+        .or_else(|| {
+            root.get("available")
+                .or_else(|| root.get("remaining"))
+                .and_then(json_f64_flexible)
+        });
+
+    if let Some(maximum) = max_val.filter(|&m| m > 0.0) {
+        let is_credit_scale = credit_hint || maximum < 10_000.0;
+        let used = match (cur_val, avail_val) {
+            (Some(c), _) => c.max(0.0),
+            (None, Some(a)) => (maximum - a.max(0.0)).max(0.0),
+            (None, None) => 0.0,
+        };
+        let remaining = avail_val
+            .map(|a| a.max(0.0))
+            .unwrap_or_else(|| (maximum - used).max(0.0));
+
+        let expired = resets_at.is_some_and(|ts| ts <= now_secs);
+        let used_percent = if expired {
+            0.0
+        } else {
+            ((used / maximum) * 100.0).clamp(0.0, 100.0) as f32
+        };
+        let detail = if expired {
+            "Window reset".to_owned()
+        } else {
+            format_jetbrains_quota_detail(remaining, maximum, is_credit_scale)
+        };
+        quotas.push(QuotaWindow {
+            label: "Monthly quota".to_owned(),
+            used_percent,
+            resets_at_unix: (!expired).then_some(resets_at).flatten(),
+            detail,
+            live: true,
+        });
+    }
+
+    if let Some(top_up) = root.get("topUpQuota").filter(|v| v.is_object()) {
+        let top_max = top_up
+            .get("maximum")
+            .or_else(|| top_up.get("total"))
+            .and_then(json_f64_flexible)
+            .unwrap_or(0.0);
+        let top_cur = top_up
+            .get("current")
+            .or_else(|| top_up.get("used"))
+            .and_then(json_f64_flexible);
+        let top_avail = top_up
+            .get("available")
+            .or_else(|| top_up.get("remaining"))
+            .and_then(json_f64_flexible);
+        let has_top_up = top_max > 0.0 || top_avail.is_some_and(|a| a > 0.0);
+        if has_top_up {
+            let eff_max = if top_max > 0.0 {
+                top_max
+            } else {
+                top_avail.unwrap_or(0.0) + top_cur.unwrap_or(0.0)
+            };
+            if eff_max > 0.0 {
+                let is_credit_scale = credit_hint || eff_max < 10_000.0;
+                let rem = top_avail
+                    .map(|a| a.max(0.0))
+                    .unwrap_or_else(|| (eff_max - top_cur.unwrap_or(0.0).max(0.0)).max(0.0));
+                let used = top_cur
+                    .map(|c| c.max(0.0))
+                    .unwrap_or_else(|| (eff_max - rem).max(0.0));
+                let used_percent = ((used / eff_max) * 100.0).clamp(0.0, 100.0) as f32;
+                quotas.push(QuotaWindow {
+                    label: "Top-up quota".to_owned(),
+                    used_percent,
+                    resets_at_unix: None,
+                    detail: format_jetbrains_quota_detail(rem, eff_max, is_credit_scale),
+                    live: true,
+                });
+            }
+        }
+    }
+
+    (!quotas.is_empty()).then_some(quotas)
+}
+
+fn format_jetbrains_quota_detail(remaining: f64, maximum: f64, is_credit_scale: bool) -> String {
+    let (rem_tokens, max_tokens, rem_credits, max_credits) = if is_credit_scale {
+        let rt = (remaining * JETBRAINS_TOKENS_PER_CREDIT).round().max(0.0) as u64;
+        let mt = (maximum * JETBRAINS_TOKENS_PER_CREDIT).round().max(0.0) as u64;
+        (rt, mt, remaining, maximum)
+    } else {
+        let rt = remaining.round().max(0.0) as u64;
+        let mt = maximum.round().max(0.0) as u64;
+        (
+            rt,
+            mt,
+            remaining / JETBRAINS_TOKENS_PER_CREDIT,
+            maximum / JETBRAINS_TOKENS_PER_CREDIT,
+        )
+    };
+
+    if rem_tokens == 0 || rem_credits < 0.005 {
+        format!(
+            "0 / {} tok left (0.00 / {max_credits:.2} credits · limit reached)",
+            format_tokens(max_tokens)
+        )
+    } else {
+        format!(
+            "{} / {} tok left ({rem_credits:.2} / {max_credits:.2} credits)",
+            format_tokens(rem_tokens),
+            format_tokens(max_tokens)
+        )
+    }
+}
+
+fn format_jetbrains_plan(license: Option<&str>) -> String {
+    let Some(lic) = license.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "JetBrains AI".to_owned();
+    };
+    let lower = lic.to_ascii_lowercase();
+    if lower.starts_with("jetbrains") || lower.starts_with("junie") {
+        lic.to_owned()
+    } else if lower.starts_with("ai ") {
+        format!("JetBrains {lic}")
+    } else {
+        format!("JetBrains AI · {lic}")
+    }
+}
+
+fn extract_xml_option_value(xml: &str, option_name: &str) -> Option<String> {
+    let needle_double = format!("name=\"{option_name}\"");
+    let needle_single = format!("name='{option_name}'");
+    let pos = xml
+        .find(&needle_double)
+        .or_else(|| xml.find(&needle_single))?;
+    let tail = &xml[pos..];
+    let tag_end = tail.find("/>").or_else(|| tail.find('>'))?;
+    let tag = &tail[..tag_end];
+    if let Some(val_idx) = tag.find("value=\"") {
+        let after = &tag[val_idx + 7..];
+        let end = after.find('"')?;
+        return Some(after[..end].to_owned());
+    }
+    if let Some(val_idx) = tag.find("value='") {
+        let after = &tag[val_idx + 7..];
+        let end = after.find('\'')?;
+        return Some(after[..end].to_owned());
+    }
+    None
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            match entity {
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "amp" => out.push('&'),
+                "#10" | "#xA" | "#xa" => out.push('\n'),
+                "#13" | "#xD" | "#xd" => out.push('\r'),
+                "#9" | "#x9" => out.push('\t'),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    if let Ok(code) = u32::from_str_radix(&entity[2..], 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                    }
+                }
+                _ if entity.starts_with('#') => {
+                    if let Ok(code) = entity[1..].parse::<u32>()
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                    }
+                }
+                _ => {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn json_f64_flexible(val: &Value) -> Option<f64> {
+    if let Some(n) = val.as_f64() {
+        return n.is_finite().then_some(n);
+    }
+    if let Some(s) = val.as_str() {
+        return s.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Timestamp & pricing helpers (zero external dependencies)
 // ---------------------------------------------------------------------------
 
@@ -3580,9 +4470,14 @@ pub fn estimate_cost_usd(
         } else {
             (0.80, 4.0, 0.08, 1.0)
         }
-    } else if m.contains("codex-mini") || m.contains("gpt-5-mini") || m.contains("gpt-4.1-mini") {
+    } else if m.contains("codex-mini")
+        || m.contains("gpt-5-mini")
+        || m.contains("gpt-4.1-mini")
+        || m.contains("luna")
+        || m.contains("terra")
+    {
         (0.40, 1.60, 0.10, 0.40)
-    } else if m.contains("gpt-5") || m.contains("codex") {
+    } else if m.contains("gpt-6") || m.contains("gpt-5") || m.contains("codex") {
         (1.75, 14.0, 0.175, 1.75)
     } else if m.contains("o4-mini") || m.contains("o3-mini") {
         (1.10, 4.40, 0.275, 1.10)

@@ -569,7 +569,8 @@ pub(crate) fn normalize_harness_key(raw: &str) -> String {
         "open-code" | "open_code" | "opencode" => "opencode".to_owned(),
         "gemini-cli" | "gemini_cli" | "gemini" => "gemini".to_owned(),
         "agy" | "antigravity" | "google-antigravity" => "antigravity".to_owned(),
-        "jetbrains-junie" | "jetbrains_junie" | "junie" => "junie".to_owned(),
+        "jetbrains-junie" | "jetbrains_junie" | "junie" | "jetbrains-ai" | "jetbrains_ai"
+        | "central" | "jetbrains-central" | "jetbrains_central" => "junie".to_owned(),
         "copilot" | "github-copilot" | "github_copilot" | "gh-copilot" => "copilot".to_owned(),
         "kiro" | "kiro-cli" | "kiro_cli" => "kiro".to_owned(),
         other => other.to_owned(),

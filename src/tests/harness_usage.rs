@@ -637,4 +637,201 @@ fn extracts_semver_tokens_and_validates_headers_and_keys() {
     assert_eq!(normalize_harness_key("github-copilot"), "copilot");
     assert_eq!(normalize_harness_key("gh-copilot"), "copilot");
     assert_eq!(normalize_harness_key("kiro-cli"), "kiro");
+    assert_eq!(normalize_harness_key("central"), "junie");
+    assert_eq!(normalize_harness_key("jetbrains-junie"), "junie");
+    assert_eq!(normalize_harness_key("jetbrains-ai"), "junie");
+}
+
+#[test]
+fn opencode_auth_candidates_prioritize_active_go_and_skip_generic_labels() {
+    let raw_export = r#"INFO Checking accounts...
+    [
+        {"id": "0", "integrationID": "opencode", "label": "Broken", "active": true, "value": {}},
+        {"id": "1", "integrationID": "opencode", "label": "OpenCode", "active": true, "value": {"type": "api", "key": "sk-active-oc"}},
+        {"id": "2", "integrationID": "opencode-go", "label": "ACME", "active": true, "value": {"type": "api", "key": "sk-active-go"}},
+        {"id": "3", "integrationID": "opencode", "label": "Old", "active": false, "value": {"key": "sk-inactive"}}
+    ]"#;
+    let candidates = parse_opencode_auth_export_candidates(raw_export);
+    assert_eq!(candidates.len(), 3);
+    assert_eq!(candidates[0].0, "sk-active-go");
+    assert_eq!(candidates[0].1.as_deref(), Some("ACME"));
+    assert_eq!(candidates[1].0, "sk-active-oc");
+    assert_eq!(candidates[1].1, None);
+    assert_eq!(candidates[2].0, "sk-inactive");
+
+    assert_eq!(format_opencode_go_plan(None), "OpenCode Go");
+    assert_eq!(format_opencode_go_plan(Some("OpenCode")), "OpenCode Go");
+    assert_eq!(format_opencode_go_plan(Some("ACME")), "OpenCode Go · ACME");
+
+    let auth_file = r#"{
+        "opencode": {"type": "api", "key": "sk-zen"},
+        "opencode-go": {"type": "api", "key": "sk-go"}
+    }"#;
+    assert_eq!(
+        parse_opencode_auth_file_candidates(auth_file),
+        vec!["sk-go".to_owned(), "sk-zen".to_owned()]
+    );
+}
+
+#[test]
+fn parses_central_limit_json_with_string_credits_and_top_up() {
+    let now = parse_timestamp_secs("2026-12-16T17:00:00Z").unwrap();
+    let sample = r#"{
+        "email": "dev@example.com",
+        "licenseName": "Acme Corp",
+        "managed": false,
+        "usedDollars": "19.49",
+        "maxDollars": "20.00",
+        "tariffQuota": {
+            "current": "19.49",
+            "maximum": "20.00",
+            "available": "0.51"
+        },
+        "topUpQuota": {
+            "current": "0.00",
+            "maximum": "0.00",
+            "available": "0.00"
+        },
+        "refillLast": 1796083200000,
+        "refillNext": 1798761599999
+    }"#;
+
+    let (plan, quotas) = parse_central_limit_json(sample, now).expect("parsed central limit");
+    assert_eq!(plan.as_deref(), Some("JetBrains AI · Acme Corp"));
+    assert_eq!(quotas.len(), 1);
+    assert_eq!(quotas[0].label, "Monthly quota");
+    assert!((quotas[0].used_percent - 97.45).abs() < 0.05);
+    assert_eq!(
+        quotas[0].detail,
+        "51K / 2.00M tok left (0.51 / 20.00 credits)"
+    );
+    assert_eq!(quotas[0].resets_at_unix, Some(1_798_761_599));
+    assert!(quotas[0].live);
+
+    let with_topup = r#"{
+        "licenseName": "AI Ultimate",
+        "usedDollars": "35.00",
+        "maxDollars": "35.00",
+        "tariffQuota": {"current": "35.00", "maximum": "35.00", "available": "0.00"},
+        "topUpQuota": {"current": "2.50", "maximum": "10.00", "available": "7.50"},
+        "refillNext": 1798761599999
+    }"#;
+    let (u_plan, u_quotas) = parse_central_limit_json(with_topup, now).expect("parsed topup");
+    assert_eq!(u_plan.as_deref(), Some("JetBrains AI Ultimate"));
+    assert_eq!(u_quotas.len(), 2);
+    assert!((u_quotas[0].used_percent - 100.0).abs() < 0.01);
+    assert!(u_quotas[0].detail.contains("limit reached"));
+    assert_eq!(u_quotas[1].label, "Top-up quota");
+    assert!((u_quotas[1].used_percent - 25.0).abs() < 0.01);
+    assert_eq!(
+        u_quotas[1].detail,
+        "750K / 1.00M tok left (7.50 / 10.00 credits)"
+    );
+}
+
+#[test]
+fn parses_jetbrains_ide_quota_xml_and_handles_reset_or_expired_license() {
+    let xml = r#"<application>
+  <component name="AIAssistantQuotaManager2">
+    <option name="nextRefill" value="{&#10;    &quot;type&quot;: &quot;Known&quot;,&#10;    &quot;next&quot;: &quot;2026-10-18T08:00:51.562Z&quot;,&#10;    &quot;tariff&quot;: {&#10;        &quot;amount&quot;: &quot;2000000&quot;,&#10;        &quot;duration&quot;: &quot;PT720H&quot;&#10;    }&#10;}" />
+    <option name="quotaInfo" value="{&#10;    &quot;type&quot;: &quot;Available&quot;,&#10;    &quot;current&quot;: &quot;173226.29&quot;,&#10;    &quot;maximum&quot;: &quot;2000000&quot;,&#10;    &quot;until&quot;: &quot;2027-04-17T21:00:00Z&quot;,&#10;    &quot;tariffQuota&quot;: {&#10;        &quot;current&quot;: &quot;173226.29&quot;,&#10;        &quot;maximum&quot;: &quot;2000000&quot;,&#10;        &quot;available&quot;: &quot;1826773.71&quot;&#10;    },&#10;    &quot;topUpQuota&quot;: {&#10;        &quot;current&quot;: &quot;0&quot;,&#10;        &quot;maximum&quot;: &quot;0&quot;,&#10;        &quot;available&quot;: &quot;0&quot;&#10;    }&#10;}" />
+  </component>
+</application>"#;
+
+    let before_refill = parse_timestamp_secs("2026-10-01T00:00:00Z").unwrap();
+    let (plan, quotas) = parse_jetbrains_quota_xml(xml, before_refill).expect("parsed ide xml");
+    assert_eq!(plan.as_deref(), Some("JetBrains AI"));
+    assert_eq!(quotas.len(), 1);
+    assert!((quotas[0].used_percent - 8.66).abs() < 0.05);
+    assert_eq!(
+        quotas[0].detail,
+        "1.83M / 2.00M tok left (18.27 / 20.00 credits)"
+    );
+    assert!(quotas[0].resets_at_unix.is_some());
+
+    let after_refill = parse_timestamp_secs("2026-12-01T00:00:00Z").unwrap();
+    let (_, reset_quotas) = parse_jetbrains_quota_xml(xml, after_refill).expect("parsed reset xml");
+    assert_eq!(reset_quotas[0].used_percent, 0.0);
+    assert_eq!(reset_quotas[0].detail, "Window reset");
+    assert_eq!(reset_quotas[0].resets_at_unix, None);
+
+    let after_license_expiry = parse_timestamp_secs("2027-05-01T00:00:00Z").unwrap();
+    assert_eq!(parse_jetbrains_quota_xml(xml, after_license_expiry), None);
+}
+
+#[test]
+fn junie_scanner_reads_stats_aggregate_and_summary_sessions() {
+    let root = temp_dir("junie");
+    let s1 = root.join("sessions").join("session-recent");
+    let s2 = root.join("sessions").join("session-week");
+    let s_old = root.join("sessions").join("session-old");
+    fs::create_dir_all(&s1).unwrap();
+    fs::create_dir_all(&s2).unwrap();
+    fs::create_dir_all(&s_old).unwrap();
+
+    let now = parse_timestamp_secs("2026-12-16T18:00:00Z").unwrap();
+    let recent_ms = (now - 3_600) * 1_000;
+    let week_ms = (now - 3 * 86_400) * 1_000;
+    let old_ms = (now - 45 * 86_400) * 1_000;
+
+    let agg = format!(
+        r#"{{
+            "formatVersion": 4,
+            "updatedAt": {recent_ms},
+            "eventsModifiedAt": {recent_ms},
+            "stats": {{
+                "prompts": 10,
+                "byModel": [
+                    {{
+                        "model": "junie-lite/gpt-6-luna",
+                        "calls": 120,
+                        "cost": 0.0,
+                        "inputTokens": 40000,
+                        "cacheInputTokens": 600000,
+                        "cacheCreateTokens": 50000,
+                        "outputTokens": 10000
+                    }}
+                ]
+            }}
+        }}"#
+    );
+    fs::write(s1.join("stats-aggregate.json"), agg).unwrap();
+
+    let summary = format!(
+        r#"{{
+            "sessionId": "session-week",
+            "createdAt": {week_ms},
+            "lastPromptAt": {week_ms},
+            "mainAgent": {{
+                "modelUsage": [
+                    {{
+                        "model": "claude-sonnet-4-6",
+                        "cost": 1.25,
+                        "inputTokens": 20000,
+                        "cacheInputTokens": 100000,
+                        "cacheCreateTokens": 10000,
+                        "outputTokens": 5000
+                    }}
+                ]
+            }}
+        }}"#
+    );
+    fs::write(s2.join("summary.json"), summary).unwrap();
+
+    let old_agg = format!(
+        r#"{{"updatedAt":{old_ms},"eventsModifiedAt":{old_ms},"stats":{{"byModel":[{{"model":"gpt-5","calls":5,"inputTokens":99999,"outputTokens":99999}}]}}}}"#
+    );
+    fs::write(s_old.join("stats-aggregate.json"), old_agg).unwrap();
+
+    let acc = scan_junie_dir(&root, now);
+    assert_eq!(acc.source, Some(UsageSource::LocalLogs));
+    assert_eq!(acc.sessions_30d, 2);
+    assert_eq!(acc.window_5h.messages, 120);
+    assert_eq!(acc.window_5h.total_tokens(), 700_000);
+    assert_eq!(acc.window_7d.messages, 121);
+    assert_eq!(acc.window_7d.total_tokens(), 835_000);
+    assert_eq!(acc.window_30d.total_tokens(), 835_000);
+    assert!(acc.window_30d.estimated_cost_usd > 1.25);
+
+    let _ = fs::remove_dir_all(&root);
 }

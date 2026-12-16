@@ -261,6 +261,11 @@ fn executable_search_dirs() -> Vec<PathBuf> {
             let local = PathBuf::from(local);
             push_unique_dir(&mut dirs, local.join("pnpm"));
             push_unique_dir(&mut dirs, local.join("Volta").join("bin"));
+            push_unique_dir(&mut dirs, local.join("mise").join("shims"));
+            push_unique_dir(
+                &mut dirs,
+                local.join("Microsoft").join("WinGet").join("Links"),
+            );
         }
         if let Some(home) = std::env::var_os("USERPROFILE") {
             let home = PathBuf::from(home);
@@ -300,12 +305,7 @@ fn find_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> bool {
 
 fn resolve_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     #[cfg(windows)]
-    let candidates: Vec<String> = vec![
-        name.to_owned(),
-        format!("{name}.exe"),
-        format!("{name}.cmd"),
-        format!("{name}.bat"),
-    ];
+    let candidates = windows_executable_candidates(name);
     #[cfg(not(windows))]
     let candidates: [&str; 1] = [name];
 
@@ -330,6 +330,32 @@ fn resolve_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(any(windows, test))]
+fn windows_executable_candidates(name: &str) -> Vec<String> {
+    let has_win_ext = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("exe")
+                || ext.eq_ignore_ascii_case("cmd")
+                || ext.eq_ignore_ascii_case("bat")
+                || ext.eq_ignore_ascii_case("com")
+        });
+    if has_win_ext {
+        vec![name.to_owned()]
+    } else {
+        // Never match an extensionless file on Windows: npm/pnpm/yarn drop a
+        // POSIX `#!/bin/sh` shim next to `<name>.cmd`, which `CreateProcessW`
+        // cannot execute (`ERROR_BAD_EXE_FORMAT`).
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            format!("{name}.bat"),
+            format!("{name}.com"),
+        ]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

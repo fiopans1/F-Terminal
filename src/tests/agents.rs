@@ -257,3 +257,35 @@ fn recognizes_antigravity_and_discovers_custom_presets() {
             .any(|agent| agent.command == "my-custom-agent-bin")
     );
 }
+
+#[test]
+fn windows_candidates_skip_extensionless_posix_shims() {
+    assert_eq!(
+        windows_executable_candidates("opencode"),
+        vec![
+            "opencode.exe".to_owned(),
+            "opencode.cmd".to_owned(),
+            "opencode.bat".to_owned(),
+            "opencode.com".to_owned(),
+        ]
+    );
+    assert_eq!(
+        windows_executable_candidates("junie.bat"),
+        vec!["junie.bat".to_owned()]
+    );
+
+    #[cfg(windows)]
+    {
+        let dir =
+            std::env::temp_dir().join(format!("f-terminal-win-shim-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create shim dir");
+        fs::write(dir.join("opencode"), "#!/bin/sh\necho posix\n").unwrap();
+        fs::write(dir.join("opencode.cmd"), "@echo off\r\necho win\r\n").unwrap();
+
+        let resolved = resolve_executable_in_dirs("opencode", std::slice::from_ref(&dir));
+        assert_eq!(resolved, Some(dir.join("opencode.cmd")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

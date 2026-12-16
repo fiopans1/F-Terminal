@@ -223,7 +223,8 @@ y reinicia F-Terminal.
 En **Agent Center** (`Cmd+Shift+A` / `Ctrl+Shift+A`, tecla `U`), la vista
 **Subscriptions** detecta automáticamente los agentes instalados y consulta sus
 cuotas en vivo y registros locales sin necesidad de configuración previa
-(Antigravity, OpenCode Go, Claude Code, Codex CLI, Gemini CLI y GitHub Copilot).
+(Antigravity, OpenCode Go, Claude Code, Codex CLI, Gemini CLI, GitHub Copilot y
+Junie / JetBrains Central).
 Opcionalmente puedes sobreescribir el nombre del plan, indicar el coste mensual
 o definir presupuestos personalizados para cualquier harness:
 

@@ -224,7 +224,8 @@ and restart F-Terminal.
 In **Agent Center** (`Cmd+Shift+A` / `Ctrl+Shift+A`, press `U`), the
 **Subscriptions** view automatically detects installed agents and queries live
 subscription quotas and local logs with zero configuration (Antigravity,
-OpenCode Go, Claude Code, Codex CLI, Gemini CLI, and GitHub Copilot). You can
+OpenCode Go, Claude Code, Codex CLI, Gemini CLI, GitHub Copilot, and Junie /
+JetBrains Central). You can
 optionally override the plan label, record a monthly price, or define custom
 quota targets for any harness:
 
