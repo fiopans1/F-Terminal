@@ -109,3 +109,64 @@ fn partial_row_update_matches_a_full_rebuild() {
     assert_eq!(frame.cursor, rebuilt.cursor);
     assert_eq!(frame.background, rebuilt.background);
 }
+
+#[test]
+fn plain_ascii_rows_skip_cell_span_allocation() {
+    let frame = frame_for(b"plain ascii");
+    assert!(frame.rows[0].cells.is_empty());
+}
+
+#[test]
+fn non_ascii_wide_and_combining_cells_record_exact_columns() {
+    let size = GridSize { cols: 20, lines: 4 };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut term, "a\u{f17a} e\u{0301}界Z".as_bytes());
+    let frame = build(&term, &Theme::tokyo_night());
+    let row = &frame.rows[0];
+
+    let cell_text = |index: usize| {
+        let span = row.cells[index];
+        &row.text[span.byte_start as usize..span.byte_end as usize]
+    };
+
+    assert_eq!(row.cells[0].col, 0);
+    assert_eq!(row.cells[0].width, 1);
+    assert_eq!(cell_text(0), "a");
+
+    assert_eq!(row.cells[1].col, 1);
+    assert_eq!(row.cells[1].width, 1);
+    assert_eq!(cell_text(1), "\u{f17a}");
+
+    assert_eq!(row.cells[2].col, 2);
+    assert_eq!(cell_text(2), " ");
+
+    assert_eq!(row.cells[3].col, 3);
+    assert_eq!(row.cells[3].width, 1);
+    assert_eq!(cell_text(3), "e\u{0301}");
+
+    assert_eq!(row.cells[4].col, 4);
+    assert_eq!(row.cells[4].width, 2);
+    assert_eq!(cell_text(4), "界");
+
+    assert_eq!(row.cells[5].col, 6);
+    assert_eq!(row.cells[5].width, 1);
+    assert_eq!(cell_text(5), "Z");
+    assert_eq!(frame.cursor.unwrap().col, 7);
+}
+
+#[test]
+fn partial_row_update_clears_cell_spans_when_row_becomes_ascii() {
+    let size = GridSize { cols: 10, lines: 2 };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut term, "界ok".as_bytes());
+    let theme = Theme::tokyo_night();
+    let mut frame = build(&term, &theme);
+    assert!(!frame.rows[0].cells.is_empty());
+
+    parser.advance(&mut term, b"\r\x1b[Kplain");
+    update_rows(&term, &theme, &mut frame, &[0]);
+    assert!(frame.rows[0].cells.is_empty());
+    assert_eq!(frame.rows[0].text.trim_end(), "plain");
+}

@@ -372,3 +372,26 @@ fn restored_history_keeps_the_new_prompt_after_the_last_line() {
     assert!(row_text(1).starts_with("second"));
     assert!(row_text(2).starts_with("prompt$"));
 }
+
+#[test]
+fn scrollback_export_trims_trailing_blank_rows_before_cursor() {
+    let size = GridSize {
+        cols: 40,
+        lines: 10,
+    };
+    let mut term = Term::new(TermConfig::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut term, b"first\r\n\r\nsecond\r\n\r\n\r\nprompt$ ");
+
+    let ansi = ansi_from_grid(term.grid(), size, Theme::foundry()).unwrap();
+    let history = ansi.strip_prefix(SCROLLBACK_MAGIC).unwrap();
+    assert_eq!(history.matches("\r\n").count(), 3);
+    assert!(history.contains("first"));
+    assert!(history.contains("second"));
+
+    let mut blank_only = Term::new(TermConfig::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut blank_only, b"\r\n\r\n\r\nprompt$ ");
+    let blank_ansi = ansi_from_grid(blank_only.grid(), size, Theme::foundry()).unwrap();
+    assert_eq!(blank_ansi, SCROLLBACK_MAGIC);
+}

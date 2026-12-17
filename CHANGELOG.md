@@ -18,6 +18,20 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Fixed
 
+- Alineación del cursor y del texto con prompts personalizados (Oh My Posh,
+  Starship, Powerlevel10k, Nerd Fonts, emojis y caracteres anchos) y al
+  restaurar sesiones:
+  - El renderizador de filas de terminal ancla ahora los glifos con avances
+    distintos al ancho de celda (iconos de fuentes de respaldo, Powerline,
+    emojis, CJK o pesos negrita/cursiva) a su columna exacta del grid, evitando
+    que el texto, el cursor, los fondos SGR y los prompts derechos se desfasen
+    o se recorten en el borde derecho.
+  - Al restaurar sesiones se recortan filas en blanco finales sobre el cursor,
+    se garantiza un inicio limpio en columna 0 con cursor visible al final del
+    historial, las respuestas de protocolo VT (como DSR `\x1b[6n`) se envían
+    de forma síncrona antes de cualquier entrada en cola o evento de foco, y en
+    Windows ConPTY se sincroniza el handshake inicial de herencia de cursor y
+    el redimensionado vertical con el scrollback restaurado.
 - Detección de la suscripción de **OpenCode Go** en **Subscriptions** (`U`): en
   Windows `resolve_executable` ya no selecciona el shim POSIX sin extensión que
   `npm`/`pnpm`/`yarn` colocan junto a `<bin>.cmd` (lo que impedía ejecutar

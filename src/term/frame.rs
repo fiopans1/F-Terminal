@@ -27,6 +27,23 @@ pub struct Row {
     /// Background color runs, in columns.
     pub backgrounds: Vec<Background>,
     pub decorations: Vec<Decoration>,
+    /// Per-cell column mapping populated when a row has non-ASCII, wide,
+    /// spacer, or combining-mark cells. Empty for plain 1-byte-per-column
+    /// ASCII rows and editor/diff rows.
+    pub cells: Vec<CellSpan>,
+}
+
+/// One terminal cell cluster stored inside `Row::text`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellSpan {
+    /// Starting terminal grid column of this cell.
+    pub col: u16,
+    /// Number of terminal columns occupied by this cell (1 or 2).
+    pub width: u8,
+    /// Start byte offset in `Row::text`.
+    pub byte_start: u32,
+    /// End byte offset in `Row::text`.
+    pub byte_end: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +169,7 @@ pub fn update_rows<T: EventListener>(
             row.runs.clear();
             row.backgrounds.clear();
             row.decorations.clear();
+            row.cells.clear();
             let line = Line(index as i32 - content.display_offset as i32);
             let cells = &term.grid()[line];
             for col in 0..cols {
@@ -200,27 +218,67 @@ fn push_cell(
     // with the same color as the TUI, including explicit SGR backgrounds.
     push_background(row, point.column.0, point.column.0 + 1, bg);
 
-    let is_spacer = cell
-        .flags
-        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
-    if !is_spacer {
-        let hidden = cell.flags.contains(Flags::HIDDEN);
+    let is_wide_spacer = cell.flags.contains(Flags::WIDE_CHAR_SPACER);
+    let is_leading_spacer = cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
+    let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+    let hidden = cell.flags.contains(Flags::HIDDEN);
+    let zerowidth = if hidden || is_leading_spacer {
+        None
+    } else {
+        cell.zerowidth()
+    };
+    let character = if hidden || is_leading_spacer {
+        ' '
+    } else {
+        cell.c
+    };
+    let needs_cells = !row.cells.is_empty()
+        || is_wide_spacer
+        || is_leading_spacer
+        || is_wide
+        || !character.is_ascii()
+        || zerowidth.is_some()
+        || point.column.0 != row.text.len();
+
+    if needs_cells && row.cells.is_empty() {
+        row.cells.reserve(row.text.len() + 1);
+        for column in 0..row.text.len() {
+            row.cells.push(CellSpan {
+                col: column as u16,
+                width: 1,
+                byte_start: column as u32,
+                byte_end: (column + 1) as u32,
+            });
+        }
+    }
+
+    if !is_wide_spacer {
         let font = cell.flags & (Flags::BOLD | Flags::ITALIC);
-        let character = if hidden { ' ' } else { cell.c };
+        let byte_start = row.text.len();
         push_char(row, character, fg, font);
 
-        if !hidden && let Some(zerowidth) = cell.zerowidth() {
+        if let Some(zerowidth) = zerowidth {
             for character in zerowidth {
                 push_char(row, *character, fg, font);
             }
         }
+        let byte_end = row.text.len();
+        if needs_cells {
+            row.cells.push(CellSpan {
+                col: point.column.0 as u16,
+                width: if is_wide { 2 } else { 1 },
+                byte_start: byte_start as u32,
+                byte_end: byte_end as u32,
+            });
+        }
         if !hidden
+            && !is_leading_spacer
             && cell
                 .flags
                 .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
         {
             let start = point.column.0;
-            let end = start + 1 + usize::from(cell.flags.contains(Flags::WIDE_CHAR));
+            let end = start + 1 + usize::from(is_wide);
             if cell.flags.intersects(Flags::ALL_UNDERLINES) {
                 let kind = if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
                     DecorationKind::DoubleUnderline

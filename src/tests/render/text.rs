@@ -84,6 +84,7 @@ fn test_frame(text: &str, theme: &Theme) -> Frame {
             runs: vec![Run::plain(0..text.len(), theme.foreground)],
             backgrounds: vec![],
             decorations: Vec::new(),
+            cells: Vec::new(),
         }],
         cols: 10,
         cursor: None,
@@ -359,6 +360,7 @@ fn reshapes_clean_rows_after_skipping_a_frame() {
     };
     let first_glyph = |pipeline: &TextPipeline| {
         pipeline.pane_buffers[&1].rows[0]
+            .primary
             .layout_runs()
             .next()
             .unwrap()
@@ -586,4 +588,247 @@ fn release_idle_caches_drops_buffers_and_rebuilds_cleanly() {
 
     let after = render_pipeline(&mut pipeline, &device, &queue, &scene, &theme, target);
     assert!(has_ink(&read_texture(&device, &queue, &after, 200, 60)));
+}
+
+#[test]
+fn plain_ascii_row_keeps_single_buffer_fast_path() {
+    let (device, queue) = test_device();
+    let config = Config::default();
+    let theme = Theme::foundry();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut pipeline = TextPipeline::new_isolated(&device, &queue, format, 1.0, &config);
+    let metrics = pipeline.cell_metrics();
+
+    let size = crate::term::GridSize { cols: 40, lines: 2 };
+    let mut term = alacritty_terminal::term::Term::new(
+        alacritty_terminal::term::Config::default(),
+        &size,
+        alacritty_terminal::event::VoidListener,
+    );
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut term, b"user@host:~$ git status");
+    let frame = crate::term::frame::build(&term, &theme);
+
+    let width = (size.cols as f32 * metrics.width).ceil();
+    let height = (size.lines as f32 * metrics.height).ceil();
+    let scene = Scene {
+        panes: vec![PaneLayer {
+            id: 1,
+            content: Rect::new(0.0, 0.0, width, height),
+            frame: &frame,
+            dirty: true,
+            dirty_rows: None,
+            scroll_shift: 0,
+            ghost: None,
+            text_occlusion: None,
+            dimmed: false,
+        }],
+        labels: Vec::new(),
+        quads: Vec::new(),
+    };
+    pipeline.update_viewport(&queue, width as u32, height as u32);
+    pipeline.prepare(&device, &queue, &scene, &theme);
+
+    assert_eq!(pipeline.pane_buffers[&1].rows[0].active_chunks, 0);
+}
+
+#[test]
+fn custom_prompt_icons_keep_typed_text_and_right_prompt_locked_to_grid() {
+    let (device, queue) = test_device();
+    let config = Config::default();
+    let theme = Theme::foundry();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut pipeline = TextPipeline::new_isolated(&device, &queue, format, 1.0, &config);
+    let metrics = pipeline.cell_metrics();
+
+    let size = crate::term::GridSize { cols: 80, lines: 2 };
+    let mut term = alacritty_terminal::term::Term::new(
+        alacritty_terminal::term::Config::default(),
+        &size,
+        alacritty_terminal::event::VoidListener,
+    );
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    // Simulate an Oh My Posh / Powerline prompt with Nerd Font icons, a typed
+    // command, and a right-aligned clock ending at the last column.
+    let prompt = concat!(
+        "\x1b[30;47m \u{f17a} User@HOST \x1b[0m",
+        "\x1b[37;46m\u{e0b0} \u{f015} ~ \x1b[0m",
+        "\x1b[36m\u{e0b0}\x1b[0m ",
+        "\x1b[93masdfghjkl\x1b[0m",
+        "\x1b[s\x1b[1;73H\x1b[34m13:21:34\x1b[0m\x1b[u"
+    );
+    parser.advance(&mut term, prompt.as_bytes());
+    let frame = crate::term::frame::build(&term, &theme);
+    let cursor = frame.cursor.expect("cursor visible");
+
+    let pane_w = (size.cols as f32 * metrics.width).ceil();
+    let pane_h = (size.lines as f32 * metrics.height).ceil();
+    let scene = Scene {
+        panes: vec![PaneLayer {
+            id: 1,
+            content: Rect::new(0.0, 0.0, pane_w, pane_h),
+            frame: &frame,
+            dirty: true,
+            dirty_rows: None,
+            scroll_shift: 0,
+            ghost: None,
+            text_occlusion: None,
+            dimmed: false,
+        }],
+        labels: Vec::new(),
+        quads: Vec::new(),
+    };
+    let texture = render_pipeline(
+        &mut pipeline,
+        &device,
+        &queue,
+        &scene,
+        &theme,
+        Target {
+            width: pane_w as u32,
+            height: pane_h as u32,
+            format,
+        },
+    );
+
+    let row_buf = &pipeline.pane_buffers[&1].rows[0];
+    if row_buf.active_chunks > 0 {
+        let chunks = &row_buf.chunks[..row_buf.active_chunks];
+        let typed = chunks
+            .iter()
+            .find(|chunk| {
+                chunk
+                    .buffer
+                    .lines
+                    .first()
+                    .is_some_and(|line| line.text().contains("asdfghjkl"))
+            })
+            .expect("typed command chunk");
+        assert_eq!(
+            typed.clip_end_col, cursor.col,
+            "typed command must end right at the cursor column"
+        );
+
+        let clock = chunks
+            .iter()
+            .find(|chunk| {
+                chunk
+                    .buffer
+                    .lines
+                    .first()
+                    .is_some_and(|line| line.text() == "13:21:34")
+            })
+            .expect("right-prompt clock chunk");
+        assert_eq!(clock.col, 72);
+        assert_eq!(clock.clip_end_col, 80);
+    } else {
+        let cells = row_cells_up_to(
+            &frame.rows[0],
+            frame.rows[0].text.trim_end_matches(' ').len(),
+        );
+        assert!(cell_buffer_is_aligned(
+            &row_buf.primary,
+            &cells,
+            metrics.width
+        ));
+    }
+
+    // Verify the right-most clock cell (col 79) actually has rasterized ink
+    // inside the pane instead of being pushed off the right edge.
+    let pixels = read_texture(&device, &queue, &texture, pane_w as u32, pane_h as u32);
+    let last_col_start = (78.0 * metrics.width).floor() as usize;
+    let last_col_end = (pane_w as usize).min((80.0 * metrics.width).ceil() as usize);
+    let mut right_ink = 0usize;
+    for y in 0..metrics.height.ceil() as usize {
+        for x in last_col_start..last_col_end {
+            let offset = (y * pane_w as usize + x) * 4;
+            if offset + 3 < pixels.len()
+                && (pixels[offset] > 10 || pixels[offset + 1] > 10 || pixels[offset + 2] > 10)
+            {
+                right_ink += 1;
+            }
+        }
+    }
+    assert!(
+        right_ink > 0,
+        "expected the right prompt last digits to render inside the pane"
+    );
+}
+
+#[test]
+fn wide_chars_and_emoji_keep_following_cells_at_exact_columns() {
+    let (device, queue) = test_device();
+    let config = Config::default();
+    let theme = Theme::foundry();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut pipeline = TextPipeline::new_isolated(&device, &queue, format, 1.0, &config);
+    let metrics = pipeline.cell_metrics();
+
+    let size = crate::term::GridSize { cols: 20, lines: 2 };
+    let mut term = alacritty_terminal::term::Term::new(
+        alacritty_terminal::term::Config::default(),
+        &size,
+        alacritty_terminal::event::VoidListener,
+    );
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut term, "a🤖b界c".as_bytes());
+    let frame = crate::term::frame::build(&term, &theme);
+    assert_eq!(frame.cursor.unwrap().col, 7);
+
+    let pane_w = (size.cols as f32 * metrics.width).ceil();
+    let pane_h = (size.lines as f32 * metrics.height).ceil();
+    let scene = Scene {
+        panes: vec![PaneLayer {
+            id: 1,
+            content: Rect::new(0.0, 0.0, pane_w, pane_h),
+            frame: &frame,
+            dirty: true,
+            dirty_rows: None,
+            scroll_shift: 0,
+            ghost: None,
+            text_occlusion: None,
+            dimmed: false,
+        }],
+        labels: Vec::new(),
+        quads: Vec::new(),
+    };
+    pipeline.update_viewport(&queue, pane_w as u32, pane_h as u32);
+    pipeline.prepare(&device, &queue, &scene, &theme);
+
+    let row_buf = &pipeline.pane_buffers[&1].rows[0];
+    if row_buf.active_chunks > 0 {
+        let chunks = &row_buf.chunks[..row_buf.active_chunks];
+        let b_chunk = chunks
+            .iter()
+            .find(|chunk| {
+                chunk
+                    .buffer
+                    .lines
+                    .first()
+                    .is_some_and(|line| line.text() == "b")
+            })
+            .expect("chunk for 'b'");
+        let c_chunk = chunks
+            .iter()
+            .find(|chunk| {
+                chunk
+                    .buffer
+                    .lines
+                    .first()
+                    .is_some_and(|line| line.text() == "c")
+            })
+            .expect("chunk for 'c'");
+        assert_eq!(b_chunk.col, 3);
+        assert_eq!(c_chunk.col, 6);
+    } else {
+        let cells = row_cells_up_to(
+            &frame.rows[0],
+            frame.rows[0].text.trim_end_matches(' ').len(),
+        );
+        assert!(cell_buffer_is_aligned(
+            &row_buf.primary,
+            &cells,
+            metrics.width
+        ));
+    }
 }

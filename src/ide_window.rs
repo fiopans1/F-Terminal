@@ -760,6 +760,9 @@ impl IdeWindow {
             let had_data = !self.pty_scratch.is_empty();
             if had_data {
                 term.terminal.feed(&self.pty_scratch);
+                for reply in term.terminal.take_pty_writes() {
+                    term.session.write(reply.as_bytes());
+                }
                 for reply in term.terminal.take_program_status_replies() {
                     term.session.write(reply.as_bytes());
                 }

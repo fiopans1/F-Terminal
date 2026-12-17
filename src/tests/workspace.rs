@@ -353,3 +353,17 @@ fn custom_titles_override_the_automatic_title() {
     assert_eq!(workspace.active_tab().unwrap().title, "New session");
     assert_eq!(workspace.active_tab().unwrap().custom_title, None);
 }
+
+#[test]
+fn startup_handshake_waits_for_cpr_ack_and_unblocks_on_non_dsr_output() {
+    let mut handshake = StartupHandshake::AwaitingDsr;
+    assert!(!handshake.advance(b"\x1b[6n", true));
+    assert_eq!(handshake, StartupHandshake::AwaitingAck);
+    assert!(handshake.advance(b"\x1b[?9001h\x1b[?1004h", false));
+    assert_eq!(handshake, StartupHandshake::Ready);
+    assert!(!handshake.advance(b"prompt$ ", false));
+
+    let mut plain = StartupHandshake::AwaitingDsr;
+    assert!(plain.advance(b"prompt$ ", false));
+    assert_eq!(plain, StartupHandshake::Ready);
+}

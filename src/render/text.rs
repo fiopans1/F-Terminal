@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -18,7 +19,7 @@ use crate::layout::Rect;
 use crate::render::font_cache;
 use crate::render::scene::{Label, Scene};
 use crate::term::color::Theme;
-use crate::term::frame::Row;
+use crate::term::frame::{CellSpan, Row};
 
 /// Size of a single terminal cell in physical pixels.
 #[derive(Clone, Copy, Debug)]
@@ -139,11 +140,28 @@ fn hash_label(text: &str, font_bits: u32, width_bits: u32, color: u32, bold: boo
     hasher.finish()
 }
 
-/// Glyphon based text renderer. Terminal panes each keep a shaped buffer so
-/// their text can be reused between frames. Chrome labels are cached by
+/// Glyphon based text renderer. Terminal panes each keep shaped row buffers
+/// so their text can be reused between frames. Chrome labels are cached by
 /// content and style because they repeat across frames.
+struct RowChunk {
+    col: usize,
+    clip_end_col: usize,
+    buffer: Buffer,
+}
+
+struct RowBuffers {
+    /// Whole-row shaped buffer used directly when every glyph stays aligned
+    /// with the terminal cell grid (the fast path for regular monospace rows).
+    primary: Buffer,
+    /// Column-anchored fallback chunks used whenever a row contains glyphs
+    /// whose shaped advance drifts from the grid (Nerd Font/Powerline icons,
+    /// emojis, CJK, fallback fonts, bold/italic width differences, or BiDi).
+    chunks: Vec<RowChunk>,
+    active_chunks: usize,
+}
+
 struct PaneTextBuffers {
-    rows: Vec<Buffer>,
+    rows: Vec<RowBuffers>,
     cols: usize,
     width_bits: u32,
     dimmed: bool,
@@ -164,6 +182,9 @@ pub struct TextPipeline {
 const MEASURE_CACHE_LIMIT: usize = 256;
 const LABEL_CACHE_LIMIT: usize = 256;
 const SWASH_RESET_INTERVAL: u32 = 128;
+/// Maximum horizontal deviation (in physical pixels) allowed before a terminal
+/// row switches from whole-row shaping to column-locked chunks.
+const GRID_DRIFT_TOLERANCE: f32 = 0.5;
 
 /// Basic shaping is cheaper and keeps the terminal grid aligned, but it
 /// deliberately skips font fallback. Any non-ASCII row may need a symbol,
@@ -358,7 +379,7 @@ impl TextPipeline {
                     .frame
                     .rows
                     .iter()
-                    .map(|_| new_row_buffer(font_system, *font_size, metrics.height))
+                    .map(|_| new_row_buffers(font_system, *font_size, metrics.height))
                     .collect();
                 pane_buffers.insert(
                     pane.id,
@@ -381,6 +402,7 @@ impl TextPipeline {
                 family,
                 font_size: *font_size,
                 metrics: *metrics,
+                cols: pane.frame.cols,
                 width: pane.content.width,
                 theme,
                 dimmed: pane.dimmed,
@@ -400,7 +422,7 @@ impl TextPipeline {
                             if let (Some(buffer), Some(source)) =
                                 (buffers.rows.get_mut(row), pane.frame.rows.get(row))
                             {
-                                fill_row_buffer(buffer, source, font_system, style);
+                                fill_row_buffers(buffer, source, font_system, style);
                             }
                         }
                     } else if shift < 0 {
@@ -410,7 +432,7 @@ impl TextPipeline {
                             if let (Some(buffer), Some(source)) =
                                 (buffers.rows.get_mut(row), pane.frame.rows.get(row))
                             {
-                                fill_row_buffer(buffer, source, font_system, style);
+                                fill_row_buffers(buffer, source, font_system, style);
                             }
                         }
                     }
@@ -423,13 +445,13 @@ impl TextPipeline {
                         if let (Some(buffer), Some(source)) =
                             (buffers.rows.get_mut(*row), pane.frame.rows.get(*row))
                         {
-                            fill_row_buffer(buffer, source, font_system, style);
+                            fill_row_buffers(buffer, source, font_system, style);
                         }
                     }
                 }
                 None => {
                     for (buffer, source) in buffers.rows.iter_mut().zip(&pane.frame.rows) {
-                        fill_row_buffer(buffer, source, font_system, style);
+                        fill_row_buffers(buffer, source, font_system, style);
                     }
                 }
             }
@@ -508,42 +530,65 @@ impl TextPipeline {
             let Some(buffers) = pane_buffers.get(&pane.id) else {
                 continue;
             };
-            for (row_index, buffer) in buffers.rows.iter().enumerate() {
+            let default_color =
+                Color::rgb(theme.foreground.r, theme.foreground.g, theme.foreground.b);
+            for (row_index, row_buffers) in buffers.rows.iter().enumerate() {
                 let top = pane.content.y + row_index as f32 * metrics.height;
                 if top + metrics.height > pane.content.bottom() + 0.5 {
                     break;
                 }
-                let mut area = TextArea {
-                    buffer,
-                    left: pane.content.x,
-                    top,
-                    scale: 1.0,
-                    bounds: TextBounds {
-                        left: pane.content.x.floor() as i32,
-                        top: top.floor() as i32,
-                        right: pane.content.right().ceil() as i32,
-                        bottom: (top + metrics.height).ceil() as i32,
-                    },
-                    default_color: Color::rgb(
-                        theme.foreground.r,
-                        theme.foreground.g,
-                        theme.foreground.b,
-                    ),
-                    custom_glyphs: &[],
-                };
-                if let Some(overlay) = pane.text_occlusion
-                    && overlay.y < top + metrics.height - 0.5
-                    && overlay.bottom() > top + 0.5
-                {
-                    let mut right = area.clone();
-                    area.bounds.right = area.bounds.right.min(overlay.x.floor() as i32);
-                    right.bounds.left = right.bounds.left.max(overlay.right().ceil() as i32);
-                    if right.bounds.left < right.bounds.right {
-                        pane_areas.push(right);
+                if row_buffers.active_chunks == 0 {
+                    let area = TextArea {
+                        buffer: &row_buffers.primary,
+                        left: pane.content.x,
+                        top,
+                        scale: 1.0,
+                        bounds: TextBounds {
+                            left: pane.content.x.floor() as i32,
+                            top: top.floor() as i32,
+                            right: pane.content.right().ceil() as i32,
+                            bottom: (top + metrics.height).ceil() as i32,
+                        },
+                        default_color,
+                        custom_glyphs: &[],
+                    };
+                    push_occluded_area(
+                        &mut pane_areas,
+                        area,
+                        top,
+                        metrics.height,
+                        pane.text_occlusion,
+                    );
+                } else {
+                    for chunk in &row_buffers.chunks[..row_buffers.active_chunks] {
+                        let left = pane.content.x + chunk.col as f32 * metrics.width;
+                        let right = (pane.content.x + chunk.clip_end_col as f32 * metrics.width)
+                            .min(pane.content.right());
+                        if left >= pane.content.right() || right <= left {
+                            continue;
+                        }
+                        let area = TextArea {
+                            buffer: &chunk.buffer,
+                            left,
+                            top,
+                            scale: 1.0,
+                            bounds: TextBounds {
+                                left: left.floor() as i32,
+                                top: top.floor() as i32,
+                                right: right.ceil() as i32,
+                                bottom: (top + metrics.height).ceil() as i32,
+                            },
+                            default_color,
+                            custom_glyphs: &[],
+                        };
+                        push_occluded_area(
+                            &mut pane_areas,
+                            area,
+                            top,
+                            metrics.height,
+                            pane.text_occlusion,
+                        );
                     }
-                }
-                if area.bounds.left < area.bounds.right {
-                    pane_areas.push(area);
                 }
             }
         }
@@ -647,10 +692,41 @@ impl TextPipeline {
     }
 }
 
+fn push_occluded_area<'a>(
+    out: &mut Vec<TextArea<'a>>,
+    mut area: TextArea<'a>,
+    top: f32,
+    line_height: f32,
+    occlusion: Option<crate::layout::Rect>,
+) {
+    if let Some(overlay) = occlusion
+        && overlay.y < top + line_height - 0.5
+        && overlay.bottom() > top + 0.5
+    {
+        let mut right = area.clone();
+        area.bounds.right = area.bounds.right.min(overlay.x.floor() as i32);
+        right.bounds.left = right.bounds.left.max(overlay.right().ceil() as i32);
+        if right.bounds.left < right.bounds.right {
+            out.push(right);
+        }
+    }
+    if area.bounds.left < area.bounds.right {
+        out.push(area);
+    }
+}
+
 fn new_row_buffer(font_system: &mut FontSystem, font_size: f32, line_height: f32) -> Buffer {
     let mut buffer = Buffer::new(font_system, Metrics::new(font_size, line_height));
     buffer.set_wrap(Wrap::None);
     buffer
+}
+
+fn new_row_buffers(font_system: &mut FontSystem, font_size: f32, line_height: f32) -> RowBuffers {
+    RowBuffers {
+        primary: new_row_buffer(font_system, font_size, line_height),
+        chunks: Vec::new(),
+        active_chunks: 0,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -658,13 +734,301 @@ struct RowBufferStyle<'a> {
     family: &'a str,
     font_size: f32,
     metrics: CellMetrics,
+    cols: usize,
     width: f32,
     theme: &'a Theme,
     dimmed: bool,
 }
 
-fn fill_row_buffer(
-    buffer: &mut Buffer,
+fn spans_for_range<'a>(
+    row: &'a Row,
+    range: std::ops::Range<usize>,
+    style: RowBufferStyle<'a>,
+    default_attrs: &Attrs<'a>,
+) -> Vec<(&'a str, Attrs<'a>)> {
+    let mut spans: Vec<(&'a str, Attrs<'a>)> = Vec::with_capacity(row.runs.len().max(1));
+    let mut covered = range.start;
+    for run in &row.runs {
+        if run.range.end <= range.start {
+            continue;
+        }
+        if run.range.start >= range.end {
+            break;
+        }
+        let start = run.range.start.max(range.start);
+        let end = run.range.end.min(range.end);
+        if start >= end {
+            continue;
+        }
+        if start > covered
+            && let Some(gap) = row.text.get(covered..start)
+        {
+            spans.push((gap, default_attrs.clone()));
+        }
+        let Some(text) = row.text.get(start..end) else {
+            continue;
+        };
+        let color = if style.dimmed {
+            crate::ui::mix(run.color, style.theme.background, 0.28)
+        } else {
+            run.color
+        };
+        let mut attrs = Attrs::new()
+            .family(Family::Name(style.family))
+            .color(Color::rgb(color.r, color.g, color.b));
+        if run.font.contains(Flags::BOLD) {
+            attrs = attrs.weight(Weight::BOLD);
+        }
+        if run.font.contains(Flags::ITALIC) {
+            attrs = attrs.style(Style::Italic);
+        }
+        spans.push((text, attrs));
+        covered = end;
+    }
+    if covered < range.end
+        && let Some(tail) = row.text.get(covered..range.end)
+    {
+        spans.push((tail, default_attrs.clone()));
+    }
+    if spans.is_empty()
+        && let Some(text) = row.text.get(range)
+    {
+        spans.push((text, default_attrs.clone()));
+    }
+    spans
+}
+
+fn row_cells_up_to(row: &Row, trimmed_end: usize) -> Cow<'_, [CellSpan]> {
+    if !row.cells.is_empty() {
+        let count = row
+            .cells
+            .partition_point(|cell| (cell.byte_start as usize) < trimmed_end);
+        return Cow::Borrowed(&row.cells[..count]);
+    }
+    let slice = row.text.get(..trimmed_end).unwrap_or("");
+    let mut cells = Vec::with_capacity(slice.len().min(row.text.len()));
+    for (col, (byte_start, character)) in slice.char_indices().enumerate() {
+        let byte_end = byte_start + character.len_utf8();
+        cells.push(CellSpan {
+            col: col as u16,
+            width: 1,
+            byte_start: byte_start as u32,
+            byte_end: byte_end as u32,
+        });
+    }
+    Cow::Owned(cells)
+}
+
+fn is_blank_space_cell(row: &Row, cell: CellSpan) -> bool {
+    let start = cell.byte_start as usize;
+    let end = cell.byte_end as usize;
+    cell.width == 1 && end == start + 1 && row.text.as_bytes().get(start) == Some(&b' ')
+}
+
+fn is_plain_ascii_cell(row: &Row, cell: CellSpan) -> bool {
+    let start = cell.byte_start as usize;
+    let end = cell.byte_end as usize;
+    cell.width == 1
+        && end == start + 1
+        && row
+            .text
+            .as_bytes()
+            .get(start)
+            .is_some_and(|byte| byte.is_ascii())
+}
+
+/// Check whether every laid-out glyph cluster in a pure-ASCII slice lands on
+/// its exact `col * cell_width` grid coordinates without horizontal drift.
+fn ascii_buffer_is_aligned(buffer: &Buffer, expected_len: usize, cell_width: f32) -> bool {
+    if expected_len == 0 {
+        return true;
+    }
+    let mut runs = buffer.layout_runs();
+    let Some(run) = runs.next() else {
+        return false;
+    };
+    if runs.next().is_some() || run.glyphs.is_empty() {
+        return false;
+    }
+    let mut index = 0usize;
+    let mut prev_end = 0usize;
+    while index < run.glyphs.len() {
+        let first = &run.glyphs[index];
+        if !first.level.is_ltr() || first.start != prev_end || first.end <= first.start {
+            return false;
+        }
+        let cluster_start = first.start;
+        let cluster_end = first.end;
+        let mut last = first;
+        index += 1;
+        while index < run.glyphs.len()
+            && run.glyphs[index].start == cluster_start
+            && run.glyphs[index].end == cluster_end
+        {
+            if !run.glyphs[index].level.is_ltr() {
+                return false;
+            }
+            last = &run.glyphs[index];
+            index += 1;
+        }
+        let expected_x = cluster_start as f32 * cell_width;
+        let expected_end = cluster_end as f32 * cell_width;
+        if (first.x - expected_x).abs() > GRID_DRIFT_TOLERANCE
+            || ((last.x + last.w) - expected_end).abs() > GRID_DRIFT_TOLERANCE
+        {
+            return false;
+        }
+        prev_end = cluster_end;
+    }
+    prev_end == expected_len
+}
+
+/// Check whether every laid-out glyph cluster in a shaped row matches the
+/// explicit `CellSpan` column positions without horizontal drift or BiDi
+/// column reordering.
+fn cell_buffer_is_aligned(buffer: &Buffer, cells: &[CellSpan], cell_width: f32) -> bool {
+    let Some(first_cell) = cells.first() else {
+        return true;
+    };
+    let mut runs = buffer.layout_runs();
+    let Some(run) = runs.next() else {
+        return false;
+    };
+    if runs.next().is_some() || run.glyphs.is_empty() {
+        return false;
+    }
+
+    let mut cell_idx = 0usize;
+    let mut glyph_idx = 0usize;
+    let mut prev_byte_end = first_cell.byte_start as usize;
+    while glyph_idx < run.glyphs.len() {
+        let first = &run.glyphs[glyph_idx];
+        if !first.level.is_ltr() || first.start != prev_byte_end || first.end <= first.start {
+            return false;
+        }
+        let cluster_start = first.start;
+        let cluster_end = first.end;
+        let mut last = first;
+        glyph_idx += 1;
+        while glyph_idx < run.glyphs.len()
+            && run.glyphs[glyph_idx].start == cluster_start
+            && run.glyphs[glyph_idx].end == cluster_end
+        {
+            if !run.glyphs[glyph_idx].level.is_ltr() {
+                return false;
+            }
+            last = &run.glyphs[glyph_idx];
+            glyph_idx += 1;
+        }
+
+        let Some(&start_cell) = cells.get(cell_idx) else {
+            return false;
+        };
+        if start_cell.byte_start as usize != cluster_start {
+            return false;
+        }
+        let mut end_cell = start_cell;
+        while cell_idx < cells.len() && (cells[cell_idx].byte_end as usize) < cluster_end {
+            cell_idx += 1;
+            let Some(&next) = cells.get(cell_idx) else {
+                return false;
+            };
+            end_cell = next;
+        }
+        if end_cell.byte_end as usize != cluster_end {
+            return false;
+        }
+        cell_idx += 1;
+
+        let expected_x = f32::from(start_cell.col) * cell_width;
+        let expected_end =
+            (usize::from(end_cell.col) + usize::from(end_cell.width)) as f32 * cell_width;
+        if (first.x - expected_x).abs() > GRID_DRIFT_TOLERANCE
+            || ((last.x + last.w) - expected_end).abs() > GRID_DRIFT_TOLERANCE
+        {
+            return false;
+        }
+        prev_byte_end = cluster_end;
+    }
+    cell_idx == cells.len()
+}
+
+fn push_chunk<'a>(
+    row_buffers: &'a mut RowBuffers,
+    col: usize,
+    clip_end_col: usize,
+    font_system: &mut FontSystem,
+    font_size: f32,
+    line_height: f32,
+) -> &'a mut Buffer {
+    let index = row_buffers.active_chunks;
+    row_buffers.active_chunks += 1;
+    if index < row_buffers.chunks.len() {
+        let chunk = &mut row_buffers.chunks[index];
+        chunk.col = col;
+        chunk.clip_end_col = clip_end_col;
+        chunk
+            .buffer
+            .set_metrics(Metrics::new(font_size, line_height));
+        &mut chunk.buffer
+    } else {
+        row_buffers.chunks.push(RowChunk {
+            col,
+            clip_end_col,
+            buffer: new_row_buffer(font_system, font_size, line_height),
+        });
+        &mut row_buffers.chunks[index].buffer
+    }
+}
+
+fn shape_single_cell_chunk(
+    row_buffers: &mut RowBuffers,
+    row: &Row,
+    cell: CellSpan,
+    clip_end_col: usize,
+    font_system: &mut FontSystem,
+    style: RowBufferStyle<'_>,
+    default_attrs: &Attrs<'_>,
+) {
+    let col = usize::from(cell.col);
+    let range = cell.byte_start as usize..cell.byte_end as usize;
+    let text = row.text.get(range.clone()).unwrap_or("");
+    if text.is_empty() {
+        return;
+    }
+    let allowed_w = (clip_end_col.saturating_sub(col).max(1)) as f32 * style.metrics.width;
+    let layout_w = style.width.max(style.metrics.width * 4.0).max(1.0);
+    let spans = spans_for_range(row, range, style, default_attrs);
+    let shaping = shaping_for(text);
+
+    let buffer = push_chunk(
+        row_buffers,
+        col,
+        clip_end_col,
+        font_system,
+        style.font_size,
+        style.metrics.height,
+    );
+    buffer.set_size(Some(layout_w), Some(style.metrics.height));
+    buffer.set_rich_text(spans.clone(), default_attrs, shaping, None);
+    buffer.shape_until_scroll(font_system, false);
+
+    // If a fallback glyph (such as a Nerd Font or Powerline icon) is wider
+    // than its available cell budget (including any allowed trailing blank
+    // cell), shrink it proportionally so it fits cleanly instead of getting
+    // sliced in half or colliding with the next cell.
+    let shaped_w = buffer.layout_runs().next().map_or(0.0, |run| run.line_w);
+    if shaped_w > allowed_w + GRID_DRIFT_TOLERANCE && allowed_w > 1.0 {
+        let fitted = (style.font_size * (allowed_w / shaped_w)).max(style.font_size * 0.45);
+        buffer.set_metrics(Metrics::new(fitted, style.metrics.height));
+        buffer.set_size(Some(layout_w), Some(style.metrics.height));
+        buffer.set_rich_text(spans, default_attrs, shaping, None);
+        buffer.shape_until_scroll(font_system, false);
+    }
+}
+
+fn fill_row_buffers(
+    row_buffers: &mut RowBuffers,
     row: &Row,
     font_system: &mut FontSystem,
     style: RowBufferStyle<'_>,
@@ -673,12 +1037,17 @@ fn fill_row_buffer(
         family,
         font_size,
         metrics,
+        cols,
         width,
         theme,
         dimmed,
     } = style;
-    buffer.set_metrics(Metrics::new(font_size, metrics.height));
-    buffer.set_size(Some(width.max(1.0)), Some(metrics.height));
+    row_buffers
+        .primary
+        .set_metrics(Metrics::new(font_size, metrics.height));
+    row_buffers
+        .primary
+        .set_size(Some(width.max(1.0)), Some(metrics.height));
 
     let fg = if dimmed {
         crate::ui::mix(theme.foreground, theme.background, 0.28)
@@ -689,41 +1058,165 @@ fn fill_row_buffer(
         .family(Family::Name(family))
         .color(Color::rgb(fg.r, fg.g, fg.b));
 
-    if row.text.is_empty() {
-        buffer.set_text(" ", &default_attrs, Shaping::Basic, None);
-        buffer.shape_until_scroll(font_system, false);
+    let trimmed_end = row.text.trim_end_matches(' ').len();
+    if trimmed_end == 0 {
+        row_buffers
+            .primary
+            .set_text(" ", &default_attrs, Shaping::Basic, None);
+        row_buffers.primary.shape_until_scroll(font_system, false);
+        row_buffers.active_chunks = 0;
+        if !row_buffers.chunks.is_empty() {
+            row_buffers.chunks.clear();
+            row_buffers.chunks.shrink_to_fit();
+        }
         return;
     }
 
-    let mut spans: Vec<(&str, Attrs)> = Vec::with_capacity(row.runs.len().max(1));
-    for run in &row.runs {
-        let Some(text) = row.text.get(run.range.clone()) else {
-            continue;
-        };
-        if text.is_empty() {
-            continue;
+    let trimmed_text = &row.text[..trimmed_end];
+    let spans = spans_for_range(row, 0..trimmed_end, style, &default_attrs);
+    row_buffers
+        .primary
+        .set_rich_text(spans, &default_attrs, shaping_for(trimmed_text), None);
+    row_buffers.primary.shape_until_scroll(font_system, false);
+
+    // Fast path: when every glyph already lands on its exact terminal cell
+    // column (plain monospace ASCII, box drawing, accented primary-font text),
+    // render the whole row from the single primary buffer with zero overhead.
+    let aligned = if row.cells.is_empty() && trimmed_text.is_ascii() {
+        ascii_buffer_is_aligned(&row_buffers.primary, trimmed_end, metrics.width)
+    } else {
+        let cells = row_cells_up_to(row, trimmed_end);
+        cell_buffer_is_aligned(&row_buffers.primary, &cells, metrics.width)
+    };
+    if aligned {
+        row_buffers.active_chunks = 0;
+        if !row_buffers.chunks.is_empty() {
+            row_buffers.chunks.clear();
+            row_buffers.chunks.shrink_to_fit();
         }
-        let color = if dimmed {
-            crate::ui::mix(run.color, theme.background, 0.28)
-        } else {
-            run.color
-        };
-        let mut attrs = Attrs::new()
-            .family(Family::Name(family))
-            .color(Color::rgb(color.r, color.g, color.b));
-        if run.font.contains(Flags::BOLD) {
-            attrs = attrs.weight(Weight::BOLD);
-        }
-        if run.font.contains(Flags::ITALIC) {
-            attrs = attrs.style(Style::Italic);
-        }
-        spans.push((text, attrs));
+        return;
     }
-    if spans.is_empty() {
-        spans.push((row.text.as_str(), default_attrs.clone()));
+
+    // Slow path: anchor contiguous ASCII runs and individual wide/non-ASCII
+    // cells to their exact `col * metrics.width` coordinates so fallback icons,
+    // emojis, CJK, or mismatched font weights can never push subsequent text
+    // out of sync with the cursor, backgrounds, or right prompts.
+    let cells = row_cells_up_to(row, trimmed_end);
+    row_buffers.active_chunks = 0;
+    let mut index = 0usize;
+    while index < cells.len() {
+        if is_blank_space_cell(row, cells[index]) {
+            index += 1;
+            continue;
+        }
+
+        if is_plain_ascii_cell(row, cells[index]) {
+            let start_idx = index;
+            let mut end_idx = index + 1;
+            let mut consecutive_spaces = 0usize;
+            while end_idx < cells.len() {
+                let prev = cells[end_idx - 1];
+                let next = cells[end_idx];
+                if !is_plain_ascii_cell(row, next)
+                    || next.col != prev.col + 1
+                    || next.byte_start != prev.byte_end
+                {
+                    break;
+                }
+                if is_blank_space_cell(row, next) {
+                    consecutive_spaces += 1;
+                    // Stop before multi-space gaps (such as padding before a
+                    // right prompt) so we never shape long runs of blanks.
+                    if consecutive_spaces >= 2 {
+                        break;
+                    }
+                } else {
+                    consecutive_spaces = 0;
+                }
+                end_idx += 1;
+            }
+            while end_idx > start_idx && is_blank_space_cell(row, cells[end_idx - 1]) {
+                end_idx -= 1;
+            }
+
+            let first = cells[start_idx];
+            let last = cells[end_idx - 1];
+            let start_col = usize::from(first.col);
+            let end_col = usize::from(last.col) + 1;
+            let byte_range = first.byte_start as usize..last.byte_end as usize;
+            let expected_len = byte_range.end - byte_range.start;
+
+            let spans = spans_for_range(row, byte_range, style, &default_attrs);
+            let saved_active = row_buffers.active_chunks;
+            let chunk_buf = push_chunk(
+                row_buffers,
+                start_col,
+                end_col,
+                font_system,
+                font_size,
+                metrics.height,
+            );
+            chunk_buf.set_size(
+                Some(width.max(expected_len as f32 * metrics.width).max(1.0)),
+                Some(metrics.height),
+            );
+            chunk_buf.set_rich_text(spans, &default_attrs, Shaping::Basic, None);
+            chunk_buf.shape_until_scroll(font_system, false);
+
+            if !ascii_buffer_is_aligned(chunk_buf, expected_len, metrics.width) {
+                // Even inside an ASCII run (proportional font or bold/italic
+                // width mismatch), fall back to per-cell anchoring.
+                row_buffers.active_chunks = saved_active;
+                for cell_index in start_idx..end_idx {
+                    let cell = cells[cell_index];
+                    if is_blank_space_cell(row, cell) {
+                        continue;
+                    }
+                    let cell_end = usize::from(cell.col) + 1;
+                    shape_single_cell_chunk(
+                        row_buffers,
+                        row,
+                        cell,
+                        cell_end,
+                        font_system,
+                        style,
+                        &default_attrs,
+                    );
+                }
+            }
+            index = end_idx;
+            continue;
+        }
+
+        let cell = cells[index];
+        let cell_end = usize::from(cell.col) + usize::from(cell.width);
+        let next_non_blank_col = cells[index + 1..]
+            .iter()
+            .find(|other| !is_blank_space_cell(row, **other))
+            .map_or(cols.max(cell_end), |other| usize::from(other.col));
+        // Allow up to one trailing blank cell of horizontal overflow so wide
+        // Nerd Font / Powerline glyphs followed by a space render unclipped
+        // without encroaching on the next visible character.
+        let clip_end_col = (cell_end + 1)
+            .min(next_non_blank_col)
+            .max(cell_end)
+            .min(cols.max(cell_end));
+        shape_single_cell_chunk(
+            row_buffers,
+            row,
+            cell,
+            clip_end_col,
+            font_system,
+            style,
+            &default_attrs,
+        );
+        index += 1;
     }
-    buffer.set_rich_text(spans, &default_attrs, shaping_for(&row.text), None);
-    buffer.shape_until_scroll(font_system, false);
+
+    if row_buffers.chunks.len() > row_buffers.active_chunks.saturating_mul(2).max(16) {
+        row_buffers.chunks.truncate(row_buffers.active_chunks);
+        row_buffers.chunks.shrink_to_fit();
+    }
 }
 
 fn build_label_buffer(font_system: &mut FontSystem, label: &Label, ui_family: &str) -> Buffer {

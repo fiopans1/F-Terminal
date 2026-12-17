@@ -281,3 +281,69 @@ fn link_normalization_strips_punctuation_and_rejects_unsafe_schemes() {
         Some("mailto:dev@example.com")
     );
 }
+
+#[test]
+fn restore_scrollback_ends_at_col_zero_with_visible_cursor_at_bottom() {
+    let size = GridSize { cols: 40, lines: 6 };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+
+    restore_scrollback_into_term(
+        &mut term,
+        &mut parser,
+        b"\x1b[31m\x1b[?25lfirst\r\npartial line without newline",
+    );
+
+    assert_eq!(term.grid().cursor.point.line.0, 2);
+    assert_eq!(term.grid().cursor.point.column.0, 0);
+    assert!(term.mode().contains(TermMode::SHOW_CURSOR));
+    assert_eq!(term.grid().display_offset(), 0);
+}
+
+#[test]
+fn growing_restored_term_preserves_unshared_scrollback_alignment_with_conpty() {
+    let initial = GridSize {
+        cols: 80,
+        lines: 24,
+    };
+    let grown = GridSize {
+        cols: 100,
+        lines: 30,
+    };
+    let mut term = Term::new(Config::default(), &initial, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+
+    let mut restored = String::new();
+    for line in 1..=50 {
+        restored.push_str(&format!("history line {line:02}\r\n"));
+    }
+    restore_scrollback_into_term(&mut term, &mut parser, restored.as_bytes());
+    let mut unshared = term.grid().history_size();
+    assert_eq!(unshared, 27);
+    assert_eq!(term.grid().cursor.point.line.0, 23);
+
+    resize_term_preserving_unshared_scrollback(&mut term, initial, grown, &mut unshared, true);
+    assert_eq!(term.grid().cursor.point.line.0, 23);
+    assert_eq!(term.grid().history_size(), 27);
+    assert_eq!(unshared, 27);
+
+    // Replay the exact VT sequence Windows ConPTY emits when growing 80x24 -> 100x30
+    // after inheriting cursor row 24 with empty ConPTY scrollback.
+    parser.advance(
+        &mut term,
+        b"\x1b[?25l\x1b[8;30;100t\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[24;1H\x1b[?25hPS C:\\> ",
+    );
+
+    let row_text = |line: i32| -> String {
+        term.grid()[Line(line)]
+            .into_iter()
+            .map(|cell| cell.c)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    assert_eq!(row_text(22), "history line 50");
+    assert_eq!(row_text(23), "PS C:\\>");
+    assert_eq!(term.grid().cursor.point.line.0, 23);
+    assert_eq!(term.grid().cursor.point.column.0, 8);
+}

@@ -231,6 +231,45 @@ pub struct PaneRestore<'a> {
     pub scrollback: Option<&'a Path>,
 }
 
+/// Startup cursor-inheritance handshake state for Windows ConPTY.
+///
+/// `portable-pty` opens ConPTY with `PSEUDOCONSOLE_INHERIT_CURSOR`, so ConPTY
+/// immediately sends `\x1b[6n` and blocks waiting for `\x1b[<row>;<col>R`
+/// within its initial dimensions. Calling `ResizePseudoConsole` or sending user
+/// input before that handshake completes can deadlock ConPTY or drop the
+/// inherited cursor position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupHandshake {
+    Ready,
+    AwaitingDsr,
+    AwaitingAck,
+}
+
+impl StartupHandshake {
+    /// Advance the startup handshake after processing one PTY chunk.
+    /// Returns `true` when the handshake has just transitioned to `Ready`.
+    pub(crate) fn advance(&mut self, bytes: &[u8], sent_pty_write: bool) -> bool {
+        match *self {
+            Self::Ready => false,
+            Self::AwaitingDsr => {
+                if sent_pty_write {
+                    *self = Self::AwaitingAck;
+                    false
+                } else if !bytes.is_empty() && !b"\x1b[6n".starts_with(bytes) {
+                    *self = Self::Ready;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::AwaitingAck => {
+                *self = Self::Ready;
+                true
+            }
+        }
+    }
+}
+
 /// One PTY-backed terminal inside a tab.
 pub struct Pane {
     pub id: PaneId,
@@ -239,6 +278,10 @@ pub struct Pane {
     pub terminal: Terminal,
     pub session: Session,
     pub grid: GridSize,
+    /// Pending resize deferred while waiting for Windows ConPTY's initial
+    /// cursor-inheritance handshake.
+    deferred_resize: Option<GridSize>,
+    startup_handshake: StartupHandshake,
     pub title: Option<String>,
     pub cwd: Option<PathBuf>,
     pub git_status: Option<GitStatus>,
@@ -289,6 +332,12 @@ impl Pane {
             terminal,
             session,
             grid,
+            deferred_resize: None,
+            startup_handshake: if cfg!(windows) {
+                StartupHandshake::AwaitingDsr
+            } else {
+                StartupHandshake::Ready
+            },
             title: None,
             cwd: Some(cwd),
             git_status: None,
@@ -307,7 +356,35 @@ impl Pane {
         self.session.start_reader()
     }
 
+    pub fn is_startup_handshake_ready(&self) -> bool {
+        self.startup_handshake == StartupHandshake::Ready
+    }
+
+    /// Advance the startup ConPTY DSR/CPR handshake after processing a PTY
+    /// output chunk. Returns `true` if a deferred resize was applied.
+    pub fn advance_startup_handshake(&mut self, bytes: &[u8], sent_pty_write: bool) -> bool {
+        if self.startup_handshake.advance(bytes, sent_pty_write) {
+            self.finish_startup_handshake()
+        } else {
+            false
+        }
+    }
+
+    /// Complete the startup handshake and flush any deferred resize.
+    pub fn finish_startup_handshake(&mut self) -> bool {
+        self.startup_handshake = StartupHandshake::Ready;
+        if let Some(grid) = self.deferred_resize.take() {
+            self.resize(grid)
+        } else {
+            false
+        }
+    }
+
     pub fn resize(&mut self, grid: GridSize) -> bool {
+        if self.startup_handshake != StartupHandshake::Ready {
+            self.deferred_resize = (grid != self.grid).then_some(grid);
+            return false;
+        }
         if grid == self.grid {
             return false;
         }

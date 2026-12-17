@@ -576,8 +576,13 @@ fn ansi_from_grid_with_limit(
     let top = grid.topmost_line().0;
     let bottom = grid.bottommost_line().0;
     // The cursor row is the live prompt/input line. It is recreated by the new
-    // shell, so it is not part of the history either.
-    let end = grid.cursor.point.line.0.clamp(top, bottom + 1);
+    // shell, so it is not part of the history either. Trailing blank rows right
+    // above the cursor are also trimmed so a restored prompt lands directly
+    // after the last non-blank line instead of floating below empty padding.
+    let mut end = grid.cursor.point.line.0.clamp(top, bottom + 1);
+    while end > top && row_is_default_blank(&grid[Line(end - 1)], columns) {
+        end -= 1;
+    }
     let budget = limit.checked_sub(SCROLLBACK_MAGIC.len())?;
     let mut reversed = Vec::new();
     let mut row_ansi = String::new();
@@ -644,6 +649,10 @@ fn ansi_from_grid_with_limit(
     reversed.extend(SCROLLBACK_MAGIC.bytes().rev());
     reversed.reverse();
     String::from_utf8(reversed).ok()
+}
+
+fn row_is_default_blank(row: &alacritty_terminal::grid::Row<Cell>, columns: usize) -> bool {
+    (0..columns).all(|column| is_default_blank(&row[Column(column)]))
 }
 
 fn is_default_blank(cell: &Cell) -> bool {

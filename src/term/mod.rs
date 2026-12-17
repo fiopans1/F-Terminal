@@ -2,15 +2,16 @@ pub mod color;
 pub mod frame;
 pub mod program_status;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
-use alacritty_terminal::index::{Column, Direction, Point, Side};
+use alacritty_terminal::index::{Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermDamage, TermMode};
+use alacritty_terminal::vte::ansi::Color as AnsiColor;
 use winit::event_loop::EventLoopProxy;
 
 use crate::event::UserEvent;
@@ -20,21 +21,42 @@ use crate::term::program_status::{ProgramNotification, ProgramRecord, ProgramSta
 use crate::workspace::PaneId;
 
 /// Forwards VT state-machine events to the UI thread, tagged with the pane
-/// that produced them.
+/// that produced them. `Event::PtyWrite` replies (such as DSR `\x1b[6n` cursor
+/// position reports) are buffered synchronously so the caller can write them
+/// back to the PTY immediately before any queued user input or focus report.
 #[derive(Clone)]
 pub struct EventProxy {
     pane: PaneId,
     proxy: EventLoopProxy<UserEvent>,
+    pty_writes: Arc<Mutex<Vec<String>>>,
 }
 
 impl EventProxy {
     pub fn new(pane: PaneId, proxy: EventLoopProxy<UserEvent>) -> Self {
-        Self { pane, proxy }
+        Self {
+            pane,
+            proxy,
+            pty_writes: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn pty_writes(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.pty_writes)
     }
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
+        let event = match event {
+            Event::PtyWrite(text) => match self.pty_writes.lock() {
+                Ok(mut queue) => {
+                    queue.push(text);
+                    return;
+                }
+                Err(_) => Event::PtyWrite(text),
+            },
+            other => other,
+        };
         let _ = self.proxy.send_event(UserEvent::Term {
             pane: self.pane,
             event,
@@ -95,8 +117,12 @@ pub struct Terminal {
     term: Term<EventProxy>,
     parser: vte::ansi::Processor,
     program_status: ProgramStatus,
+    pty_writes: Arc<Mutex<Vec<String>>>,
     size: GridSize,
     scrollback_limit: usize,
+    /// Number of scrollback lines replayed from a saved session that the newly
+    /// spawned PTY (notably Windows ConPTY) has never seen.
+    unshared_scrollback: usize,
 }
 
 pub struct SearchQuery {
@@ -211,14 +237,17 @@ impl Terminal {
             ..TermConfig::default()
         };
 
+        let pty_writes = proxy.pty_writes();
         let term = Term::new(config, &size, proxy);
 
         Self {
             term,
             parser: vte::ansi::Processor::new(),
             program_status: ProgramStatus::default(),
+            pty_writes,
             size,
             scrollback_limit,
+            unshared_scrollback: 0,
         }
     }
 
@@ -229,18 +258,47 @@ impl Terminal {
         }
         self.scrollback_limit = scrollback_lines;
         self.term.grid_mut().update_history(scrollback_lines);
+        self.unshared_scrollback = self
+            .unshared_scrollback
+            .min(self.term.grid().history_size());
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        let before_history = self.term.grid().history_size();
+        let was_alt = self.in_alt_screen();
         self.program_status.feed(bytes);
         self.parser.advance(&mut self.term, bytes);
+        if self.unshared_scrollback > 0 {
+            let after_history = self.term.grid().history_size();
+            if after_history < before_history {
+                self.unshared_scrollback = self.unshared_scrollback.min(after_history);
+            } else if !was_alt
+                && !self.in_alt_screen()
+                && before_history == self.scrollback_limit
+                && after_history == self.scrollback_limit
+            {
+                let evicted = bytes.iter().filter(|&&byte| byte == b'\n').count();
+                self.unshared_scrollback = self.unshared_scrollback.saturating_sub(evicted);
+            }
+        }
+    }
+
+    /// Drain VT protocol replies emitted synchronously during `feed` (such as
+    /// DSR `\x1b[6n` cursor-position reports).
+    pub fn take_pty_writes(&mut self) -> Vec<String> {
+        self.pty_writes
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
     }
 
     /// Replay sanitized scrollback before the shell starts. This deliberately
     /// skips the program-status scanner: saved history is plain text and SGR,
     /// never OSC notifications or other protocol messages.
     pub fn restore_scrollback(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.term, bytes);
+        restore_scrollback_into_term(&mut self.term, &mut self.parser, bytes);
+        let _ = self.take_pty_writes();
+        self.unshared_scrollback = self.term.grid().history_size();
     }
 
     /// Clone the complete grid (scrollback plus visible rows) so a background
@@ -282,10 +340,28 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, size: GridSize) {
-        if size != self.size {
-            self.term.resize(size);
-            self.size = size;
+        self.resize_with_sync(size, cfg!(windows));
+    }
+
+    /// Resize the terminal grid. When `sync_unshared_scrollback` is enabled
+    /// (Windows ConPTY), lines that only exist in locally restored scrollback
+    /// are kept in scrollback when the viewport grows taller instead of being
+    /// pulled onto the screen. Otherwise ConPTY—which has no knowledge of
+    /// restored scrollback—keeps its cursor at the old row and immediately
+    /// emits `\x1b[K\r\n...\x1b[<old_row>;1H`, scrolling blank rows onto the
+    /// bottom and jumping the cursor up into the middle of the restored view.
+    fn resize_with_sync(&mut self, size: GridSize, sync_unshared_scrollback: bool) {
+        if size == self.size {
+            return;
         }
+        resize_term_preserving_unshared_scrollback(
+            &mut self.term,
+            self.size,
+            size,
+            &mut self.unshared_scrollback,
+            sync_unshared_scrollback,
+        );
+        self.size = size;
     }
 
     pub fn mode(&self) -> TermMode {
@@ -412,6 +488,67 @@ impl Terminal {
     pub fn selection_to_string(&self) -> Option<String> {
         self.term.selection_to_string()
     }
+}
+
+fn restore_scrollback_into_term<T: EventListener>(
+    term: &mut Term<T>,
+    parser: &mut vte::ansi::Processor,
+    bytes: &[u8],
+) {
+    parser.advance(term, bytes);
+    // Guarantee that the new shell starts at column 0 of a clean, visible line
+    // pinned to the bottom even if the saved file lacked a trailing CRLF or
+    // left SGR/wrap state behind.
+    let cursor = &term.grid().cursor;
+    if cursor.point.column.0 != 0 || cursor.input_needs_wrap {
+        parser.advance(term, b"\x1b[0m\r\n");
+    }
+    parser.advance(term, b"\x1b[0m\x1b[?25h");
+    term.scroll_display(Scroll::Bottom);
+}
+
+fn resize_term_preserving_unshared_scrollback<T: EventListener>(
+    term: &mut Term<T>,
+    old_size: GridSize,
+    size: GridSize,
+    unshared_scrollback: &mut usize,
+    sync_unshared_scrollback: bool,
+) {
+    if sync_unshared_scrollback
+        && !term.mode().contains(TermMode::ALT_SCREEN)
+        && size.lines > old_size.lines
+        && *unshared_scrollback > 0
+    {
+        let lines_added = size.lines - old_size.lines;
+        let old_history = term.grid().history_size();
+        let shared_history = old_history.saturating_sub(*unshared_scrollback);
+        let alacritty_pull = old_history.min(lines_added);
+        let shared_pull = shared_history.min(lines_added);
+        let extra_pull = alacritty_pull.saturating_sub(shared_pull);
+
+        term.resize(GridSize {
+            cols: old_size.cols,
+            lines: size.lines,
+        });
+        if extra_pull > 0 {
+            let grid = term.grid_mut();
+            let shift = extra_pull.min(grid.cursor.point.line.0.max(0) as usize);
+            if shift > 0 {
+                grid.scroll_up::<AnsiColor>(&(Line(0)..Line(size.lines as i32)), shift);
+                grid.cursor.point.line -= shift;
+                grid.saved_cursor.point.line =
+                    Line((grid.saved_cursor.point.line.0 - shift as i32).max(0));
+            }
+        }
+        if size.cols != old_size.cols {
+            term.resize(size);
+        }
+        *unshared_scrollback = (*unshared_scrollback).min(term.grid().history_size());
+        return;
+    }
+
+    term.resize(size);
+    *unshared_scrollback = (*unshared_scrollback).min(term.grid().history_size());
 }
 
 fn input_line_from<T: EventListener>(term: &Term<T>, size: GridSize) -> Option<InputLine> {

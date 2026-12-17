@@ -635,6 +635,7 @@ fn trimming_prompt_user_keeps_the_rest_of_the_line() {
                 color: Theme::tokyo_night().sidebar_active,
             }],
             decorations: Vec::new(),
+            cells: Vec::new(),
         }],
         cols: width,
         cursor: Some(Cursor {
@@ -656,6 +657,33 @@ fn trimming_prompt_user_keeps_the_rest_of_the_line() {
 }
 
 #[test]
+fn trimming_prompt_user_preserves_cell_spans_on_non_ascii_rows() {
+    let size = crate::term::GridSize { cols: 30, lines: 2 };
+    let mut term = alacritty_terminal::term::Term::new(
+        alacritty_terminal::term::Config::default(),
+        &size,
+        alacritty_terminal::event::VoidListener,
+    );
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut term, "user@host ~/repo ❯ ls".as_bytes());
+    let mut frame = crate::term::frame::build(&term, &Theme::tokyo_night());
+    let original_cursor = frame.cursor.unwrap().col;
+    assert!(!frame.rows[0].cells.is_empty());
+
+    let shift = complete::line::user_host_prefix_len(&frame.rows[0].text).unwrap();
+    trim_prompt_row(&mut frame, 0, shift);
+
+    assert_eq!(frame.rows[0].text.trim_end(), "~/repo ❯ ls");
+    assert_eq!(frame.cursor.unwrap().col, original_cursor - shift);
+    let prompt_cell = frame.rows[0]
+        .cells
+        .iter()
+        .find(|cell| &frame.rows[0].text[cell.byte_start as usize..cell.byte_end as usize] == "❯")
+        .expect("prompt marker cell");
+    assert_eq!(prompt_cell.col, 7);
+}
+
+#[test]
 fn blanking_hides_cells_without_touching_the_runs() {
     let mut frame = Frame {
         rows: vec![Row {
@@ -663,6 +691,7 @@ fn blanking_hides_cells_without_touching_the_runs() {
             runs: vec![Run::plain(0..11, Theme::tokyo_night().foreground)],
             backgrounds: Vec::new(),
             decorations: Vec::new(),
+            cells: Vec::new(),
         }],
         cols: 11,
         cursor: None,
@@ -681,6 +710,7 @@ fn blanking_clears_wide_rows_instead_of_breaking_runs() {
             runs: vec![Run::plain(0..6, Theme::tokyo_night().foreground)],
             backgrounds: Vec::new(),
             decorations: Vec::new(),
+            cells: Vec::new(),
         }],
         cols: 5,
         cursor: None,

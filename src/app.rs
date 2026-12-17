@@ -2230,7 +2230,6 @@ struct SpawnRequest {
     fallback_cwd: PathBuf,
     session_key: u64,
     scrollback: Option<PathBuf>,
-    initial_command: Option<String>,
     cached_status: Option<GitStatus>,
     scrollback_lines: usize,
 }
@@ -2391,7 +2390,6 @@ fn spawn_request_from_pending(
         fallback_cwd: fallback_cwd.to_path_buf(),
         session_key: spawn.session_key,
         scrollback: spawn.scrollback.clone(),
-        initial_command: spawn.initial_command.clone(),
         cached_status,
         scrollback_lines,
     }
@@ -2483,9 +2481,6 @@ fn build_pane(request: SpawnRequest, proxy: EventLoopProxy<UserEvent>) -> SpawnO
         Ok(mut pane) => {
             if pane.cwd.as_deref() == Some(request.cwd.as_path()) {
                 pane.git_status = request.cached_status;
-            }
-            if let Some(command) = request.initial_command {
-                pane.session.write(format!("{command}\r").as_bytes());
             }
             (pane_id, Ok(pane))
         }
@@ -3601,6 +3596,7 @@ impl WindowState {
                         let mut reader_failed = false;
                         if let Some(pane) = self.workspace.pane_mut(pane_id) {
                             reader_failed = !pane.start_reader();
+                            pane.last_output = Instant::now();
                         }
                         if reader_failed {
                             log::warn!("pane {} has no PTY reader", pane_id.0);
@@ -3611,9 +3607,25 @@ impl WindowState {
                                 "the terminal reader could not be started".to_owned(),
                             );
                         }
-                        self.pending_spawns.remove(&pane_id);
+                        let initial_command = self
+                            .pending_spawns
+                            .remove(&pane_id)
+                            .and_then(|spawn| spawn.initial_command);
                         if !reader_failed {
                             self.spawn_errors.remove(&pane_id);
+                            if let Some(command) = initial_command {
+                                let payload = format!("{command}\r").into_bytes();
+                                if self.pane_accepts_direct_input(pane_id) {
+                                    if let Some(pane) = self.workspace.pane_mut(pane_id) {
+                                        pane.session.write(&payload);
+                                    }
+                                } else {
+                                    self.queue_pending_input(
+                                        pane_id,
+                                        PendingInputChunk::Bytes(payload),
+                                    );
+                                }
+                            }
                         }
                         self.dirty_panes.insert(pane_id);
                         self.agents_dirty = true;
@@ -3713,15 +3725,21 @@ impl WindowState {
         self.queue_pending_input(pane_id, PendingInputChunk::Paste(text));
     }
 
+    fn pane_accepts_direct_input(&self, pane_id: PaneId) -> bool {
+        !self.pending_input.contains_key(&pane_id)
+            && self
+                .workspace
+                .pane(pane_id)
+                .is_some_and(Pane::is_startup_handshake_ready)
+    }
+
     /// Write user input to a pane, or buffer it while the pane starts. Input
     /// continues to queue until the shell has produced output, so the stored
     /// key/paste semantics can use the modes enabled by its startup scripts.
     fn write_pane_input(&mut self, pane_id: PaneId, bytes: &[u8]) {
-        if self.pending_input.contains_key(&pane_id) {
-            self.queue_pending_input(pane_id, PendingInputChunk::Bytes(bytes.to_vec()));
-            return;
-        }
-        if let Some(pane) = self.workspace.pane_mut(pane_id) {
+        if self.pane_accepts_direct_input(pane_id)
+            && let Some(pane) = self.workspace.pane_mut(pane_id)
+        {
             pane.session.write(bytes);
             return;
         }
@@ -3790,6 +3808,23 @@ impl WindowState {
     /// shortly after insertion instead of leaving it queued forever.
     fn flush_stale_pending_input(&mut self) {
         let now = Instant::now();
+        let mut resized = Vec::new();
+        for tab in &mut self.workspace.tabs {
+            for pane in tab.panes.values_mut() {
+                if !pane.is_startup_handshake_ready()
+                    && now.duration_since(pane.last_output) >= PENDING_INPUT_TIMEOUT
+                    && pane.finish_startup_handshake()
+                {
+                    resized.push(pane.id);
+                }
+            }
+        }
+        if !resized.is_empty() {
+            for pane_id in resized {
+                self.dirty_panes.insert(pane_id);
+            }
+            self.window.request_redraw();
+        }
         let stale: Vec<PaneId> = self
             .pending_input_since
             .iter()
@@ -3800,6 +3835,13 @@ impl WindowState {
             .map(|(pane, _)| *pane)
             .collect();
         for pane in stale {
+            if let Some(pane_state) = self.workspace.pane_mut(pane)
+                && !pane_state.is_startup_handshake_ready()
+                && pane_state.finish_startup_handshake()
+            {
+                self.dirty_panes.insert(pane);
+                self.window.request_redraw();
+            }
             self.flush_pending_input(pane);
         }
     }
@@ -6690,7 +6732,13 @@ impl WindowState {
             .map(|due| due.saturating_duration_since(now))
             .unwrap_or(cwd_wait)
             .min(cwd_wait);
-        let pending_input_wait = if self.pending_input.is_empty() {
+        let handshake_pending = self
+            .workspace
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.panes.values())
+            .any(|pane| !pane.is_startup_handshake_ready());
+        let pending_input_wait = if self.pending_input.is_empty() && !handshake_pending {
             highlight_wait
         } else {
             highlight_wait.min(Duration::from_millis(100))
@@ -7659,7 +7707,7 @@ impl WindowState {
         let Some(pane_id) = self.workspace.focused_pane() else {
             return;
         };
-        if self.pending_input.contains_key(&pane_id) || self.workspace.pane(pane_id).is_none() {
+        if !self.pane_accepts_direct_input(pane_id) {
             if self.workspace.contains_pane(pane_id) {
                 self.queue_paste_input(pane_id, text);
             }
@@ -8735,7 +8783,7 @@ impl WindowState {
         // Keep keys semantic until the shell has printed its first output and
         // enabled its cursor/paste modes. This also preserves ordering with
         // text already queued for the same pane.
-        if self.workspace.pane(pane_id).is_none() || self.pending_input.contains_key(&pane_id) {
+        if !self.pane_accepts_direct_input(pane_id) {
             if self.workspace.contains_pane(pane_id) {
                 self.queue_key_input(pane_id, event, self.modifiers, config.option_as_meta);
             }
@@ -11185,7 +11233,7 @@ impl WindowState {
         }
         self.focus_reported = None;
         if let Some(pane) = next.and_then(|id| self.workspace.pane(id))
-            && !pane.session.try_write(b"\x1b[I")
+            && (!pane.is_startup_handshake_ready() || !pane.session.try_write(b"\x1b[I"))
         {
             return;
         }
@@ -11260,6 +11308,11 @@ impl WindowState {
         let first_output = !pane.has_output;
         let startup_latency = pane.last_output.elapsed();
         pane.terminal.feed(bytes);
+        let pty_writes = pane.terminal.take_pty_writes();
+        let sent_pty_write = !pty_writes.is_empty();
+        for reply in pty_writes {
+            pane.session.write(reply.as_bytes());
+        }
         pane.content_revision = pane.content_revision.wrapping_add(1);
         pane.has_output = true;
         pane.last_output = Instant::now();
@@ -11284,6 +11337,8 @@ impl WindowState {
         for reply in pane.terminal.take_program_status_replies() {
             pane.session.write(reply.as_bytes());
         }
+        pane.advance_startup_handshake(bytes, sent_pty_write);
+        let handshake_ready = pane.is_startup_handshake_ready();
         let notifications = pane.terminal.take_program_notifications();
         let agent_present = detected_present || pane.terminal.has_program_status();
         let mut cwd_changed = false;
@@ -11322,7 +11377,7 @@ impl WindowState {
             );
         }
 
-        if self.pending_input.contains_key(&pane_id) {
+        if handshake_ready && self.pending_input.contains_key(&pane_id) {
             self.flush_pending_input(pane_id);
         }
 
@@ -16284,6 +16339,89 @@ fn trim_prompt_row(frame: &mut Frame, row_index: usize, columns: usize) {
     let Some(row) = frame.rows.get_mut(row_index) else {
         return;
     };
+    if columns == 0 {
+        return;
+    }
+
+    if !row.cells.is_empty() {
+        let Some(first_kept) = row
+            .cells
+            .iter()
+            .position(|cell| usize::from(cell.col) >= columns)
+        else {
+            row.text.clear();
+            row.text.extend(std::iter::repeat_n(' ', cols));
+            row.runs.clear();
+            row.backgrounds.clear();
+            row.decorations.clear();
+            row.cells.clear();
+            if cursor_row == Some(row_index)
+                && let Some(cursor) = &mut frame.cursor
+            {
+                cursor.col = 0;
+            }
+            return;
+        };
+
+        let prefix_bytes = row.cells[first_kept].byte_start as usize;
+        let mut text = row.text.get(prefix_bytes..).unwrap_or_default().to_owned();
+        row.cells.drain(..first_kept);
+        for cell in &mut row.cells {
+            cell.col = cell.col.saturating_sub(columns as u16);
+            cell.byte_start = cell.byte_start.saturating_sub(prefix_bytes as u32);
+            cell.byte_end = cell.byte_end.saturating_sub(prefix_bytes as u32);
+        }
+        let mut next_col = row
+            .cells
+            .last()
+            .map_or(0, |cell| usize::from(cell.col) + usize::from(cell.width));
+        while next_col < cols {
+            let start = text.len() as u32;
+            text.push(' ');
+            row.cells.push(crate::term::frame::CellSpan {
+                col: next_col as u16,
+                width: 1,
+                byte_start: start,
+                byte_end: start + 1,
+            });
+            next_col += 1;
+        }
+        row.text = text;
+
+        for run in &mut row.runs {
+            run.range = run.range.start.saturating_sub(prefix_bytes)
+                ..run.range.end.saturating_sub(prefix_bytes);
+        }
+        row.runs.retain(|run| !run.range.is_empty());
+
+        let mut backgrounds = Vec::with_capacity(row.backgrounds.len());
+        for background in &row.backgrounds {
+            let start = background.start.saturating_sub(columns);
+            let end = background.end.saturating_sub(columns);
+            if end > start {
+                backgrounds.push(Background {
+                    start,
+                    end,
+                    color: background.color,
+                });
+            }
+        }
+        row.backgrounds = backgrounds;
+        for decoration in &mut row.decorations {
+            decoration.columns = decoration.columns.start.saturating_sub(columns)
+                ..decoration.columns.end.saturating_sub(columns);
+        }
+        row.decorations
+            .retain(|decoration| !decoration.columns.is_empty());
+
+        if cursor_row == Some(row_index)
+            && let Some(cursor) = &mut frame.cursor
+        {
+            cursor.col = cursor.col.saturating_sub(columns);
+        }
+        return;
+    }
+
     let char_count = row.text.chars().count();
     if columns == 0 || char_count == 0 {
         return;
@@ -16297,6 +16435,7 @@ fn trim_prompt_row(frame: &mut Frame, row_index: usize, columns: usize) {
         row.runs.clear();
         row.backgrounds.clear();
         row.decorations.clear();
+        row.cells.clear();
         if cursor_row == Some(row_index)
             && let Some(cursor) = &mut frame.cursor
         {
@@ -16384,6 +16523,10 @@ fn blank_region(
     let col_end = cols.end;
 
     for row in frame.rows.iter_mut().take(rows.end).skip(rows.start) {
+        if !row.cells.is_empty() {
+            clear_row(row, frame.cols, theme);
+            continue;
+        }
         let mut chars: Vec<char> = row.text.chars().collect();
         if chars.len() != frame.cols {
             clear_row(row, frame.cols, theme);
@@ -16418,6 +16561,7 @@ fn clear_row(row: &mut Row, cols: usize, theme: &Theme) {
     row.text = " ".repeat(cols);
     row.runs = vec![Run::plain(0..cols, theme.background)];
     row.decorations.clear();
+    row.cells.clear();
 }
 
 fn editor_switch_buttons(layout: EditorLayout, scale: f32) -> [(EditorSwitchChoice, Rect); 3] {
