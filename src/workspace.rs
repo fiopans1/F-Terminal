@@ -302,6 +302,7 @@ pub struct Pane {
 }
 
 impl Pane {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: PaneId,
         grid: GridSize,
@@ -310,13 +311,22 @@ impl Pane {
         cwd: PathBuf,
         restore: PaneRestore<'_>,
         scrollback_lines: usize,
+        shell_integration: bool,
     ) -> Result<Self> {
         let grid = grid.clamped();
         // Start the shell before building the terminal or replaying history.
         // The reader is deferred until insertion, so the shell can run its rc
         // scripts while this worker prepares the terminal and scrollback.
-        let session = Session::spawn(id, grid.lines, grid.cols, proxy.clone(), profile, &cwd)
-            .with_context(|| format!("failed to spawn shell for pane {}", id.0))?;
+        let session = Session::spawn(
+            id,
+            grid.lines,
+            grid.cols,
+            proxy.clone(),
+            profile,
+            &cwd,
+            shell_integration,
+        )
+        .with_context(|| format!("failed to spawn shell for pane {}", id.0))?;
         let mut terminal = Terminal::new(grid, EventProxy::new(id, proxy), scrollback_lines);
         let mut restored = false;
         if let Some(path) = restore.scrollback

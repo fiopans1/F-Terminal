@@ -35,7 +35,11 @@ Remote support:
 
 ## Diff and review
 
-- Three columns: reviews, file selector and diff.
+- Three columns: reviews, file selector, and diff with TextMate syntax
+  highlighting.
+- **Unified** or **Side-by-Side (Split)** view toggled from the header button
+  or with `Cmd+Shift+V` (macOS) / `Ctrl+Shift+V` (Linux/Windows); defaults to
+  `[appearance] diff_view`.
 - Per-file status: `M/A/D/R/B`.
 - `+additions −deletions` per file.
 - `Space` or `M` marks a file as reviewed.

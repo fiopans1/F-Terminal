@@ -54,6 +54,11 @@ Statuses:
 - **Idle**: the agent is still alive, waiting for the next prompt.
 - **Running** (external): process detected, without real-time status.
 
+While no F-Terminal window is focused, transitions into **Asks permission /
+input / login**, **Finished**, or **Error** also trigger native OS
+notifications (configurable under `[notifications]` in `config.toml`) and
+request Dock/taskbar attention.
+
 ## Detection
 
 The main source is **OSC 7501** (Program Status Protocol). F-Terminal responds

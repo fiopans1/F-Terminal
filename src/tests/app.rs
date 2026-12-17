@@ -450,7 +450,10 @@ fn diff_rows_mark_the_boundary_between_files() {
         deletions: 0,
         binary: false,
         untracked: false,
+        headers: Vec::new(),
+        truncated: false,
         lines: Vec::new(),
+        highlight: None,
     };
     let detail = ReviewDetail {
         summary: ReviewSummary {
@@ -488,24 +491,30 @@ fn diff_rows_format_files_and_line_numbers() {
             deletions: 1,
             binary: false,
             untracked: false,
+            headers: Vec::new(),
+            truncated: false,
+            highlight: None,
             lines: vec![
                 crate::review::DiffLine {
                     kind: DiffLineKind::Context,
                     text: "fn main() {".to_owned(),
                     old: Some(1),
                     new: Some(1),
+                    crlf: false,
                 },
                 crate::review::DiffLine {
                     kind: DiffLineKind::Add,
                     text: "    let x = 1;".to_owned(),
                     old: None,
                     new: Some(2),
+                    crlf: false,
                 },
                 crate::review::DiffLine {
                     kind: DiffLineKind::Remove,
                     text: "    let y = 2;".to_owned(),
                     old: Some(2),
                     new: None,
+                    crlf: false,
                 },
             ],
         }],

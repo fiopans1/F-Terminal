@@ -30,7 +30,10 @@ cwd del pane enfocado.
 
 ## Working tree
 
-- Lista separada de **staged** y **unstaged**.
+- Lista separada de **staged** y **unstaged**. Al pulsar en un archivo de
+  **Staged** o **Changes** se abre su diff específico (*staged* o *unstaged*),
+  con botones por hunk en cada cabecera `@@`: **Stage** / **Discard** (con
+  confirmación) en cambios *unstaged* y **Unstage** en cambios *staged*.
 - Marca de conflicto `U` para archivos sin resolver.
 - Clic en `+` para stage, `−` para unstage.
 - `Enter`/`Espacio` sobre una fila también hace stage/unstage.
@@ -74,7 +77,10 @@ En la pestaña **REFS**:
 - Selección con `↑↓`, `PgUp/PgDn`, `Home/End`.
 - Detalle del commit: hash, asunto, autor, fecha y refs.
 - Lista de archivos con estado y `+/-`.
-- Diff por archivo con numeración y colores.
+- Diff por archivo con numeración, colores y resaltado de sintaxis TextMate.
+- Vista **Unificada** o **Lado a lado (Split)** alternable desde el botón de la
+  cabecera o con `Cmd+Shift+V` (macOS) / `Ctrl+Shift+V` (Linux/Windows); el
+  valor inicial se configura en `[appearance] diff_view`.
 - `↑↓` cambia de archivo; `PgUp/PgDn` desplaza el diff; `←→` horizontal.
 
 ## Refresco

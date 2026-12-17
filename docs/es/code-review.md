@@ -35,7 +35,11 @@ Soporte de remotos:
 
 ## Diff y revisión
 
-- Tres columnas: reviews, selector de archivos y diff.
+- Tres columnas: reviews, selector de archivos y diff con resaltado de sintaxis
+  TextMate.
+- Vista **Unificada** o **Lado a lado (Split)** alternable con el botón de la
+  cabecera o con `Cmd+Shift+V` (macOS) / `Ctrl+Shift+V` (Linux/Windows); por
+  defecto sigue `[appearance] diff_view`.
 - Estado por archivo: `M/A/D/R/B`.
 - `+adiciones −eliminaciones` por archivo.
 - `Espacio` o `M` marca un archivo como revisado.

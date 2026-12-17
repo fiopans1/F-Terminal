@@ -30,7 +30,10 @@ the focused pane's cwd.
 
 ## Working tree
 
-- Separate list of **staged** and **unstaged** files.
+- Separate list of **staged** and **unstaged** files. Clicking an entry in
+  **Staged** or **Changes** loads its dedicated staged or unstaged diff, with
+  per-hunk action buttons on each `@@` header: **Stage** / **Discard** (with
+  confirmation) for unstaged changes and **Unstage** for staged changes.
 - Conflict marker `U` for unresolved files.
 - Click `+` to stage, `−` to unstage.
 - `Enter`/`Space` on a row also stages/unstages.
@@ -76,7 +79,10 @@ In the **REFS** tab:
 - Selection with `↑↓`, `PgUp/PgDn`, `Home/End`.
 - Commit detail: hash, subject, author, date and refs.
 - File list with status and `+/-`.
-- Per-file diff with line numbers and colors.
+- Per-file diff with line numbers, colors, and TextMate syntax highlighting.
+- **Unified** or **Side-by-Side (Split)** view toggled from the header button
+  or with `Cmd+Shift+V` (macOS) / `Ctrl+Shift+V` (Linux/Windows); default
+  configured via `[appearance] diff_view`.
 - `↑↓` changes file; `PgUp/PgDn` scrolls the diff; `←→` scrolls horizontally.
 
 ## Refresh

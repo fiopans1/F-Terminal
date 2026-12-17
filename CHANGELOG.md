@@ -6,6 +6,58 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+### Added
+
+- **Notificaciones nativas del sistema operativo** sin dependencias externas:
+  avisos nativos en Windows (WinRT Toast con `CREATE_NO_WINDOW`), macOS
+  (`osascript` con argumentos seguros vía `on run argv`) y Linux (`notify-send`)
+  más solicitud de atención en la barra de tareas/Dock cuando la ventana no
+  tiene foco, disparados al cambiar el estado de agentes (permiso/pregunta,
+  finalizado, error) tanto en la ventana principal como en **Agent IDE**,
+  además de secuencias `OSC 9` / `OSC 777` y opcionalmente `BEL` (`\x07`).
+  Configurable en caliente en `[notifications]` de `config.toml` con
+  antirrebotes por pane (`cooldown_ms`).
+- **Enlaces clicables `archivo:línea[:columna]` y `file://` + Drag & Drop**:
+  al mantener `Cmd` (macOS) o `Ctrl` (Windows/Linux) sobre rutas locales en el
+  terminal (formatos `path:line:col`, `path(line,col)`, `#LlineCcol`,
+  tracebacks de Python, rutas Windows/UNC, `file://`, WSL y prefijos `a/`/`b/`
+  de `git diff`, incluyendo líneas envueltas) se subrayan y abren centradas en
+  la línea exacta del editor integrado o de **Agent IDE**; arrastrar y soltar
+  archivos o carpetas desde el sistema sobre la terminal pega sus rutas
+  escapadas según el shell activo (POSIX, Fish, PowerShell, CMD, Git Bash/MSYS2,
+  Cygwin y WSL) y soltar un archivo sobre el panel del editor lo abre
+  directamente.
+- **Stage / Unstage / Discard por hunk y Diff Side-by-Side con resaltado de
+  sintaxis**: el **Gestor Git** separa ahora los diffs de cambios *Staged* y
+  *Unstaged* con botones por hunk (`Stage`, `Discard` con confirmación,
+  `Unstage`) vía `git apply` preservando CRLF y sin-salto-final; además,
+  **Gestor Git**, **Code Review**, **Agent IDE** y el panel de diff local
+  incorporan resaltado de sintaxis TextMate y modo **Split** (lado a lado)
+  alternable con botón o `Cmd+Shift+V` / `Ctrl+Shift+V` y configurable por
+  defecto con `[appearance] diff_view = "unified" | "side-by-side"`.
+- **Buscar y Reemplazar en el editor, operaciones de explorador y tabulaciones
+  reales (`\t`)**: el editor integrado (ventana principal y **Agent IDE**)
+  incorpora barra de **Buscar y Reemplazar** (`Cmd+F` / `Cmd+Alt+F` en macOS,
+  `Ctrl+F` / `Ctrl+H` en Linux/Windows) con reemplazo individual y *Replace All*
+  como un único paso atómico en el historial de deshacer; el explorador de
+  archivos añade menú contextual con clic derecho (**New File**, **New Folder**,
+  **Rename**, **Duplicate**, **Copy Path**, **Copy Relative Path**, **Delete**
+  con confirmación y seguro frente a enlaces simbólicos) preservando carpetas
+  expandidas y sincronizando pestañas/búferes abiertos; y el editor conserva
+  tabulaciones literales `\t` (autodetectando `Makefile` y archivos con tabs)
+  renderizándolas visualmente en paradas de 4 columnas.
+- **Integración de shell (`OSC 133`) y búsqueda avanzada en scrollback (Regex,
+  `Aa`, `ab`)**: auto-inyección configurable (`[shell] integration = true`) de
+  marcas `OSC 133;A/B/C/D` para PowerShell, CMD, Git Bash/MSYS2/Cygwin, Bash y
+  Zsh (y soporte nativo para Fish 4 / Ghostty / Kitty), habilitando salto al
+  prompt anterior/siguiente (`Cmd+↑`/`Cmd+↓` en macOS,
+  `Ctrl+Shift+PgUp`/`Ctrl+Shift+PgDn` en Linux/Windows) y copia de la salida
+  del último comando (`Cmd+Shift+L` / `Ctrl+Shift+L`), también desde la Paleta
+  de Comandos; la barra de búsqueda en scrollback añade los botones **Aa**
+  (mayúsculas), **ab** (palabra completa) y **.\*** (expresión regular con
+  indicador de patrón inválido) y atajos `Cmd+Alt+C/W/R` (macOS) o `Alt+C/W/R`
+  (Linux/Windows).
+
 ## 0.1.3 - 2026-12-17
 
 ### Added

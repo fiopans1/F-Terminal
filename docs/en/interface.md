@@ -130,15 +130,27 @@ If you want to restore tabs and directories but not the previous content, keep
 - Follows the focused shell's real cwd.
 - Folders expandable with `▸`/`▾`.
 - Files open with a single click.
+- Right-click context menu on any file or folder: **New File…**,
+  **New Folder…**, **Rename…**, **Duplicate**, **Copy Path**,
+  **Copy Relative Path**, and **Delete** (with confirmation dialog and
+  symlink-safe removal). Preserves expanded folders and syncs open editor
+  buffers on rename/delete.
 - `←` button to go up to the parent directory. Manual navigation is kept until
   the shell's cwd or the focused pane changes.
 - `↻` button to refresh.
-- It does not use file watching: it updates on `cd` or on refresh.
+- It does not use file watching: it updates on `cd`, after file actions, or on refresh.
 
 ### Editor
 
 - Panel to the right of the terminal.
 - Draggable divider for resizing.
+- Built-in **Find & Replace** (`Cmd+F` / `Cmd+Alt+F` on macOS; `Ctrl+F` /
+  `Ctrl+H` on Linux/Windows) with case toggle (`Aa`), single replace, and
+  atomic single-undo *Replace All*.
+- **Undo / redo** (`Cmd+Z`/`Cmd+Shift+Z` or `Ctrl+Z`/`Ctrl+Shift+Z`/`Ctrl+Y`),
+  mouse and keyboard selection, cut/copy/paste, and smart indentation.
+- Preserves literal `\t` tabs (auto-detecting `Makefile` and tab-indented
+  files) and renders them at 4-column visual tab stops.
 - `Cmd+S` / `Ctrl+S` saves.
 - `Esc` or `Cmd+W` closes. The accent dot indicates unsaved changes.
 - If the open file changes on disk, opening it again reloads the clean buffer.
@@ -159,12 +171,10 @@ If you want to restore tabs and directories but not the previous content, keep
 
 Current editor limitations:
 
-- No undo/redo or text selection.
 - No file watching or autosave.
 - No live highlighting for large files: over 64 KB, over 1,000 lines or lines
   longer than 2 KB.
 - UTF-8 only, files up to 2 MB.
-- Tabs are expanded to 4 spaces on load.
 - Closing the editor discards unsaved changes.
 
 ## Per-terminal Git footer

@@ -9,9 +9,10 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::config::Config;
-use crate::diff_view::build_file_frame;
+use crate::diff_view::{self, DiffViewMode, build_file_diff};
 use crate::event::UserEvent;
 use crate::git::ops::{self, Action as GitAction};
+use crate::git::patch;
 use crate::git::{self, CommitInfo, Snapshot, StatusEntry, StatusSnapshot, status};
 use crate::layout::Rect;
 use crate::render::Renderer;
@@ -105,12 +106,31 @@ enum RefreshScope {
 enum DetailTarget {
     #[default]
     Working,
+    WorkingStaged,
+    WorkingUnstaged,
     Commit(String),
+}
+
+impl DetailTarget {
+    fn is_working(&self) -> bool {
+        matches!(
+            self,
+            Self::Working | Self::WorkingStaged | Self::WorkingUnstaged
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HunkButtonKind {
+    Stage,
+    Unstage,
+    Discard,
 }
 
 #[derive(Clone, Debug)]
 enum PendingAction {
     Discard { paths: Vec<String>, untracked: bool },
+    DiscardHunk { patch: String },
     DeleteBranch { name: String },
     DropStash { index: usize },
 }
@@ -211,6 +231,10 @@ pub struct GitWindow {
     detail_loading: bool,
     detail_error: Option<String>,
     detail_target: DetailTarget,
+    pending_focus_path: Option<String>,
+    diff_mode: DiffViewMode,
+    hunk_buttons: Vec<(HunkButtonKind, usize, Rect)>,
+    diff_mode_button: Option<Rect>,
     snapshot_request: u64,
     status_request: u64,
     detail_request: u64,
@@ -237,6 +261,7 @@ impl GitWindow {
         renderer: Renderer,
         directory: PathBuf,
         proxy: EventLoopProxy<UserEvent>,
+        diff_mode: DiffViewMode,
     ) -> Self {
         Self {
             window,
@@ -265,6 +290,10 @@ impl GitWindow {
             detail_loading: false,
             detail_error: None,
             detail_target: DetailTarget::Working,
+            pending_focus_path: None,
+            diff_mode,
+            hunk_buttons: Vec::new(),
+            diff_mode_button: None,
             snapshot_request: 0,
             status_request: 0,
             detail_request: 0,
@@ -294,11 +323,16 @@ impl GitWindow {
         self.close_requested
     }
 
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
     pub fn focus(&self) {
         self.window.focus_window();
     }
 
     pub fn apply_config(&mut self, config: &Config) {
+        self.diff_mode = config.diff_view;
         self.renderer.refresh_font_metrics(config);
         self.window.request_redraw();
     }
@@ -344,6 +378,7 @@ impl GitWindow {
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if focused {
+                    self.window.request_user_attention(None);
                     self.last_status_poll = Instant::now()
                         .checked_sub(STATUS_POLL_INTERVAL)
                         .unwrap_or_else(Instant::now);
@@ -498,17 +533,18 @@ impl GitWindow {
         self.detail_loading = false;
         match result {
             Ok(detail) => {
-                let previous_path = self
-                    .detail
-                    .as_ref()
-                    .and_then(|current| current.files.get(self.selected_file))
-                    .map(|file| file.path.clone());
-                self.selected_file = previous_path
+                let wanted_path = self.pending_focus_path.take().or_else(|| {
+                    self.detail
+                        .as_ref()
+                        .and_then(|current| current.files.get(self.selected_file))
+                        .map(|file| file.path.clone())
+                });
+                self.selected_file = wanted_path
                     .and_then(|path| detail.files.iter().position(|file| file.path == path))
                     .unwrap_or(0);
                 self.detail = Some(detail);
                 self.detail_error = None;
-                self.file_offset = 0;
+                self.file_offset = self.selected_file.saturating_sub(2);
                 self.scroll_row = 0;
                 self.scroll_col = 0;
             }
@@ -563,7 +599,7 @@ impl GitWindow {
                 RefreshScope::Status => self.start_status_poll(),
                 RefreshScope::WorkingDetail => {
                     self.start_status_poll();
-                    if self.detail_target == DetailTarget::Working {
+                    if self.detail_target.is_working() {
                         self.start_detail();
                     }
                 }
@@ -637,26 +673,8 @@ impl GitWindow {
         };
 
         let target = self.detail_target_for_selection();
-        let summary = match &target {
-            DetailTarget::Working => ReviewSummary {
-                title: "Working tree".to_owned(),
-                subtitle: String::new(),
-                kind: ReviewKind::Working,
-            },
-            DetailTarget::Commit(hash) => {
-                let Some(commit) = self.selected_commit().cloned() else {
-                    return;
-                };
-                ReviewSummary {
-                    title: commit.subject.clone(),
-                    subtitle: commit.short.clone(),
-                    kind: ReviewKind::Commit { hash: hash.clone() },
-                }
-            }
-        };
-
         let target_changed = self.detail_target != target;
-        self.detail_target = target;
+        self.detail_target = target.clone();
         self.detail_request = self.detail_request.wrapping_add(1);
         let request_id = self.detail_request;
         self.detail_loading = true;
@@ -669,14 +687,44 @@ impl GitWindow {
             self.scroll_col = 0;
         }
 
+        let commit_summary = if let DetailTarget::Commit(hash) = &target {
+            let Some(commit) = self.selected_commit().cloned() else {
+                self.detail_loading = false;
+                return;
+            };
+            Some(ReviewSummary {
+                title: commit.subject.clone(),
+                subtitle: commit.short.clone(),
+                kind: ReviewKind::Commit { hash: hash.clone() },
+            })
+        } else {
+            None
+        };
+
         let proxy = self.proxy.clone();
         let window_id = self.window.id();
         let spawned = std::thread::Builder::new()
             .name("git-detail".into())
             .spawn(move || {
-                let tokens = crate::forge::ForgeTokens::default();
-                let result = crate::review::load_detail(&repo, &summary, &tokens)
-                    .map_err(|error| format!("{error:#}"));
+                let result = match target {
+                    DetailTarget::Working => {
+                        let summary = ReviewSummary {
+                            title: "Working tree".to_owned(),
+                            subtitle: String::new(),
+                            kind: ReviewKind::Working,
+                        };
+                        let tokens = crate::forge::ForgeTokens::default();
+                        crate::review::load_detail(&repo, &summary, &tokens)
+                    }
+                    DetailTarget::WorkingStaged => crate::review::load_staged_detail(&repo),
+                    DetailTarget::WorkingUnstaged => crate::review::load_unstaged_detail(&repo),
+                    DetailTarget::Commit(_) => {
+                        let summary = commit_summary.expect("commit summary present");
+                        let tokens = crate::forge::ForgeTokens::default();
+                        crate::review::load_detail(&repo, &summary, &tokens)
+                    }
+                }
+                .map_err(|error| format!("{error:#}"));
                 let _ = proxy.send_event(UserEvent::GitDetailLoaded {
                     window_id,
                     request_id,
@@ -892,18 +940,44 @@ impl GitWindow {
     }
 
     fn detail_target_for_selection(&self) -> DetailTarget {
-        self.selected_commit()
-            .map(|commit| DetailTarget::Commit(commit.hash.clone()))
-            .unwrap_or(DetailTarget::Working)
+        if let Some(commit) = self.selected_commit() {
+            return DetailTarget::Commit(commit.hash.clone());
+        }
+        match self.selected_change {
+            Some((ListKind::Staged, _)) => DetailTarget::WorkingStaged,
+            Some((ListKind::Unstaged, _)) => DetailTarget::WorkingUnstaged,
+            None => DetailTarget::Working,
+        }
     }
 
     fn select_change(&mut self, list: ListKind, index: usize) {
         self.selected_change = Some((list, index));
+        self.selected_history = 0;
         self.focus = if self.left_tab == LeftTab::Changes {
             Focus::Changes
         } else {
             Focus::Refs
         };
+        let path = self.entry(index).map(|entry| entry.path.clone());
+        let wanted_target = match list {
+            ListKind::Staged => DetailTarget::WorkingStaged,
+            ListKind::Unstaged => DetailTarget::WorkingUnstaged,
+        };
+        if self.detail_target == wanted_target
+            && let Some(path) = path.as_deref()
+            && let Some(idx) = self
+                .detail
+                .as_ref()
+                .and_then(|d| d.files.iter().position(|f| f.path == path))
+        {
+            self.selected_file = idx;
+            self.file_offset = idx.saturating_sub(2);
+            self.scroll_row = 0;
+            self.scroll_col = 0;
+        } else {
+            self.pending_focus_path = path;
+            self.detail_due = Some(Instant::now() + Duration::from_millis(60));
+        }
         self.window.request_redraw();
     }
 
@@ -913,9 +987,61 @@ impl GitWindow {
         self.window.request_redraw();
     }
 
+    fn toggle_diff_mode(&mut self) {
+        self.diff_mode = self.diff_mode.toggle();
+        self.scroll_row = 0;
+        self.scroll_col = 0;
+        self.window.request_redraw();
+    }
+
+    fn trigger_hunk_action(&mut self, kind: HunkButtonKind, hunk_index: usize) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(file) = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.files.get(self.selected_file))
+        else {
+            return;
+        };
+        let patch_text = match patch::build_hunk_patch(file, hunk_index) {
+            Ok(p) => p,
+            Err(error) => {
+                self.toast = Some((format!("{error:#}"), true, Instant::now()));
+                self.window.request_redraw();
+                return;
+            }
+        };
+        match kind {
+            HunkButtonKind::Stage => {
+                self.run_operation(GitAction::StageHunk { patch: patch_text });
+            }
+            HunkButtonKind::Unstage => {
+                self.run_operation(GitAction::UnstageHunk { patch: patch_text });
+            }
+            HunkButtonKind::Discard => {
+                self.dialog = Some(Dialog::Confirm {
+                    title: "Discard hunk".to_owned(),
+                    message: format!(
+                        "Discard hunk #{} in {}? This cannot be undone.",
+                        hunk_index + 1,
+                        file.path
+                    ),
+                    action: PendingAction::DiscardHunk { patch: patch_text },
+                });
+                self.window.request_redraw();
+            }
+        }
+    }
+
     fn select_history(&mut self, index: usize) {
         let index = index.min(self.commit_count());
-        if self.selected_history != index {
+        let switched_to_working = index == 0 && self.detail_target != DetailTarget::Working;
+        if index == 0 {
+            self.selected_change = None;
+        }
+        if self.selected_history != index || switched_to_working {
             self.selected_history = index;
             // Rapid arrow presses should only load the commit the user lands
             // on, not every intermediate selection.
@@ -1143,6 +1269,9 @@ impl GitWindow {
                 PendingAction::Discard { paths, untracked } => {
                     self.run_operation(GitAction::Discard { paths, untracked });
                 }
+                PendingAction::DiscardHunk { patch } => {
+                    self.run_operation(GitAction::DiscardHunk { patch });
+                }
                 PendingAction::DeleteBranch { name } => {
                     self.run_operation(GitAction::DeleteBranch { name, force: false });
                 }
@@ -1218,6 +1347,14 @@ impl GitWindow {
             } else {
                 self.close_requested = true;
             }
+            return;
+        }
+
+        if command
+            && self.modifiers.shift_key()
+            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV))
+        {
+            self.toggle_diff_mode();
             return;
         }
 
@@ -1350,7 +1487,7 @@ impl GitWindow {
                     .detail
                     .as_ref()
                     .and_then(|detail| detail.files.get(self.selected_file))
-                    .map_or(0, |file| file.lines.len());
+                    .map_or(0, |file| diff_view::total_rows(file, self.diff_mode));
                 let max_row = diff_rows.saturating_sub(layout.diff_visible);
 
                 match &event.logical_key {
@@ -1694,6 +1831,22 @@ impl GitWindow {
         }
 
         if layout.right.contains(x, y) {
+            if self
+                .diff_mode_button
+                .is_some_and(|rect| rect.contains(x, y))
+            {
+                self.toggle_diff_mode();
+                return;
+            }
+            if let Some((kind, hunk_index)) = self
+                .hunk_buttons
+                .iter()
+                .find(|(_, _, rect)| rect.contains(x, y))
+                .map(|(kind, idx, _)| (*kind, *idx))
+            {
+                self.trigger_hunk_action(kind, hunk_index);
+                return;
+            }
             if let Some(files) = layout.file_list
                 && files.contains(x, y)
                 && let Some((index, _)) = layout
@@ -1787,7 +1940,7 @@ impl GitWindow {
                 .detail
                 .as_ref()
                 .and_then(|detail| detail.files.get(self.selected_file))
-                .map_or(0, |file| file.lines.len());
+                .map_or(0, |file| diff_view::total_rows(file, self.diff_mode));
             let max = total.saturating_sub(layout.diff_visible) as isize;
             self.scroll_row = (self.scroll_row as isize - steps).clamp(0, max) as usize;
         }
@@ -2455,7 +2608,7 @@ impl GitWindow {
         self.draw_left(theme, scale, ui_font, &layout, &mut quads, &mut labels);
         self.draw_history(theme, scale, ui_font, &layout, &mut quads, &mut labels);
         let mut scene_panes = Vec::new();
-        let mut diff_frame: Option<(Rect, Frame)> = None;
+        let mut diff_frames: Vec<(Rect, Frame)> = Vec::new();
         let context = DrawContext {
             theme,
             scale,
@@ -2463,10 +2616,10 @@ impl GitWindow {
             tokens,
             cursor,
         };
-        self.draw_detail(&context, &layout, &mut diff_frame, &mut quads, &mut labels);
-        if let Some((area, frame)) = &diff_frame {
+        self.draw_detail(&context, &layout, &mut diff_frames, &mut quads, &mut labels);
+        for (idx, (area, frame)) in diff_frames.iter().enumerate() {
             scene_panes.push(PaneLayer {
-                id: u64::MAX - 1,
+                id: u64::MAX - 1 - idx as u64,
                 content: *area,
                 frame,
                 dirty: true,
@@ -3190,10 +3343,10 @@ impl GitWindow {
     }
 
     fn draw_detail(
-        &self,
+        &mut self,
         context: &DrawContext<'_>,
         layout: &Layout,
-        diff_frame: &mut Option<(Rect, Frame)>,
+        diff_frames: &mut Vec<(Rect, Frame)>,
         quads: &mut Vec<Quad>,
         labels: &mut Vec<Label>,
     ) {
@@ -3381,14 +3534,54 @@ impl GitWindow {
         }
 
         let Some(file) = detail.files.get(self.selected_file) else {
+            self.hunk_buttons.clear();
+            self.diff_mode_button = None;
             return;
         };
+        self.hunk_buttons.clear();
+        self.diff_mode_button = None;
+        let stage_tag = match self.detail_target {
+            DetailTarget::WorkingStaged => " [Staged]",
+            DetailTarget::WorkingUnstaged => " [Unstaged]",
+            DetailTarget::Working | DetailTarget::Commit(_) => "",
+        };
         if let Some(title) = layout.diff_title {
+            let toggle_w = ui::px(64.0, scale);
+            let toggle_h = ui::px(22.0, scale).min(title.height);
+            let toggle_rect = Rect::new(
+                title.right() - toggle_w,
+                title.y + (title.height - toggle_h) / 2.0,
+                toggle_w,
+                toggle_h,
+            );
+            self.diff_mode_button = Some(toggle_rect);
+            let hovered = toggle_rect.contains(cursor.0, cursor.1);
+            ui::button(
+                quads,
+                labels,
+                ButtonSpec {
+                    rect: toggle_rect,
+                    label: self.diff_mode.label(),
+                    kind: if self.diff_mode == DiffViewMode::SideBySide {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    enabled: true,
+                    hovered,
+                    focused: false,
+                },
+                theme,
+                tokens,
+            );
             labels.push(Label {
-                text: format!("{}  ·  +{} −{}", file.path, file.additions, file.deletions),
+                text: format!(
+                    "{}{stage_tag}  ·  +{} −{}",
+                    file.path, file.additions, file.deletions
+                ),
                 x: title.x,
                 y: title.y + ui::px(4.0, scale),
-                width: title.width,
+                width: (title.width - toggle_w - ui::px(8.0, scale)).max(1.0),
                 font_size: tokens.small,
                 color: theme.sidebar_text,
                 bold: true,
@@ -3424,21 +3617,126 @@ impl GitWindow {
                     bold: false,
                 });
             } else {
-                let frame = build_file_frame(
+                let can_patch_hunks = !file.truncated
+                    && !file.untracked
+                    && matches!(
+                        self.detail_target,
+                        DetailTarget::WorkingUnstaged | DetailTarget::WorkingStaged
+                    );
+                let reserve_hunk = can_patch_hunks || self.diff_mode == DiffViewMode::SideBySide;
+                let output = build_file_diff(
                     file,
+                    self.diff_mode,
                     area,
                     metrics,
                     theme,
                     self.scroll_row,
                     self.scroll_col,
+                    reserve_hunk,
                     quads,
+                    scale,
                 );
-                *diff_frame = Some((area, frame));
+                *diff_frames = output.panes;
+                let busy = self.busy.is_some();
+                for overlay in &output.hunk_overlays {
+                    let mut right_edge = overlay.rect.right() - ui::px(4.0, scale);
+                    let btn_h = (overlay.rect.height - ui::px(2.0, scale)).max(ui::px(14.0, scale));
+                    let btn_y = overlay.rect.y + (overlay.rect.height - btn_h) * 0.5;
+                    if can_patch_hunks {
+                        match self.detail_target {
+                            DetailTarget::WorkingUnstaged => {
+                                let discard_w = ui::px(54.0, scale);
+                                let discard_rect =
+                                    Rect::new(right_edge - discard_w, btn_y, discard_w, btn_h);
+                                right_edge = discard_rect.x - ui::px(4.0, scale);
+                                let stage_w = ui::px(48.0, scale);
+                                let stage_rect =
+                                    Rect::new(right_edge - stage_w, btn_y, stage_w, btn_h);
+                                right_edge = stage_rect.x - ui::px(6.0, scale);
+                                ui::button(
+                                    quads,
+                                    labels,
+                                    ButtonSpec {
+                                        rect: stage_rect,
+                                        label: "Stage",
+                                        kind: ButtonKind::Primary,
+                                        enabled: !busy,
+                                        hovered: stage_rect.contains(cursor.0, cursor.1),
+                                        focused: false,
+                                    },
+                                    theme,
+                                    tokens,
+                                );
+                                ui::button(
+                                    quads,
+                                    labels,
+                                    ButtonSpec {
+                                        rect: discard_rect,
+                                        label: "Discard",
+                                        kind: ButtonKind::Danger,
+                                        enabled: !busy,
+                                        hovered: discard_rect.contains(cursor.0, cursor.1),
+                                        focused: false,
+                                    },
+                                    theme,
+                                    tokens,
+                                );
+                                self.hunk_buttons.push((
+                                    HunkButtonKind::Stage,
+                                    overlay.hunk_index,
+                                    stage_rect,
+                                ));
+                                self.hunk_buttons.push((
+                                    HunkButtonKind::Discard,
+                                    overlay.hunk_index,
+                                    discard_rect,
+                                ));
+                            }
+                            DetailTarget::WorkingStaged => {
+                                let unstage_w = ui::px(60.0, scale);
+                                let unstage_rect =
+                                    Rect::new(right_edge - unstage_w, btn_y, unstage_w, btn_h);
+                                right_edge = unstage_rect.x - ui::px(6.0, scale);
+                                ui::button(
+                                    quads,
+                                    labels,
+                                    ButtonSpec {
+                                        rect: unstage_rect,
+                                        label: "Unstage",
+                                        kind: ButtonKind::Secondary,
+                                        enabled: !busy,
+                                        hovered: unstage_rect.contains(cursor.0, cursor.1),
+                                        focused: false,
+                                    },
+                                    theme,
+                                    tokens,
+                                );
+                                self.hunk_buttons.push((
+                                    HunkButtonKind::Unstage,
+                                    overlay.hunk_index,
+                                    unstage_rect,
+                                ));
+                            }
+                            DetailTarget::Working | DetailTarget::Commit(_) => {}
+                        }
+                    }
+                    if reserve_hunk {
+                        labels.push(Label {
+                            text: overlay.header.clone(),
+                            x: overlay.rect.x + ui::px(6.0, scale),
+                            y: overlay.rect.y + (overlay.rect.height - tokens.caption * 1.35) * 0.5,
+                            width: (right_edge - overlay.rect.x - ui::px(6.0, scale)).max(1.0),
+                            font_size: tokens.caption,
+                            color: theme.diff_hunk_text,
+                            bold: false,
+                        });
+                    }
+                }
                 ui::scrollbar(
                     quads,
                     area,
                     self.scroll_row,
-                    file.lines.len(),
+                    output.total_rows,
                     layout.diff_visible,
                     theme,
                     scale,
@@ -3760,10 +4058,13 @@ fn refresh_scope(action: &GitAction) -> RefreshScope {
     match action {
         GitAction::Stage { .. }
         | GitAction::StageAll
+        | GitAction::StageHunk { .. }
         | GitAction::Unstage { .. }
-        | GitAction::UnstageAll => RefreshScope::Status,
-        GitAction::Discard { .. } => RefreshScope::WorkingDetail,
-        GitAction::RevertFile { .. } => RefreshScope::WorkingDetail,
+        | GitAction::UnstageAll
+        | GitAction::UnstageHunk { .. }
+        | GitAction::Discard { .. }
+        | GitAction::DiscardHunk { .. }
+        | GitAction::RevertFile { .. } => RefreshScope::WorkingDetail,
         GitAction::Commit { .. }
         | GitAction::Checkout { .. }
         | GitAction::CreateBranch { .. }

@@ -8,7 +8,7 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::config::Config;
-use crate::diff_view::build_file_frame;
+use crate::diff_view::{self, DiffViewMode, build_file_diff};
 use crate::event::UserEvent;
 use crate::forge::{ForgeKind, ForgeTokens};
 use crate::git::ops as git_ops;
@@ -47,6 +47,7 @@ struct Layout {
     diff: Option<Rect>,
     diff_title: Option<Rect>,
     diff_text: Option<Rect>,
+    diff_mode_toggle: Option<Rect>,
     revert: Option<Rect>,
     content: Rect,
     review_rows: Vec<(usize, Rect)>,
@@ -63,6 +64,7 @@ pub struct ReviewWindow {
     review: CodeReview,
     proxy: EventLoopProxy<UserEvent>,
     modifiers: ModifiersState,
+    focused: bool,
     cursor: PhysicalPosition<f64>,
     focus: Focus,
     mode: ListMode,
@@ -83,6 +85,7 @@ pub struct ReviewWindow {
     reverting: bool,
     pending_revert: Option<usize>,
     revert_status: Option<(String, bool)>,
+    diff_mode: DiffViewMode,
     close_requested: bool,
 }
 
@@ -93,6 +96,7 @@ impl ReviewWindow {
         directory: std::path::PathBuf,
         proxy: EventLoopProxy<UserEvent>,
         tokens: ForgeTokens,
+        diff_mode: DiffViewMode,
     ) -> Self {
         Self {
             window,
@@ -100,6 +104,7 @@ impl ReviewWindow {
             review: CodeReview::pending(directory, tokens),
             proxy,
             modifiers: ModifiersState::empty(),
+            focused: true,
             cursor: PhysicalPosition::new(0.0, 0.0),
             focus: Focus::Reviews,
             mode: ListMode::Local,
@@ -120,6 +125,7 @@ impl ReviewWindow {
             reverting: false,
             pending_revert: None,
             revert_status: None,
+            diff_mode,
             close_requested: false,
         }
     }
@@ -132,11 +138,16 @@ impl ReviewWindow {
         self.close_requested
     }
 
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
     pub fn focus(&self) {
         self.window.focus_window();
     }
 
     pub fn apply_config(&mut self, config: &Config) {
+        self.diff_mode = config.diff_view;
         self.renderer.refresh_font_metrics(config);
         self.window.request_redraw();
     }
@@ -170,6 +181,12 @@ impl ReviewWindow {
             WindowEvent::RedrawRequested => self.draw(config),
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if focused {
+                    self.window.request_user_attention(None);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => self.on_key(event, config),
             WindowEvent::Ime(Ime::Commit(text)) => self.on_ime(&text),
@@ -750,6 +767,17 @@ impl ReviewWindow {
             return;
         }
 
+        if command
+            && self.modifiers.shift_key()
+            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV))
+        {
+            self.diff_mode = self.diff_mode.toggle();
+            self.review.scroll_row = 0;
+            self.review.scroll_col = 0;
+            self.window.request_redraw();
+            return;
+        }
+
         let mut start_detail = false;
 
         match self.focus {
@@ -848,7 +876,7 @@ impl ReviewWindow {
                     .detail
                     .as_ref()
                     .and_then(|detail| detail.files.get(self.selected_file))
-                    .map(|file| file.lines.len())
+                    .map(|file| diff_view::total_rows(file, self.diff_mode))
                     .unwrap_or(0);
                 let max_row = total.saturating_sub(layout.diff_visible);
 
@@ -963,6 +991,16 @@ impl ReviewWindow {
             return;
         }
 
+        if let Some(toggle) = layout.diff_mode_toggle
+            && toggle.contains(x, y)
+        {
+            self.diff_mode = self.diff_mode.toggle();
+            self.review.scroll_row = 0;
+            self.review.scroll_col = 0;
+            self.window.request_redraw();
+            return;
+        }
+
         if let Some(revert) = layout.revert
             && revert.contains(x, y)
         {
@@ -1018,7 +1056,7 @@ impl ReviewWindow {
                 .detail
                 .as_ref()
                 .and_then(|detail| detail.files.get(self.selected_file))
-                .map(|file| file.lines.len())
+                .map(|file| diff_view::total_rows(file, self.diff_mode))
                 .unwrap_or(0);
             let max_row = total.saturating_sub(layout.diff_visible) as i32;
             self.review.scroll_row =
@@ -1183,6 +1221,16 @@ impl ReviewWindow {
                 let width = ui::px(86.0, scale).min(title.width);
                 Rect::new(title.right() - width, title.y, width, title.height)
             });
+        let diff_mode_toggle = diff_title.map(|title| {
+            let width = ui::px(74.0, scale).min(title.width);
+            let right_edge = revert.map_or(title.right(), |r| r.x - ui::px(6.0, scale));
+            Rect::new(
+                (right_edge - width).max(title.x),
+                title.y,
+                width,
+                title.height,
+            )
+        });
 
         let pane_title_height = ui::px(32.0, scale);
         let file_area_height = files.map(|rect| rect.height).unwrap_or(body.height);
@@ -1236,6 +1284,7 @@ impl ReviewWindow {
             diff,
             diff_title,
             diff_text,
+            diff_mode_toggle,
             revert,
             content,
             review_rows,
@@ -1726,7 +1775,7 @@ impl ReviewWindow {
             }
 
             let selected_file = detail.files.get(self.selected_file);
-            let mut diff_frame = None;
+            let mut diff_frames = Vec::new();
             if let (Some(area), Some(title)) = (layout.diff_text, layout.diff_title) {
                 quads.push(Quad::new(
                     layout.diff.map(|r| r.x).unwrap_or(area.x),
@@ -1763,18 +1812,42 @@ impl ReviewWindow {
                     } else {
                         (stats, theme.sidebar_text)
                     };
-                    let stats_width = layout.revert.map_or(title.width, |rect| {
-                        (rect.x - title.x - 8.0 * scale).max(1.0)
-                    });
+                    let right_limit = layout
+                        .diff_mode_toggle
+                        .or(layout.revert)
+                        .map_or(title.width, |rect| {
+                            (rect.x - title.x - 8.0 * scale).max(1.0)
+                        });
                     labels.push(Label {
                         text: stats,
                         x: title.x,
                         y: title.y + (title.height - tokens.small * 1.35) / 2.0,
-                        width: stats_width,
+                        width: right_limit,
                         font_size: tokens.small,
                         color: stats_color,
                         bold: true,
                     });
+
+                    if let Some(toggle_rect) = layout.diff_mode_toggle {
+                        ui::button(
+                            &mut quads,
+                            &mut labels,
+                            ButtonSpec {
+                                rect: toggle_rect,
+                                label: self.diff_mode.label(),
+                                kind: if self.diff_mode == DiffViewMode::SideBySide {
+                                    ButtonKind::Primary
+                                } else {
+                                    ButtonKind::Secondary
+                                },
+                                enabled: true,
+                                hovered: toggle_rect.contains(cursor.0, cursor.1),
+                                focused: false,
+                            },
+                            theme,
+                            tokens,
+                        );
+                    }
 
                     if let Some(rect) = layout.revert {
                         let pending = self.pending_revert == Some(self.selected_file);
@@ -1822,23 +1895,39 @@ impl ReviewWindow {
                             bold: false,
                         });
                     } else {
-                        diff_frame = Some((
+                        let reserve_hunk = self.diff_mode == DiffViewMode::SideBySide;
+                        let output = build_file_diff(
+                            file,
+                            self.diff_mode,
                             area,
-                            build_file_frame(
-                                file,
-                                area,
-                                metrics,
-                                theme,
-                                self.review.scroll_row,
-                                self.review.scroll_col,
-                                &mut quads,
-                            ),
-                        ));
+                            metrics,
+                            theme,
+                            self.review.scroll_row,
+                            self.review.scroll_col,
+                            reserve_hunk,
+                            &mut quads,
+                            scale,
+                        );
+                        diff_frames = output.panes;
+                        if reserve_hunk {
+                            for overlay in &output.hunk_overlays {
+                                labels.push(Label {
+                                    text: overlay.header.clone(),
+                                    x: overlay.rect.x + ui::px(6.0, scale),
+                                    y: overlay.rect.y
+                                        + (overlay.rect.height - tokens.caption * 1.35) * 0.5,
+                                    width: (overlay.rect.width - ui::px(12.0, scale)).max(1.0),
+                                    font_size: tokens.caption,
+                                    color: theme.diff_hunk_text,
+                                    bold: false,
+                                });
+                            }
+                        }
                         ui::scrollbar(
                             &mut quads,
                             area,
                             self.review.scroll_row,
-                            file.lines.len(),
+                            output.total_rows,
                             layout.diff_visible,
                             theme,
                             scale,
@@ -1858,9 +1947,9 @@ impl ReviewWindow {
             }
 
             let mut scene_panes = Vec::new();
-            if let Some((area, frame)) = &diff_frame {
+            for (idx, (area, frame)) in diff_frames.iter().enumerate() {
                 scene_panes.push(PaneLayer {
-                    id: u64::MAX,
+                    id: u64::MAX - idx as u64,
                     content: *area,
                     frame,
                     dirty: true,

@@ -131,15 +131,27 @@ mantén `restore = true` y pon `restore_scrollback = false`.
 - Sigue el cwd real del shell enfocado.
 - Carpetas expandibles con `▸`/`▾`.
 - Archivos abribles con un clic.
+- Menú contextual con clic derecho sobre cualquier archivo o carpeta:
+  **New File…**, **New Folder…**, **Rename…**, **Duplicate**, **Copy Path**,
+  **Copy Relative Path** y **Delete** (con diálogo de confirmación y borrado
+  seguro de enlaces simbólicos sin seguir destinos). Preserva las carpetas
+  expandidas y sincroniza los búferes abiertos al renombrar o borrar.
 - Botón `←` para subir al directorio padre. La navegación manual se mantiene
   hasta que cambie el cwd del shell o el pane enfocado.
 - Botón `↻` para refrescar.
-- No usa file watching: se actualiza al hacer `cd` o al refrescar.
+- No usa file watching: se actualiza al hacer `cd`, tras mutaciones o al refrescar.
 
 ### Editor
 
 - Panel a la derecha de la terminal.
 - Divisor arrastrable para redimensionar.
+- **Buscar y Reemplazar** integrado (`Cmd+F` / `Cmd+Alt+F` en macOS; `Ctrl+F` /
+  `Ctrl+H` en Linux/Windows) con sensibilidad a mayúsculas (`Aa`), reemplazo
+  individual y *Replace All* como un solo paso atómico de deshacer.
+- **Deshacer / rehacer** (`Cmd+Z`/`Cmd+Shift+Z` o `Ctrl+Z`/`Ctrl+Shift+Z`/`Ctrl+Y`),
+  selección por ratón y teclado, copiar/cortar/pegar e indentado inteligente.
+- Conserva tabulaciones literales `\t` (autodetectando `Makefile` y archivos
+  indentados con tabs) y las renderiza en paradas visuales de 4 columnas.
 - `Cmd+S` / `Ctrl+S` guarda.
 - `Esc` o `Cmd+W` cierra. El punto de acento indica cambios sin guardar.
 - Si el archivo abierto cambia en disco, volver a abrirlo recarga el búfer
@@ -159,12 +171,10 @@ mantén `restore = true` y pon `restore_scrollback = false`.
 
 Limitaciones actuales del editor:
 
-- Sin undo/redo ni selección de texto.
 - Sin file watching ni autoguardado.
 - Sin resaltado en vivo para archivos grandes: más de 64 KB, más de 1.000
   líneas o líneas de más de 2 KB.
 - Solo UTF-8 y archivos de hasta 2 MB.
-- Los tabs se expanden a 4 espacios al cargar.
 - Cerrar el editor descarta cambios no guardados.
 
 ## Footer Git por terminal

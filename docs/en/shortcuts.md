@@ -17,8 +17,10 @@
 | Move focus between panes | `Cmd+Alt+arrows`, <kbd>Cmd+&#96;</kbd> |
 | Show/hide sidebar | `Cmd+B` |
 | Switch Sessions / Files | `Cmd+Shift+E` (or `Cmd+Shift+H`) |
-| Search scrollback | `Cmd+Shift+F` |
-| Open link under cursor | `Cmd+Click` |
+| Search scrollback (`Aa`, `ab`, `.*`) | `Cmd+Shift+F` (toggles: `Cmd+Alt+C` / `W` / `R`) |
+| Jump to previous / next prompt (`OSC 133`) | `Cmd+↑` / `Cmd+↓` |
+| Copy last command output (`OSC 133`) | `Cmd+Shift+L` |
+| Open URL or `file:line:col` link under cursor | `Cmd+Click` |
 | Open Code Review | `Cmd+Shift+R` |
 | Open Git manager | `Cmd+Shift+M` |
 | Open Agents | `Cmd+Shift+A` |
@@ -48,8 +50,10 @@
 | Move focus between panes | `Ctrl+Alt+arrows`, <kbd>Ctrl+Shift+&#96;</kbd> |
 | Show/hide sidebar | `Ctrl+Shift+B` |
 | Switch Sessions / Files | `Ctrl+Shift+H` (or `Ctrl+Shift+E`) |
-| Search scrollback | `Ctrl+Shift+F` |
-| Open link under cursor | `Ctrl+Click` |
+| Search scrollback (`Aa`, `ab`, `.*`) | `Ctrl+Shift+F` (toggles: `Alt+C` / `W` / `R`) |
+| Jump to previous / next prompt (`OSC 133`) | `Ctrl+Shift+PgUp` / `Ctrl+Shift+PgDn` |
+| Copy last command output (`OSC 133`) | `Ctrl+Shift+L` |
+| Open URL or `file:line:col` link under cursor | `Ctrl+Click` |
 | Open Code Review | `Ctrl+Shift+R` |
 | Open Git manager | `Ctrl+Shift+M` |
 | Open Agents | `Ctrl+Shift+A` |
@@ -98,6 +102,8 @@ Linux/Windows.
 | Start / end of line | `Cmd+←` / `Cmd+→`, `Home` / `End` | `Home` / `End` |
 | Start / end of file | `Cmd+↑` / `Cmd+↓` | `Ctrl+Home` / `Ctrl+End` |
 | Delete to start of line | `Cmd+Backspace` | — |
+| Find in file | `Cmd+F` | `Ctrl+F` |
+| Find and replace in file | `Cmd+Alt+F` | `Ctrl+H` |
 | Indent / unindent selection or line | `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` |
 | Save | `Cmd+S` | `Ctrl+S` |
 | Clear selection / close editor | `Esc` (or `Cmd+W`) | `Esc` (or `Ctrl+W`) |
@@ -119,6 +125,7 @@ Linux/Windows.
 | Open review or PR | `Enter` |
 | Search PRs | `/` or `Cmd/Ctrl+F` |
 | Mark file as reviewed | `Space` or `M` |
+| Toggle Unified / Side-by-Side diff view | `Cmd+Shift+V` (macOS) / `Ctrl+Shift+V` (Linux/Windows) |
 | Revert file (Local changes only) | `Del`/`Backspace` or the **Revert** button |
 | Switch panel | `Tab` |
 | Refresh | `R` |
@@ -131,7 +138,8 @@ Linux/Windows.
 |---|---|
 | Switch panel | `Tab` |
 | Navigate lists | `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` |
-| Stage / unstage | `Enter` or `Space` |
+| Stage / unstage | `Enter` or `Space` (or per-hunk buttons in diff) |
+| Toggle Unified / Side-by-Side diff view | `Cmd+Shift+V` (macOS) / `Ctrl+Shift+V` (Linux/Windows) |
 | Discard changes | `Del` or `Backspace` |
 | Checkout / open stash | `Enter` |
 | New branch | `N` |
@@ -167,6 +175,8 @@ Linux/Windows.
 | Navigate back / forward in jump history | `Cmd+[` / `Cmd+]` (or mouse buttons) | `Ctrl+[` / `Ctrl+]` (or mouse buttons) |
 | Go to line | `Ctrl+G` | `Ctrl+G` |
 | Find in current file | `Cmd+F` | `Ctrl+F` |
+| Find and replace in current file | `Cmd+Alt+F` | `Ctrl+H` |
+| Toggle Unified / Side-by-Side diff view | `Cmd+Shift+V` | `Ctrl+Shift+V` |
 | Find in project | `Cmd+Shift+F` | `Ctrl+Shift+F` |
 | New agent session | `Cmd+Shift+N` | `Ctrl+Shift+N` |
 | Toggle / focus split agent terminal | `Cmd+Shift+J` | `Ctrl+Shift+J` |

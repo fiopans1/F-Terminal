@@ -1,6 +1,7 @@
 pub mod command;
 pub mod history;
 pub mod ops;
+pub mod patch;
 pub mod refs;
 pub mod status;
 pub mod worktree;

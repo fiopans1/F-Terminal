@@ -50,6 +50,8 @@ ui_font_size = 12.5
 # false en macOS, true en Linux/Windows.
 option_as_meta = false
 theme = "foundry"
+# Vista de diff por defecto: "unified" o "side-by-side".
+diff_view = "unified"
 
 [terminal]
 # Historial por pane en la sesión activa.
@@ -98,8 +100,27 @@ branch_prefix = "agent/"
 # command = "claude"
 # args = ["--dangerously-skip-permissions"]
 
+[notifications]
+# Notificaciones nativas del SO (Windows Toast, macOS osascript, Linux notify-send).
+enabled = true
+# Solo notificar cuando ninguna ventana de F-Terminal tiene foco.
+only_when_unfocused = true
+on_agent_attention = true
+on_agent_done = true
+on_agent_error = true
+on_osc = true
+# La campana BEL (\x07) está desactivada por defecto para evitar ruido del shell.
+on_bell = false
+sound = true
+# Parpadeo de barra de tareas / rebote en el Dock cuando no tiene foco.
+request_attention = true
+# Milisegundos mínimos entre notificaciones del mismo pane (0-60000).
+cooldown_ms = 3000
+
 [shell]
 # default = "zsh"
+# Inyecta hooks de integración de shell OSC 133 (salto de prompts y copia de última salida).
+integration = true
 
 [forge.github]
 # token = "github_pat_..."
@@ -248,6 +269,37 @@ monthly_cost_usd = 20.0
   calcular barras de progreso cuando el harness no publica porcentajes de cuota
   en vivo localmente.
 - `monthly_budget_usd`: presupuesto opcional de gasto equivalente en 30 días.
+
+## Notificaciones nativas (`[notifications]`)
+
+F-Terminal envía notificaciones nativas del sistema operativo sin dependencias
+adicionales (Toast WinRT en Windows, `osascript` en macOS y `notify-send` en
+Linux) y puede solicitar atención en el Dock o la barra de tareas
+(`request_attention = true`) cuando ninguna ventana de F-Terminal tiene el foco:
+
+- `enabled`: activa o desactiva el envío de notificaciones del SO.
+- `only_when_unfocused`: por defecto `true`, evita avisos redundantes mientras
+  estás mirando la aplicación.
+- `on_agent_attention`, `on_agent_done`, `on_agent_error`: notifican cambios de
+  estado de agentes tanto en la ventana principal como en **Agent IDE**.
+- `on_osc`: notifica mensajes recibidos mediante `OSC 9` y `OSC 777`.
+- `on_bell`: notifica la campana `BEL` (`\x07`), desactivado por defecto.
+- `sound`: reproduce el sonido nativo de notificación cuando la plataforma lo
+  soporta.
+- `cooldown_ms`: límite de frecuencia por pane en milisegundos (`0..60000`, por
+  defecto `3000`).
+
+## Vista de diff e integración de shell
+
+- `[appearance] diff_view`: elige el diseño por defecto de los visores de diff
+  (`"unified"` o `"side-by-side"`, también se acepta `"split"`). En cualquier
+  ventana puedes alternarlo en vivo con el botón de la cabecera o con
+  `Cmd+Shift+V` / `Ctrl+Shift+V`.
+- `[shell] integration`: por defecto `true`. Inyecta hooks ligeros de
+  integración `OSC 133` al lanzar PowerShell, CMD, Git Bash/MSYS2/Cygwin, Bash y
+  Zsh (en Fish 3.4+/4+ el soporte ya es nativo) para saltar entre prompts y
+  copiar la salida del último comando. Ponlo en `false` si prefieres gestionar
+  tus propios hooks `OSC 133`.
 
 ## Perfiles de shell
 

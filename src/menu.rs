@@ -53,6 +53,45 @@ pub fn open_in_code(directory: &Path) {
     spawn_detached(code_command(directory), "open VS Code");
 }
 
+pub fn open_url(uri: &str) -> bool {
+    if !(uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("mailto:")) {
+        return false;
+    }
+
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut cmd = process_command("/usr/bin/open");
+        cmd.arg(uri);
+        cmd
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut cmd = process_command("rundll32.exe");
+        cmd.args(["url.dll,FileProtocolHandler", uri]);
+        cmd
+    };
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut cmd = process_command("xdg-open");
+        cmd.arg(uri);
+        cmd
+    };
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match command.spawn() {
+        Ok(_) => true,
+        Err(error) => {
+            log::warn!("failed to open {uri}: {error}");
+            false
+        }
+    }
+}
+
 fn explorer_command(directory: &Path) -> Command {
     #[cfg(target_os = "macos")]
     {

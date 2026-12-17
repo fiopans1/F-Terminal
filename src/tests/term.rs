@@ -63,7 +63,7 @@ fn search_uses_smart_case() {
 #[test]
 fn search_treats_the_query_as_a_literal() {
     assert_eq!(regex_literal("a.b[c]"), r"a\.b\[c\]");
-    assert_eq!(search_pattern("a.b"), r"(?i)a\.b");
+    assert_eq!(search_pattern("a.b"), r"(?i)(?:a\.b)");
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn search_ascii_history_before_a_unicode_prompt() {
     let literal = "task";
 
     assert!(
-        SearchQuery::ascii_matches(&term, literal, 1).is_some(),
+        SearchQuery::ascii_matches(&term, literal, SearchOptions::default(), 1).is_some(),
         "a Unicode prompt must not disable the history fast path"
     );
     let mut query = SearchQuery::new(literal).unwrap();
@@ -346,4 +346,161 @@ fn growing_restored_term_preserves_unshared_scrollback_alignment_with_conpty() {
     assert_eq!(row_text(23), "PS C:\\>");
     assert_eq!(term.grid().cursor.point.line.0, 23);
     assert_eq!(term.grid().cursor.point.column.0, 8);
+}
+
+#[test]
+fn parses_file_line_col_formats_and_rejects_false_positives() {
+    let parse = |line: &str, idx: usize| {
+        links::parse_file_candidate_at(line, idx).map(|c| (c.path, c.line, c.col))
+    };
+
+    assert_eq!(
+        parse(" --> src/app.rs:120:5", 8),
+        Some(("src/app.rs".to_owned(), Some(120), Some(5)))
+    );
+    assert_eq!(
+        parse("error in `src/main.rs:42`.", 15),
+        Some(("src/main.rs".to_owned(), Some(42), None))
+    );
+    assert_eq!(
+        parse(r"C:\repo\src\lib.rs:15:3", 10),
+        Some((r"C:\repo\src\lib.rs".to_owned(), Some(15), Some(3)))
+    );
+    assert_eq!(
+        parse("src/index.ts(42, 10): error TS2304", 5),
+        Some(("src/index.ts".to_owned(), Some(42), Some(10)))
+    );
+    assert_eq!(
+        parse(r#"  File "src/worker.py", line 88, in run"#, 12),
+        Some(("src/worker.py".to_owned(), Some(88), None))
+    );
+    assert_eq!(
+        parse("file:///tmp/demo.rs#L12C4", 10),
+        Some(("/tmp/demo.rs".to_owned(), Some(12), Some(4)))
+    );
+
+    // False positives must be rejected.
+    assert_eq!(parse("at 12:34:56 done", 5), None);
+    assert_eq!(parse("listening on 127.0.0.1:8080", 16), None);
+    assert_eq!(parse("std::fs::File", 4), None);
+    assert_eq!(parse("version 1.2.3", 10), None);
+}
+
+#[test]
+fn resolves_real_file_link_on_wrapped_terminal_line() {
+    let dir = std::env::temp_dir().join(format!("f-term-link-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(dir.join("src"));
+    let file_path = dir.join("src").join("sample_target.rs");
+    std::fs::write(&file_path, "fn main() {}\n").unwrap();
+
+    // Narrow 16-column terminal forces the path to wrap across two rows.
+    let size = GridSize { cols: 16, lines: 4 };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut term, b"see src/sample_target.rs:1:4 now");
+
+    let mut cache = links::LinkStatCache::default();
+    let clicked = Point::new(Line(1), Column(3));
+    let (link, range) = links::link_at_in_term_with_context(
+        &term,
+        clicked,
+        Some(&dir),
+        None,
+        true,
+        Some(&mut cache),
+    )
+    .expect("wrapped file link should resolve");
+
+    assert_eq!(
+        link,
+        TerminalLink::File {
+            path: file_path.clone(),
+            line: Some(1),
+            col: Some(4),
+        }
+    );
+    assert_eq!(*range.start(), Point::new(Line(0), Column(4)));
+    assert_eq!(*range.end(), Point::new(Line(1), Column(11)));
+
+    // Without detect_files, local paths are not reported.
+    assert!(
+        links::link_at_in_term_with_context(&term, clicked, Some(&dir), None, false, None)
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_options_support_case_whole_word_and_regex() {
+    let size = GridSize { cols: 24, lines: 5 };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(
+        &mut term,
+        b"Error error_code ERROR\r\ncode: 404 and 500\r\nwrapped_foo_bar_baz_end",
+    );
+
+    // Case-insensitive matches all 3 even when query contains uppercase.
+    let mut q = SearchQuery::compile(
+        "Error",
+        SearchOptions {
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(q.matches(&term, 100).len(), 3);
+
+    // Case-sensitive matches exact casing only.
+    let mut q = SearchQuery::compile(
+        "Error",
+        SearchOptions {
+            case_sensitive: true,
+            whole_word: false,
+            regex: false,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(q.matches(&term, 100).len(), 1);
+
+    // Whole word skips `error_code` and matches only standalone `Error` and `ERROR`.
+    let mut q = SearchQuery::compile(
+        "error",
+        SearchOptions {
+            case_sensitive: false,
+            whole_word: true,
+            regex: false,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(q.matches(&term, 100).len(), 2);
+
+    // Regex mode with `\b` word boundary compiles cleanly and finds both 3-digit codes.
+    let mut q = SearchQuery::compile(
+        r"\b[45]\d{2}\b",
+        SearchOptions {
+            case_sensitive: false,
+            whole_word: false,
+            regex: true,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(q.matches(&term, 100).len(), 2);
+
+    // Invalid regex returns Err cleanly instead of panicking or silently returning 0.
+    let err = SearchQuery::compile(
+        "[unclosed",
+        SearchOptions {
+            case_sensitive: false,
+            whole_word: false,
+            regex: true,
+        },
+    );
+    assert!(err.is_err());
 }

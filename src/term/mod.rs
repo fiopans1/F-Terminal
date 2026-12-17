@@ -1,8 +1,11 @@
 pub mod color;
 pub mod frame;
+pub mod links;
 pub mod program_status;
+pub mod prompts;
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
@@ -17,7 +20,9 @@ use winit::event_loop::EventLoopProxy;
 use crate::event::UserEvent;
 use crate::term::color::Theme;
 use crate::term::frame::Frame;
+use crate::term::links::{LinkStatCache, TerminalLink};
 use crate::term::program_status::{ProgramNotification, ProgramRecord, ProgramStatus};
+use crate::term::prompts::PromptTracker;
 use crate::workspace::PaneId;
 
 /// Forwards VT state-machine events to the UI thread, tagged with the pane
@@ -117,6 +122,7 @@ pub struct Terminal {
     term: Term<EventProxy>,
     parser: vte::ansi::Processor,
     program_status: ProgramStatus,
+    prompt_tracker: PromptTracker,
     pty_writes: Arc<Mutex<Vec<String>>>,
     size: GridSize,
     scrollback_limit: usize,
@@ -125,22 +131,46 @@ pub struct Terminal {
     unshared_scrollback: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
 pub struct SearchQuery {
     regex: RegexSearch,
+    options: SearchOptions,
     ascii_literal: Option<Box<str>>,
 }
 
 impl SearchQuery {
-    /// Search literally, ignoring case until the query contains an uppercase character.
-    pub fn new(query: &str) -> Option<Self> {
+    /// Compile a scrollback search query with explicit case, whole-word, and
+    /// regular-expression flags. Returns `Ok(None)` for an empty query and
+    /// `Err(message)` if `options.regex` is enabled and the pattern is invalid.
+    pub fn compile(query: &str, options: SearchOptions) -> Result<Option<Self>, String> {
         if query.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let regex = RegexSearch::new(&search_pattern(query)).ok()?;
-        Some(Self {
+        let pattern = build_search_pattern(query, options);
+        let regex = RegexSearch::new(&pattern).map_err(|error| format!("{error:?}"))?;
+        let ascii_literal = (!options.regex && query.is_ascii()).then(|| query.into());
+        Ok(Some(Self {
             regex,
-            ascii_literal: query.is_ascii().then(|| query.into()),
-        })
+            options,
+            ascii_literal,
+        }))
+    }
+
+    /// Search literally, ignoring case until the query contains an uppercase character.
+    #[cfg(test)]
+    pub fn new(query: &str) -> Option<Self> {
+        let options = SearchOptions {
+            case_sensitive: query.chars().any(char::is_uppercase),
+            whole_word: false,
+            regex: false,
+        };
+        Self::compile(query, options).ok().flatten()
     }
 
     fn matches<T>(
@@ -155,14 +185,16 @@ impl SearchQuery {
         // Alacritty can treat adjacent cells as a line break on two-column grids.
         if term.columns() > 2
             && let Some(needle) = self.ascii_literal.as_deref()
-            && let Some(matches) = Self::ascii_matches(term, needle, max_matches)
+            && let Some(matches) = Self::ascii_matches(term, needle, self.options, max_matches)
         {
             return matches;
         }
 
         let start = Point::new(term.topmost_line(), Column(0));
         let end = Point::new(term.bottommost_line(), term.last_column());
+        let whole_word = self.options.whole_word;
         RegexIter::new(start, end, Direction::Right, term, &mut self.regex)
+            .filter(|range| !whole_word || is_whole_word_match(term, range))
             .take(max_matches)
             .collect()
     }
@@ -170,9 +202,17 @@ impl SearchQuery {
     fn ascii_matches<T>(
         term: &Term<T>,
         needle: &str,
+        options: SearchOptions,
         max_matches: usize,
     ) -> Option<Vec<std::ops::RangeInclusive<Point>>> {
-        let fold_case = !needle.bytes().any(|byte| byte.is_ascii_uppercase());
+        let fold_case = !options.case_sensitive;
+        let lowered;
+        let needle = if fold_case {
+            lowered = needle.to_ascii_lowercase();
+            lowered.as_str()
+        } else {
+            needle
+        };
         let incompatible_flags = Flags::WRAPLINE
             | Flags::WIDE_CHAR
             | Flags::WIDE_CHAR_SPACER
@@ -203,16 +243,31 @@ impl SearchQuery {
             if fold_case {
                 row_text.make_ascii_lowercase();
             }
-            matches.extend(
-                row_text
-                    .match_indices(needle)
-                    .take(max_matches - matches.len())
-                    .map(|(column, matched)| {
-                        let first = Point::new(line, Column(column));
-                        let last = Point::new(line, Column(column + matched.len() - 1));
-                        first..=last
-                    }),
-            );
+            let bytes = row_text.as_bytes();
+            let first_is_word = needle
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+            let last_is_word = needle
+                .bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+            for (column, matched) in row_text.match_indices(needle) {
+                if options.whole_word {
+                    let prev_word = column > 0 && is_ascii_word_byte(bytes[column - 1]);
+                    let end_col = column + matched.len();
+                    let next_word = end_col < bytes.len() && is_ascii_word_byte(bytes[end_col]);
+                    if (first_is_word && prev_word) || (last_is_word && next_word) {
+                        continue;
+                    }
+                }
+                let first = Point::new(line, Column(column));
+                let last = Point::new(line, Column(column + matched.len() - 1));
+                matches.push(first..=last);
+                if matches.len() == max_matches {
+                    break;
+                }
+            }
             if matches.len() == max_matches
                 && matches
                     .last()
@@ -244,6 +299,7 @@ impl Terminal {
             term,
             parser: vte::ansi::Processor::new(),
             program_status: ProgramStatus::default(),
+            prompt_tracker: PromptTracker::new(size.lines),
             pty_writes,
             size,
             scrollback_limit,
@@ -261,13 +317,22 @@ impl Terminal {
         self.unshared_scrollback = self
             .unshared_scrollback
             .min(self.term.grid().history_size());
+        self.prompt_tracker
+            .prune_evicted(self.term.grid().history_size());
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
         let before_history = self.term.grid().history_size();
+        let before_scrolled = self.prompt_tracker.scrolled_lines();
         let was_alt = self.in_alt_screen();
-        self.program_status.feed(bytes);
-        self.parser.advance(&mut self.term, bytes);
+        prompts::feed_tracked(
+            &mut self.term,
+            &mut self.parser,
+            &mut self.program_status,
+            &mut self.prompt_tracker,
+            self.scrollback_limit,
+            bytes,
+        );
         if self.unshared_scrollback > 0 {
             let after_history = self.term.grid().history_size();
             if after_history < before_history {
@@ -277,8 +342,9 @@ impl Terminal {
                 && before_history == self.scrollback_limit
                 && after_history == self.scrollback_limit
             {
-                let evicted = bytes.iter().filter(|&&byte| byte == b'\n').count();
-                self.unshared_scrollback = self.unshared_scrollback.saturating_sub(evicted);
+                let scrolled_delta =
+                    (self.prompt_tracker.scrolled_lines() - before_scrolled).max(0) as usize;
+                self.unshared_scrollback = self.unshared_scrollback.saturating_sub(scrolled_delta);
             }
         }
     }
@@ -299,6 +365,7 @@ impl Terminal {
         restore_scrollback_into_term(&mut self.term, &mut self.parser, bytes);
         let _ = self.take_pty_writes();
         self.unshared_scrollback = self.term.grid().history_size();
+        self.prompt_tracker.reset(self.size.lines);
     }
 
     /// Clone the complete grid (scrollback plus visible rows) so a background
@@ -354,6 +421,7 @@ impl Terminal {
         if size == self.size {
             return;
         }
+        let prompt_snapshot = self.prompt_tracker.snapshot_for_resize(&self.term);
         resize_term_preserving_unshared_scrollback(
             &mut self.term,
             self.size,
@@ -362,6 +430,30 @@ impl Terminal {
             sync_unshared_scrollback,
         );
         self.size = size;
+        self.prompt_tracker
+            .apply_resize_snapshot(&self.term, prompt_snapshot, size.lines);
+    }
+
+    /// Scroll to the previous `OSC 133` prompt mark above the current viewport.
+    pub fn jump_prev_prompt(&mut self) -> bool {
+        let Some(offset) = self.prompt_tracker.prev_prompt_offset(&self.term) else {
+            return false;
+        };
+        self.scroll_to_offset(offset)
+    }
+
+    /// Scroll to the next `OSC 133` prompt mark below the current viewport (or
+    /// back to the live bottom).
+    pub fn jump_next_prompt(&mut self) -> bool {
+        let Some(offset) = self.prompt_tracker.next_prompt_offset(&self.term) else {
+            return false;
+        };
+        self.scroll_to_offset(offset)
+    }
+
+    /// Extract the output text of the most recent command marked via `OSC 133`.
+    pub fn last_command_output(&self) -> Option<String> {
+        self.prompt_tracker.last_command_output(&self.term)
     }
 
     pub fn mode(&self) -> TermMode {
@@ -411,9 +503,17 @@ impl Terminal {
         self.display_offset() != previous
     }
 
-    /// Find an OSC 8 hyperlink or a plain URL under a terminal cell.
-    pub fn link_at(&self, point: Point) -> Option<(String, std::ops::RangeInclusive<Point>)> {
-        link_at_in_term(&self.term, point)
+    /// Find an OSC 8 hyperlink, plain URL, or (when `detect_files` is true)
+    /// local `file:line:col` reference under a terminal cell.
+    pub fn link_at_with_context(
+        &self,
+        point: Point,
+        cwd: Option<&Path>,
+        wsl_distro: Option<&str>,
+        detect_files: bool,
+        cache: Option<&mut LinkStatCache>,
+    ) -> Option<(TerminalLink, std::ops::RangeInclusive<Point>)> {
+        links::link_at_in_term_with_context(&self.term, point, cwd, wsl_distro, detect_files, cache)
     }
 
     /// Search the scrollback and visible screen, capping the result count.
@@ -655,67 +755,159 @@ fn tail_lines_from<T: EventListener>(term: &Term<T>, max_lines: usize) -> Vec<St
     trimmed
 }
 
+#[cfg(test)]
 fn link_at_in_term<T: EventListener>(
     term: &Term<T>,
     point: Point,
 ) -> Option<(String, std::ops::RangeInclusive<Point>)> {
-    if let Some(link) = term.grid()[point].hyperlink() {
-        let uri = link.uri().to_owned();
-        if is_link_uri(&uri) {
-            let mut start = point;
-            while start.column.0 > 0 {
-                let previous = Point::new(start.line, Column(start.column.0 - 1));
-                if term.grid()[previous]
-                    .hyperlink()
-                    .is_some_and(|other| other == link)
-                {
-                    start = previous;
-                } else {
-                    break;
-                }
-            }
-
-            let last_column = term.last_column().0;
-            let mut end = point;
-            while end.column.0 < last_column {
-                let next = Point::new(end.line, Column(end.column.0 + 1));
-                if term.grid()[next]
-                    .hyperlink()
-                    .is_some_and(|other| other == link)
-                {
-                    end = next;
-                } else {
-                    break;
-                }
-            }
-            return Some((uri, start..=end));
-        }
+    let (link, range) = links::link_at_in_term_with_context(term, point, None, None, false, None)?;
+    match link {
+        TerminalLink::Url(uri) => Some((uri, range)),
+        TerminalLink::File { .. } => None,
     }
-
-    let start = term.line_search_left(point);
-    let end = term.line_search_right(point);
-    static LINK_REGEX: OnceLock<Option<RegexSearch>> = OnceLock::new();
-    let template = LINK_REGEX
-        .get_or_init(|| RegexSearch::new(r"(?:https?://|www\.)[^\s]+|mailto:[^\s]+").ok());
-    let mut regex = template.clone()?;
-    let iter = RegexIter::new(start, end, Direction::Right, term, &mut regex);
-    for matched in iter {
-        if matched.contains(&point) {
-            let text = term.bounds_to_string(*matched.start(), *matched.end());
-            if let Some(uri) = normalize_link(&text) {
-                return Some((uri, matched));
-            }
-        }
-    }
-    None
 }
 
-fn search_pattern(query: &str) -> String {
-    if query.chars().any(char::is_uppercase) {
-        regex_literal(query)
+fn build_search_pattern(query: &str, options: SearchOptions) -> String {
+    let body = if options.regex {
+        rewrite_word_boundaries(query)
     } else {
-        format!("(?i){}", regex_literal(query))
+        regex_literal(query)
+    };
+    if options.case_sensitive {
+        format!("(?-i)(?:{body})")
+    } else {
+        format!("(?i)(?:{body})")
     }
+}
+
+/// `alacritty_terminal`'s lazy DFA rejects Unicode `\b` / `\B` word boundaries.
+/// Rewrite unescaped `\b` and `\B` outside `[...]` classes to ASCII-mode
+/// `(?-u:\b)` / `(?-u:\B)` so common user regexes like `\berror\b` compile cleanly.
+fn rewrite_word_boundaries(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(&next) = chars.peek() {
+                    if !in_class && (next == 'b' || next == 'B') {
+                        chars.next();
+                        out.push_str("(?-u:\\");
+                        out.push(next);
+                        out.push(')');
+                    } else {
+                        out.push('\\');
+                        out.push(chars.next().unwrap());
+                    }
+                } else {
+                    out.push('\\');
+                }
+            }
+            '[' if !in_class => {
+                in_class = true;
+                out.push('[');
+                if matches!(chars.peek(), Some('^')) {
+                    out.push(chars.next().unwrap());
+                }
+                if matches!(chars.peek(), Some(']')) {
+                    out.push(chars.next().unwrap());
+                }
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(']');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn is_whole_word_match<T>(term: &Term<T>, range: &std::ops::RangeInclusive<Point>) -> bool {
+    let grid = term.grid();
+    let start = *range.start();
+    let end = *range.end();
+    let first_ch = grid[start].c;
+    let last_ch = grid[end].c;
+    if is_word_char(first_ch) && prev_logical_char(term, start).is_some_and(is_word_char) {
+        return false;
+    }
+    if is_word_char(last_ch) && next_logical_char(term, end).is_some_and(is_word_char) {
+        return false;
+    }
+    true
+}
+
+fn prev_logical_char<T>(term: &Term<T>, mut point: Point) -> Option<char> {
+    let grid = term.grid();
+    let topmost = term.topmost_line();
+    let last_col = term.last_column();
+    loop {
+        if point.column.0 > 0 {
+            point.column.0 -= 1;
+        } else if point.line > topmost {
+            let prev_line = Line(point.line.0 - 1);
+            if !grid[prev_line][last_col].flags.contains(Flags::WRAPLINE) {
+                return None;
+            }
+            point = Point::new(prev_line, last_col);
+        } else {
+            return None;
+        }
+        let cell = &grid[point];
+        if !cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            return Some(cell.c);
+        }
+    }
+}
+
+fn next_logical_char<T>(term: &Term<T>, mut point: Point) -> Option<char> {
+    let grid = term.grid();
+    let bottommost = term.bottommost_line();
+    let last_col = term.last_column();
+    loop {
+        if point.column < last_col {
+            point.column.0 += 1;
+        } else if point.line < bottommost {
+            if !grid[point.line][last_col].flags.contains(Flags::WRAPLINE) {
+                return None;
+            }
+            point = Point::new(Line(point.line.0 + 1), Column(0));
+        } else {
+            return None;
+        }
+        let cell = &grid[point];
+        if !cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            return Some(cell.c);
+        }
+    }
+}
+
+#[cfg(test)]
+fn search_pattern(query: &str) -> String {
+    build_search_pattern(
+        query,
+        SearchOptions {
+            case_sensitive: query.chars().any(char::is_uppercase),
+            whole_word: false,
+            regex: false,
+        },
+    )
 }
 
 fn regex_literal(query: &str) -> String {
@@ -729,44 +921,9 @@ fn regex_literal(query: &str) -> String {
     escaped
 }
 
-fn is_link_uri(uri: &str) -> bool {
-    uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("mailto:")
-}
-
+#[cfg(test)]
 fn normalize_link(text: &str) -> Option<String> {
-    let mut text = text.trim();
-    loop {
-        let last = text.chars().last()?;
-        let strip = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' => true,
-            ')' => {
-                text.chars().filter(|character| *character == ')').count()
-                    > text.chars().filter(|character| *character == '(').count()
-            }
-            ']' => {
-                text.chars().filter(|character| *character == ']').count()
-                    > text.chars().filter(|character| *character == '[').count()
-            }
-            '}' => {
-                text.chars().filter(|character| *character == '}').count()
-                    > text.chars().filter(|character| *character == '{').count()
-            }
-            _ => false,
-        };
-        if !strip {
-            break;
-        }
-        text = &text[..text.len() - last.len_utf8()];
-        text = text.trim_end();
-    }
-
-    if text.starts_with("www.") {
-        Some(format!("https://{text}"))
-    } else if is_link_uri(text) {
-        Some(text.to_owned())
-    } else {
-        None
-    }
+    links::normalize_url(text)
 }
 
 #[cfg(test)]

@@ -200,7 +200,11 @@ fn profile_is(profile: &TerminalProfile, id: &str, programs: &[&str]) -> bool {
 }
 
 #[cfg(windows)]
-fn configure_powershell_cwd(command: &mut CommandBuilder, profile: &TerminalProfile) {
+fn configure_powershell_cwd(
+    command: &mut CommandBuilder,
+    profile: &TerminalProfile,
+    shell_integration: bool,
+) {
     let powershell = ["windows:pwsh", "windows:powershell"].iter().any(|id| {
         profile_is(
             profile,
@@ -221,29 +225,54 @@ fn configure_powershell_cwd(command: &mut CommandBuilder, profile: &TerminalProf
 
     command.arg("-NoExit");
     command.arg("-Command");
-    command.arg(
-        r#"$global:__ft_prompt = $function:prompt; function global:prompt { $__ft_loc = Get-Location; if ($__ft_loc.Provider.Name -eq 'FileSystem') { $__ft_esc = [char]27; [Console]::Write($__ft_esc + ']9;9;' + $__ft_loc.Path + $__ft_esc + '\') }; if ($global:__ft_prompt) { & $global:__ft_prompt } else { "PS $($__ft_loc.Path)> " } }"#,
-    );
+    if shell_integration {
+        command.arg(
+            r#"$global:__ft_prompt = $function:prompt; $global:__ft_ran = $false; if (Get-Command PSConsoleHostReadLine -ErrorAction SilentlyContinue) { $global:__ft_rl = $function:PSConsoleHostReadLine; function global:PSConsoleHostReadLine { $line = & $global:__ft_rl; $global:__ft_ran = $true; [Console]::Write(([char]27) + ']133;C' + ([char]27) + '\'); $line } }; function global:prompt { $__ft_ok = $?; $__ft_ec = if ($__ft_ok) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }; $__ft_esc = [char]27; if ($global:__ft_ran) { [Console]::Write($__ft_esc + ']133;D;' + $__ft_ec + $__ft_esc + '\') }; $__ft_loc = Get-Location; if ($__ft_loc.Provider.Name -eq 'FileSystem') { [Console]::Write($__ft_esc + ']9;9;' + $__ft_loc.Path + $__ft_esc + '\') }; [Console]::Write($__ft_esc + ']133;A' + $__ft_esc + '\'); $__ft_out = if ($global:__ft_prompt) { & $global:__ft_prompt } else { "PS $($__ft_loc.Path)> " }; "$__ft_out$__ft_esc]133;B$__ft_esc\" }"#,
+        );
+    } else {
+        command.arg(
+            r#"$global:__ft_prompt = $function:prompt; function global:prompt { $__ft_loc = Get-Location; if ($__ft_loc.Provider.Name -eq 'FileSystem') { $__ft_esc = [char]27; [Console]::Write($__ft_esc + ']9;9;' + $__ft_loc.Path + $__ft_esc + '\') }; if ($global:__ft_prompt) { & $global:__ft_prompt } else { "PS $($__ft_loc.Path)> " } }"#,
+        );
+    }
 }
 
 #[cfg(windows)]
-fn configure_cmd_cwd(command: &mut CommandBuilder, profile: &TerminalProfile) {
+fn configure_cmd_cwd(
+    command: &mut CommandBuilder,
+    profile: &TerminalProfile,
+    shell_integration: bool,
+) {
     if !profile_is(profile, "windows:cmd", &["cmd.exe"]) {
         return;
     }
     let existing = std::env::var("PROMPT").unwrap_or_else(|_| "$P$G".to_owned());
-    command.env("PROMPT", format!("$E]9;9;$P$E\\{existing}"));
+    if shell_integration {
+        command.env(
+            "PROMPT",
+            format!("$E]133;D$E\\$E]9;9;$P$E\\$E]133;A$E\\{existing}$E]133;B$E\\"),
+        );
+    } else {
+        command.env("PROMPT", format!("$E]9;9;$P$E\\{existing}"));
+    }
 }
 
 #[cfg(windows)]
-fn configure_bash_cwd(command: &mut CommandBuilder, profile: &TerminalProfile) {
+fn configure_bash_cwd(
+    command: &mut CommandBuilder,
+    profile: &TerminalProfile,
+    shell_integration: bool,
+) {
     let known = ["windows:git-bash", "windows:msys2", "windows:cygwin"]
         .iter()
         .any(|id| profile_is(profile, id, &["bash.exe"]));
     if !known {
         return;
     }
-    let hook = r#"printf '\033]9;9;%s\033\\' "$PWD""#;
+    let hook = if shell_integration {
+        r#"__ft_ec=$?; if [ -n "$__ft_ran" ]; then printf '\033]133;D;%s\033\\' "$__ft_ec"; fi; __ft_ran=1; printf '\033]9;9;%s\033\\\033]133;A\033\\' "$PWD"; if [ -z "$__ft_ps1" ]; then __ft_ps1=1; PS1="${PS1}\[\033]133;B\033\\\]"; fi"#
+    } else {
+        r#"printf '\033]9;9;%s\033\\' "$PWD""#
+    };
     let existing = std::env::var("PROMPT_COMMAND").unwrap_or_default();
     let value = if existing.trim().is_empty() {
         hook.to_owned()
@@ -251,6 +280,79 @@ fn configure_bash_cwd(command: &mut CommandBuilder, profile: &TerminalProfile) {
         format!("{hook};{existing}")
     };
     command.env("PROMPT_COMMAND", value);
+    if shell_integration {
+        command.env("PS0", "\x1b]133;C\x1b\\");
+    }
+}
+
+#[cfg(not(windows))]
+fn configure_unix_shell_integration(command: &mut CommandBuilder, profile: &TerminalProfile) {
+    let Some(name) = profile.program.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == "bash" {
+        let hook = r#"__ft_ec=$?; if [ -n "$__ft_ran" ]; then printf '\033]133;D;%s\033\\' "$__ft_ec"; fi; __ft_ran=1; printf '\033]133;A\033\\'; if [ -z "$__ft_ps1" ]; then __ft_ps1=1; PS1="${PS1}\[\033]133;B\033\\\]"; fi"#;
+        let existing = std::env::var("PROMPT_COMMAND").unwrap_or_default();
+        let value = if existing.trim().is_empty() {
+            hook.to_owned()
+        } else {
+            format!("{hook};{existing}")
+        };
+        command.env("PROMPT_COMMAND", value);
+        command.env("PS0", "\x1b]133;C\x1b\\");
+    } else if lower == "zsh"
+        && let Some(shim_dir) = ensure_zsh_integration_shim()
+    {
+        if let Ok(orig) = std::env::var("ZDOTDIR") {
+            command.env("F_TERMINAL_ORIG_ZDOTDIR", orig);
+        }
+        command.env("ZDOTDIR", shim_dir);
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_zsh_integration_shim() -> Option<std::path::PathBuf> {
+    let dir = crate::config::cache_dir()?
+        .join("shell-integration")
+        .join("zsh");
+    std::fs::create_dir_all(&dir).ok()?;
+    let zshenv = dir.join(".zshenv");
+    const CONTENT: &str = r#"# F-Terminal OSC 133 shell integration shim
+if [[ -n "${F_TERMINAL_ORIG_ZDOTDIR:-}" ]]; then
+  export ZDOTDIR="$F_TERMINAL_ORIG_ZDOTDIR"
+  unset F_TERMINAL_ORIG_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+if [[ -f "${ZDOTDIR:-$HOME}/.zshenv" ]]; then
+  source "${ZDOTDIR:-$HOME}/.zshenv"
+fi
+if [[ -o interactive ]]; then
+  autoload -Uz add-zsh-hook
+  __ft_precmd() {
+    local ec=$?
+    if [[ -n "${__ft_ran:-}" ]]; then
+      printf '\033]133;D;%s\033\\' "$ec"
+    fi
+    __ft_ran=1
+    printf '\033]133;A\033\\'
+    if [[ "$PROMPT" != *$'\033]133;B'* ]]; then
+      PROMPT="${PROMPT}%{\033]133;B\033\\%}"
+    fi
+  }
+  __ft_preexec() {
+    printf '\033]133;C\033\\'
+  }
+  add-zsh-hook precmd __ft_precmd
+  add-zsh-hook preexec __ft_preexec
+fi
+"#;
+    let needs_write = std::fs::read_to_string(&zshenv).ok().as_deref() != Some(CONTENT);
+    if needs_write {
+        std::fs::write(&zshenv, CONTENT).ok()?;
+    }
+    Some(dir)
 }
 
 /// A PTY and the child process attached to it.
@@ -275,6 +377,7 @@ impl Session {
         proxy: EventLoopProxy<UserEvent>,
         profile: &TerminalProfile,
         cwd: &Path,
+        shell_integration: bool,
     ) -> Result<Self> {
         let pty_system = native_pty_system();
         let size = PtySize {
@@ -291,9 +394,13 @@ impl Session {
         }
         #[cfg(windows)]
         {
-            configure_powershell_cwd(&mut command, profile);
-            configure_cmd_cwd(&mut command, profile);
-            configure_bash_cwd(&mut command, profile);
+            configure_powershell_cwd(&mut command, profile, shell_integration);
+            configure_cmd_cwd(&mut command, profile, shell_integration);
+            configure_bash_cwd(&mut command, profile, shell_integration);
+        }
+        #[cfg(not(windows))]
+        if shell_integration {
+            configure_unix_shell_integration(&mut command, profile);
         }
         command.env("F_TERMINAL_PANE", pane.0.to_string());
 

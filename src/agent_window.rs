@@ -275,6 +275,7 @@ pub struct AgentWindow {
     renderer: Renderer,
     proxy: EventLoopProxy<UserEvent>,
     modifiers: ModifiersState,
+    focused: bool,
     cursor: PhysicalPosition<f64>,
     view: AgentView,
     snapshot: Arc<AgentSnapshot>,
@@ -315,6 +316,7 @@ impl AgentWindow {
             renderer,
             proxy,
             modifiers: ModifiersState::empty(),
+            focused: true,
             cursor: PhysicalPosition::new(0.0, 0.0),
             view: AgentView::Agents,
             snapshot: Arc::new(AgentSnapshot::default()),
@@ -346,6 +348,10 @@ impl AgentWindow {
             quad_scratch: Vec::new(),
             label_scratch: Vec::new(),
         }
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
     }
 
     pub fn is_subscriptions_view(&self) -> bool {
@@ -565,6 +571,12 @@ impl AgentWindow {
             WindowEvent::RedrawRequested => self.draw(config),
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if focused {
+                    self.window.request_user_attention(None);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => self.on_key(event, config),
             WindowEvent::Ime(Ime::Commit(text)) => self.on_ime(&text),

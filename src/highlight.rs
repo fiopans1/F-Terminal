@@ -11,7 +11,22 @@ use syntect::parsing::{SyntaxReference, SyntaxSet};
 use winit::event_loop::EventLoopProxy;
 
 use crate::event::UserEvent;
+use crate::review::{DiffLineKind, FileDiff, ReviewDetail};
 use crate::term::color::Rgb;
+
+const MAX_DIFF_HIGHLIGHT_FILE_LINES: usize = 2_000;
+const MAX_DIFF_HIGHLIGHT_TOTAL_LINES: usize = 4_000;
+const MAX_DIFF_HIGHLIGHT_LINE_BYTES: usize = 2_048;
+
+/// Precomputed per-line syntax spans for a [`FileDiff`], indexed by the line
+/// index in `FileDiff::lines`. Old (`Context`/`Remove`) and new (`Context`/`Add`)
+/// sides are highlighted independently so multiline comments/strings opened on
+/// one side never corrupt the other side.
+#[derive(Clone, Debug, Default)]
+pub struct FileDiffHighlight {
+    pub old_spans: Vec<Vec<StyledSpan>>,
+    pub new_spans: Vec<Vec<StyledSpan>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StyledSpan {
@@ -31,8 +46,36 @@ pub struct HighlightRequest {
 /// reload them when reopening the IDE window.
 static SHARED_HIGHLIGHTER: OnceLock<Highlighter> = OnceLock::new();
 
-fn shared_highlighter() -> &'static Highlighter {
+pub(crate) fn shared_highlighter() -> &'static Highlighter {
     SHARED_HIGHLIGHTER.get_or_init(Highlighter::new)
+}
+
+/// Highlight all eligible files in `detail` within a bounded line budget.
+/// Intended to run on background diff-loading threads (never on the UI thread).
+pub fn highlight_review_detail(detail: &mut ReviewDetail) {
+    let mut remaining = MAX_DIFF_HIGHLIGHT_TOTAL_LINES;
+    let highlighter = shared_highlighter();
+    for file in &mut detail.files {
+        if remaining == 0 {
+            break;
+        }
+        if file.binary || file.lines.is_empty() || file.lines.len() > MAX_DIFF_HIGHLIGHT_FILE_LINES
+        {
+            continue;
+        }
+        if file.lines.len() > remaining {
+            continue;
+        }
+        if file
+            .lines
+            .iter()
+            .any(|line| line.text.len() > MAX_DIFF_HIGHLIGHT_LINE_BYTES)
+        {
+            continue;
+        }
+        remaining = remaining.saturating_sub(file.lines.len());
+        file.highlight = Some(highlighter.highlight_file_diff(file));
+    }
 }
 
 /// Spawn the syntax highlighting worker. Keeping syntect off the UI thread is
@@ -217,6 +260,60 @@ impl Highlighter {
         }
 
         result
+    }
+
+    /// Highlight old (`Context` + `Remove`) and new (`Context` + `Add`) lines
+    /// of a diff independently, preserving byte offsets into `DiffLine::text`.
+    pub fn highlight_file_diff(&self, file: &FileDiff) -> FileDiffHighlight {
+        let len = file.lines.len();
+        let mut old_spans = vec![Vec::new(); len];
+        let mut new_spans = vec![Vec::new(); len];
+
+        let mut old_indices = Vec::new();
+        let mut old_lines = Vec::new();
+        let mut new_indices = Vec::new();
+        let mut new_lines = Vec::new();
+
+        for (idx, line) in file.lines.iter().enumerate() {
+            match line.kind {
+                DiffLineKind::Context => {
+                    old_indices.push(idx);
+                    old_lines.push(line.text.clone());
+                    new_indices.push(idx);
+                    new_lines.push(line.text.clone());
+                }
+                DiffLineKind::Remove => {
+                    old_indices.push(idx);
+                    old_lines.push(line.text.clone());
+                }
+                DiffLineKind::Add => {
+                    new_indices.push(idx);
+                    new_lines.push(line.text.clone());
+                }
+                DiffLineKind::Hunk | DiffLineKind::Meta => {}
+            }
+        }
+
+        if !old_lines.is_empty() {
+            let old_path = Path::new(file.old_path.as_deref().unwrap_or(&file.path));
+            let highlighted = self.highlight(old_path, &old_lines);
+            for (idx, spans) in old_indices.into_iter().zip(highlighted) {
+                old_spans[idx] = spans;
+            }
+        }
+
+        if !new_lines.is_empty() {
+            let new_path = Path::new(&file.path);
+            let highlighted = self.highlight(new_path, &new_lines);
+            for (idx, spans) in new_indices.into_iter().zip(highlighted) {
+                new_spans[idx] = spans;
+            }
+        }
+
+        FileDiffHighlight {
+            old_spans,
+            new_spans,
+        }
     }
 }
 

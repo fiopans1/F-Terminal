@@ -12,13 +12,22 @@ pub enum Action {
         paths: Vec<String>,
     },
     StageAll,
+    StageHunk {
+        patch: String,
+    },
     Unstage {
         paths: Vec<String>,
     },
     UnstageAll,
+    UnstageHunk {
+        patch: String,
+    },
     Discard {
         paths: Vec<String>,
         untracked: bool,
+    },
+    DiscardHunk {
+        patch: String,
     },
     RevertFile {
         paths: Vec<String>,
@@ -66,9 +75,9 @@ pub enum Action {
 impl Action {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Stage { .. } | Self::StageAll => "Staging",
-            Self::Unstage { .. } | Self::UnstageAll => "Unstaging",
-            Self::Discard { .. } => "Discarding",
+            Self::Stage { .. } | Self::StageAll | Self::StageHunk { .. } => "Staging",
+            Self::Unstage { .. } | Self::UnstageAll | Self::UnstageHunk { .. } => "Unstaging",
+            Self::Discard { .. } | Self::DiscardHunk { .. } => "Discarding",
             Self::RevertFile { .. } => "Reverting",
             Self::Commit { .. } => "Committing",
             Self::Checkout { .. } => "Switching branches",
@@ -100,6 +109,14 @@ pub fn apply(repo: &Path, action: &Action) -> Result<String> {
             command::run(repo, &["add", "-A"])?;
             Ok("All changes staged".to_owned())
         }
+        Action::StageHunk { patch } => {
+            command::run_with_stdin(
+                repo,
+                &["apply", "--cached", "--whitespace=nowarn", "-"],
+                patch,
+            )?;
+            Ok("Hunk staged".to_owned())
+        }
         Action::Unstage { paths } => {
             if paths.is_empty() {
                 return Action::UnstageAll.apply_result(repo);
@@ -117,6 +134,14 @@ pub fn apply(repo: &Path, action: &Action) -> Result<String> {
             }
             Ok("All changes unstaged".to_owned())
         }
+        Action::UnstageHunk { patch } => {
+            command::run_with_stdin(
+                repo,
+                &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
+                patch,
+            )?;
+            Ok("Hunk unstaged".to_owned())
+        }
         Action::Discard { paths, untracked } => {
             if paths.is_empty() {
                 bail!("no files selected to discard");
@@ -127,6 +152,14 @@ pub fn apply(repo: &Path, action: &Action) -> Result<String> {
                 discard_worktree_changes(repo, paths)?;
             }
             Ok(format!("Discarded: {}", files(paths.len())))
+        }
+        Action::DiscardHunk { patch } => {
+            command::run_with_stdin(
+                repo,
+                &["apply", "--reverse", "--whitespace=nowarn", "-"],
+                patch,
+            )?;
+            Ok("Hunk discarded".to_owned())
         }
         Action::RevertFile { paths, untracked } => {
             if paths.is_empty() {

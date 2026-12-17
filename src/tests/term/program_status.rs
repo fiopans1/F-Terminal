@@ -211,3 +211,22 @@ fn shell_prompt_drops_transient_states() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].state, ProgramState::Done);
 }
+
+#[test]
+fn parses_parameterized_osc133_marks_with_exact_offsets() {
+    let mut status = ProgramStatus::default();
+    let payload = b"pre\x1b]133;A;cl=m;aid=123\x07\x1b]133;A;k=s\x07\x1b]133;B\x1b\\\x1b]133;C\x07out\x1b]133;D;42\x07";
+    let events = status.feed_with_shell_events(payload);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0].kind, ShellEventKind::Mark(ShellMark::PromptStart));
+    assert_eq!(
+        events[1].kind,
+        ShellEventKind::Mark(ShellMark::CommandStart)
+    );
+    assert_eq!(events[2].kind, ShellEventKind::Mark(ShellMark::OutputStart));
+    assert_eq!(
+        events[3].kind,
+        ShellEventKind::Mark(ShellMark::CommandEnd(Some(42)))
+    );
+    assert_eq!(events[3].offset, payload.len());
+}

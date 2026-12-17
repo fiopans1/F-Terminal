@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::agents::AgentKind;
+use crate::diff_view::DiffViewMode;
 use crate::forge::ForgeTokens;
 use crate::git::worktree;
 use crate::term::color::Theme;
@@ -42,12 +43,17 @@ pub struct Config {
     pub ui_font_size: f32,
     /// Optional shell override (path or name). `None` auto-detects profiles.
     pub shell: Option<String>,
+    /// Auto-inject `OSC 133` shell integration hooks for prompt jumping and
+    /// command-output copy (PowerShell, CMD, Bash, Zsh).
+    pub shell_integration: bool,
     /// Treat Option/Alt as Meta (prefixed with ESC) instead of composing text.
     pub option_as_meta: bool,
     /// Canonical name of the active color theme preset.
     pub theme_name: String,
     /// Color palette.
     pub theme: Theme,
+    /// Default diff layout (`unified` or `side-by-side`).
+    pub diff_view: DiffViewMode,
     /// Scrollback for panes in the active session.
     pub scrollback_lines: usize,
     /// Scrollback for panes in hidden sessions.
@@ -72,6 +78,50 @@ pub struct Config {
     pub forge_tokens: ForgeTokens,
     /// Agent discovery and Agent Mode settings.
     pub agents: AgentsConfig,
+    /// Desktop OS notification settings.
+    pub notifications: NotificationsConfig,
+}
+
+/// Desktop OS notification settings configured under `[notifications]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationsConfig {
+    /// Master switch for native OS notifications and window urgency hints.
+    pub enabled: bool,
+    /// Suppress desktop notifications while any F-Terminal window is focused.
+    pub only_when_unfocused: bool,
+    /// Notify when an agent asks for permission, input, login, or attention.
+    pub on_agent_attention: bool,
+    /// Notify when an agent finishes a turn.
+    pub on_agent_done: bool,
+    /// Notify when an agent ends with an error.
+    pub on_agent_error: bool,
+    /// Notify on terminal `OSC 9` / `OSC 777` notifications.
+    pub on_osc: bool,
+    /// Notify on terminal `BEL` (`\x07`). Off by default to avoid shell bell noise.
+    pub on_bell: bool,
+    /// Play the default OS notification sound when supported.
+    pub sound: bool,
+    /// Request taskbar flash / Dock bounce via winit when unfocused.
+    pub request_attention: bool,
+    /// Per-pane minimum interval between notifications, in milliseconds.
+    pub cooldown_ms: u64,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            only_when_unfocused: true,
+            on_agent_attention: true,
+            on_agent_done: true,
+            on_agent_error: true,
+            on_osc: true,
+            on_bell: false,
+            sound: true,
+            request_attention: true,
+            cooldown_ms: 3_000,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,11 +227,13 @@ impl Default for Config {
             sidebar_width: 210.0,
             ui_font_size: 12.5,
             shell: None,
+            shell_integration: true,
             // On macOS Option is used for characters like @ and accents on
             // non-US layouts, so keep composition enabled by default there.
             option_as_meta: cfg!(not(target_os = "macos")),
             theme_name: "foundry".to_owned(),
             theme: Theme::foundry(),
+            diff_view: DiffViewMode::Unified,
             scrollback_lines: 6_000,
             hidden_scrollback_lines: 3_000,
             scrollback_budget_mb: 0,
@@ -196,6 +248,7 @@ impl Default for Config {
             restore_scrollback: true,
             forge_tokens: ForgeTokens::default(),
             agents: AgentsConfig::default(),
+            notifications: NotificationsConfig::default(),
         }
     }
 }
@@ -275,6 +328,8 @@ struct FileConfig {
     forge: FileForge,
     #[serde(default)]
     agents: FileAgents,
+    #[serde(default)]
+    notifications: FileNotifications,
 }
 
 #[derive(Deserialize, Default)]
@@ -289,6 +344,7 @@ struct FileAppearance {
     ui_font_size: Option<f32>,
     option_as_meta: Option<bool>,
     theme: Option<String>,
+    diff_view: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -307,6 +363,7 @@ struct FileTerminal {
 #[derive(Deserialize, Default)]
 struct FileShell {
     default: Option<String>,
+    integration: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -364,6 +421,20 @@ struct FileAgents {
     subscriptions: HashMap<String, FileAgentSubscription>,
 }
 
+#[derive(Deserialize, Default)]
+struct FileNotifications {
+    enabled: Option<bool>,
+    only_when_unfocused: Option<bool>,
+    on_agent_attention: Option<bool>,
+    on_agent_done: Option<bool>,
+    on_agent_error: Option<bool>,
+    on_osc: Option<bool>,
+    on_bell: Option<bool>,
+    sound: Option<bool>,
+    request_attention: Option<bool>,
+    cooldown_ms: Option<u64>,
+}
+
 impl FileConfig {
     fn merge(self) -> Config {
         let defaults = Config::default();
@@ -413,6 +484,13 @@ impl FileConfig {
                 log::warn!("unknown theme {theme:?}; using foundry");
             }
         }
+        if let Some(diff_view) = self.appearance.diff_view {
+            if let Some(mode) = DiffViewMode::from_config(&diff_view) {
+                config.diff_view = mode;
+            } else {
+                log::warn!("unknown diff_view {diff_view:?}; using unified");
+            }
+        }
 
         config.scrollback_lines = self
             .terminal
@@ -457,6 +535,7 @@ impl FileConfig {
             let shell = shell.trim();
             config.shell = (!shell.is_empty()).then(|| shell.to_owned());
         }
+        config.shell_integration = self.shell.integration.unwrap_or(defaults.shell_integration);
 
         if let Some(mode) = self.render.mode {
             config.render_mode = match mode.trim().to_ascii_lowercase().as_str() {
@@ -543,6 +622,50 @@ impl FileConfig {
             worktree_setup_command,
             presets,
             subscriptions,
+        };
+
+        config.notifications = NotificationsConfig {
+            enabled: self
+                .notifications
+                .enabled
+                .unwrap_or(defaults.notifications.enabled),
+            only_when_unfocused: self
+                .notifications
+                .only_when_unfocused
+                .unwrap_or(defaults.notifications.only_when_unfocused),
+            on_agent_attention: self
+                .notifications
+                .on_agent_attention
+                .unwrap_or(defaults.notifications.on_agent_attention),
+            on_agent_done: self
+                .notifications
+                .on_agent_done
+                .unwrap_or(defaults.notifications.on_agent_done),
+            on_agent_error: self
+                .notifications
+                .on_agent_error
+                .unwrap_or(defaults.notifications.on_agent_error),
+            on_osc: self
+                .notifications
+                .on_osc
+                .unwrap_or(defaults.notifications.on_osc),
+            on_bell: self
+                .notifications
+                .on_bell
+                .unwrap_or(defaults.notifications.on_bell),
+            sound: self
+                .notifications
+                .sound
+                .unwrap_or(defaults.notifications.sound),
+            request_attention: self
+                .notifications
+                .request_attention
+                .unwrap_or(defaults.notifications.request_attention),
+            cooldown_ms: self
+                .notifications
+                .cooldown_ms
+                .unwrap_or(defaults.notifications.cooldown_ms)
+                .min(60_000),
         };
 
         config
@@ -818,6 +941,8 @@ option_as_meta = {option_as_meta}
 # Themes: foundry, tokyo-night, catppuccin-mocha, dracula, nord, gruvbox-dark,
 # one-dark, solarized-dark, github-dark, kanagawa.
 theme = "foundry"
+# Diff view layout in Git Manager, Code Review, and Agent IDE ("unified" or "side-by-side").
+diff_view = "unified"
 
 [terminal]
 # History per pane in the active session.
@@ -874,8 +999,27 @@ branch_prefix = "agent/"
 # plan = "Plus"
 # monthly_cost_usd = 20.0
 
+[notifications]
+# Send native OS notifications when agents need attention/finish or OSC 9/777 arrive.
+enabled = true
+# Only send desktop notifications while F-Terminal is unfocused.
+only_when_unfocused = true
+on_agent_attention = true
+on_agent_done = true
+on_agent_error = true
+on_osc = true
+# Terminal BEL (\x07) notifications are off by default to avoid shell bell noise.
+on_bell = false
+sound = true
+# Flash taskbar / bounce Dock icon when unfocused.
+request_attention = true
+# Minimum milliseconds between notifications from the same pane (0-60000).
+cooldown_ms = 3000
+
 [shell]
 # default = "zsh"
+# Inject OSC 133 shell integration hooks (jump between prompts, copy last command output).
+integration = true
 
 [forge.github]
 # token = "github_pat_..."

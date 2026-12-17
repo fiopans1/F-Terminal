@@ -68,6 +68,9 @@ pub struct DiffLine {
     pub text: String,
     pub old: Option<u32>,
     pub new: Option<u32>,
+    /// True when the original diff line terminated with `\r\n` so patch
+    /// reconstruction can preserve CRLF endings for `git apply`.
+    pub crlf: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -88,7 +91,14 @@ pub struct FileDiff {
     pub binary: bool,
     /// The file is present in the working tree but not tracked by Git.
     pub untracked: bool,
+    /// Raw file headers (`diff --git`, mode/rename lines, `---`, `+++`) needed
+    /// to reconstruct valid patches for `git apply`.
+    pub headers: Vec<String>,
+    /// True when this file was truncated at `MAX_DIFF_LINES`.
+    pub truncated: bool,
     pub lines: Vec<DiffLine>,
+    /// Optional syntax highlighting computed off the UI thread.
+    pub highlight: Option<crate::highlight::FileDiffHighlight>,
 }
 
 impl FileDiff {
@@ -320,7 +330,73 @@ pub fn load_detail(
         diff.push_str("... diff truncated ...\n");
     }
 
-    Ok(parse_diff_with_metadata(&diff, summary.clone(), metadata))
+    let mut detail = parse_diff_with_metadata(&diff, summary.clone(), metadata);
+    crate::highlight::highlight_review_detail(&mut detail);
+    Ok(detail)
+}
+
+/// Load only unstaged working-tree changes (`git diff` + untracked files) for
+/// per-hunk staging and discarding in Git Manager.
+pub fn load_unstaged_detail(repo: &Path) -> Result<ReviewDetail> {
+    let mut metadata = diff_metadata(repo, &["diff", "--raw", "-z", "--no-ext-diff", "--"])?;
+    let mut diff = git(repo, &["diff", "--no-color", "--no-ext-diff", "--"])?;
+    let (untracked, untracked_meta) = untracked_diff(repo)?;
+    metadata.extend(untracked_meta);
+    diff.push_str(&untracked);
+    let summary = ReviewSummary {
+        title: "Unstaged changes".to_owned(),
+        subtitle: "Index → Working tree".to_owned(),
+        kind: ReviewKind::Working,
+    };
+    let mut detail = finalize_diff(diff, summary, metadata);
+    crate::highlight::highlight_review_detail(&mut detail);
+    Ok(detail)
+}
+
+/// Load only staged index changes (`git diff --cached`) for per-hunk unstaging
+/// in Git Manager.
+pub fn load_staged_detail(repo: &Path) -> Result<ReviewDetail> {
+    let metadata = diff_metadata(
+        repo,
+        &["diff", "--cached", "--raw", "-z", "--no-ext-diff", "--"],
+    )?;
+    let diff = git(
+        repo,
+        &["diff", "--cached", "--no-color", "--no-ext-diff", "--"],
+    )?;
+    let summary = ReviewSummary {
+        title: "Staged changes".to_owned(),
+        subtitle: "HEAD → Index".to_owned(),
+        kind: ReviewKind::Working,
+    };
+    let mut detail = finalize_diff(diff, summary, metadata);
+    crate::highlight::highlight_review_detail(&mut detail);
+    Ok(detail)
+}
+
+fn finalize_diff(
+    mut diff: String,
+    summary: ReviewSummary,
+    metadata: Vec<DiffFileMeta>,
+) -> ReviewDetail {
+    let mut newlines = 0usize;
+    let mut cutoff = None;
+    for (offset, byte) in diff.bytes().enumerate() {
+        if byte == b'\n' {
+            newlines += 1;
+            if newlines >= MAX_DIFF_LINES {
+                cutoff = Some(offset + 1);
+                break;
+            }
+        }
+    }
+    if let Some(cutoff) = cutoff
+        && cutoff < diff.len()
+    {
+        diff.truncate(cutoff);
+        diff.push_str("... diff truncated ...\n");
+    }
+    parse_diff_with_metadata(&diff, summary, metadata)
 }
 
 fn repository_root(start: &Path) -> Result<PathBuf> {
@@ -611,7 +687,16 @@ fn parse_diff_with_metadata(
     let mut truncated = false;
     let mut current_has_metadata = false;
 
-    for raw in diff.lines() {
+    let mut raw_iter = diff.split('\n').peekable();
+    while let Some(raw_line) = raw_iter.next() {
+        // Ignore the trailing empty slice produced by a terminal `\n`.
+        if raw_line.is_empty() && raw_iter.peek().is_none() {
+            break;
+        }
+        let (raw, crlf) = match raw_line.strip_suffix('\r') {
+            Some(stripped) => (stripped, true),
+            None => (raw_line, false),
+        };
         if parsed_lines >= MAX_DIFF_LINES {
             truncated = true;
             break;
@@ -646,7 +731,10 @@ fn parse_diff_with_metadata(
                 deletions: 0,
                 binary: false,
                 untracked,
+                headers: vec![raw.to_owned()],
+                truncated: false,
                 lines: Vec::new(),
+                highlight: None,
             });
             current_has_metadata = has_metadata;
             continue;
@@ -665,12 +753,16 @@ fn parse_diff_with_metadata(
                 text: raw.to_owned(),
                 old: None,
                 new: None,
+                crlf: false,
             });
             parsed_lines += 1;
             continue;
         }
 
         if let Some(rest) = raw.strip_prefix("--- ") {
+            if file.lines.is_empty() {
+                file.headers.push(raw.to_owned());
+            }
             if !current_has_metadata && let Some(path) = diff_header_path(rest) {
                 let path = path.strip_prefix("a/").unwrap_or(&path).to_owned();
                 if path != file.path {
@@ -681,6 +773,9 @@ fn parse_diff_with_metadata(
         }
 
         if let Some(rest) = raw.strip_prefix("+++ ") {
+            if file.lines.is_empty() {
+                file.headers.push(raw.to_owned());
+            }
             if !current_has_metadata {
                 match diff_header_path(rest) {
                     Some(path) => {
@@ -708,23 +803,37 @@ fn parse_diff_with_metadata(
             || raw.starts_with("index ")
             || raw.starts_with("similarity index")
             || raw.starts_with("dissimilarity index")
-            || raw.starts_with("old mode")
-            || raw.starts_with("new mode")
         {
             continue;
         }
 
+        if raw.starts_with("old mode") || raw.starts_with("new mode") {
+            if file.lines.is_empty() {
+                file.headers.push(raw.to_owned());
+            }
+            continue;
+        }
+
         if raw.starts_with("new file mode") {
+            if file.lines.is_empty() {
+                file.headers.push(raw.to_owned());
+            }
             file.status = FileStatus::Added;
             continue;
         }
 
         if raw.starts_with("deleted file mode") {
+            if file.lines.is_empty() {
+                file.headers.push(raw.to_owned());
+            }
             file.status = FileStatus::Deleted;
             continue;
         }
 
         if let Some(old_path) = raw.strip_prefix("rename from ") {
+            if file.lines.is_empty() {
+                file.headers.push(raw.to_owned());
+            }
             if !current_has_metadata {
                 file.old_path = Some(old_path.to_owned());
                 file.status = FileStatus::Renamed;
@@ -733,6 +842,9 @@ fn parse_diff_with_metadata(
         }
 
         if let Some(new_path) = raw.strip_prefix("rename to ") {
+            if file.lines.is_empty() {
+                file.headers.push(raw.to_owned());
+            }
             if !current_has_metadata {
                 file.path = new_path.to_owned();
                 file.status = FileStatus::Renamed;
@@ -753,6 +865,7 @@ fn parse_diff_with_metadata(
                 text: text.to_owned(),
                 old: None,
                 new: Some(new_line),
+                crlf,
             });
             new_line += 1;
             parsed_lines += 1;
@@ -766,6 +879,7 @@ fn parse_diff_with_metadata(
                 text: text.to_owned(),
                 old: Some(old_line),
                 new: None,
+                crlf,
             });
             old_line += 1;
             parsed_lines += 1;
@@ -778,6 +892,7 @@ fn parse_diff_with_metadata(
                 text: text.to_owned(),
                 old: Some(old_line),
                 new: Some(new_line),
+                crlf,
             });
             old_line += 1;
             new_line += 1;
@@ -791,6 +906,7 @@ fn parse_diff_with_metadata(
                 text: raw.to_owned(),
                 old: None,
                 new: None,
+                crlf: false,
             });
             parsed_lines += 1;
         }
@@ -801,11 +917,13 @@ fn parse_diff_with_metadata(
     }
 
     if truncated && let Some(file) = files.last_mut() {
+        file.truncated = true;
         file.lines.push(DiffLine {
             kind: DiffLineKind::Meta,
             text: "... diff truncated ...".to_owned(),
             old: None,
             new: None,
+            crlf: false,
         });
     }
 

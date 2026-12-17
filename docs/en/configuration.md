@@ -50,6 +50,8 @@ ui_font_size = 12.5
 # false on macOS, true on Linux/Windows.
 option_as_meta = false
 theme = "foundry"
+# Default diff view layout: "unified" or "side-by-side".
+diff_view = "unified"
 
 [terminal]
 # History per pane in the active session.
@@ -98,8 +100,27 @@ branch_prefix = "agent/"
 # command = "claude"
 # args = ["--dangerously-skip-permissions"]
 
+[notifications]
+# Native OS notifications (Windows Toast, macOS osascript, Linux notify-send).
+enabled = true
+# Only notify when no F-Terminal window is focused.
+only_when_unfocused = true
+on_agent_attention = true
+on_agent_done = true
+on_agent_error = true
+on_osc = true
+# Terminal BEL (\x07) notifications are off by default to avoid shell bell noise.
+on_bell = false
+sound = true
+# Flash taskbar / bounce Dock icon when unfocused.
+request_attention = true
+# Minimum milliseconds between notifications from the same pane (0-60000).
+cooldown_ms = 3000
+
 [shell]
 # default = "zsh"
+# Inject OSC 133 shell integration hooks (jump between prompts, copy last command output).
+integration = true
 
 [forge.github]
 # token = "github_pat_..."
@@ -248,6 +269,35 @@ monthly_cost_usd = 20.0
 - `window_5h_tokens` / `weekly_tokens`: optional rolling token budgets used to
   render quota bars when the harness does not emit live quota percentages locally.
 - `monthly_budget_usd`: optional 30-day API-equivalent spend budget in USD.
+
+## Native notifications (`[notifications]`)
+
+F-Terminal sends native OS notifications with zero extra crates (WinRT Toast on
+Windows, `osascript` on macOS, `notify-send` on Linux) and can flash the
+taskbar / bounce the Dock (`request_attention = true`) while no F-Terminal
+window has focus:
+
+- `enabled`: master switch for OS notifications.
+- `only_when_unfocused`: defaults to `true` to avoid redundant banners while
+  you are actively viewing the app.
+- `on_agent_attention`, `on_agent_done`, `on_agent_error`: notify on agent
+  state transitions in both the main window and **Agent IDE**.
+- `on_osc`: notify on terminal `OSC 9` and `OSC 777` notifications.
+- `on_bell`: notify on terminal `BEL` (`\x07`); off by default.
+- `sound`: play the platform notification sound when supported.
+- `cooldown_ms`: per-pane rate limit in milliseconds (`0..60000`, default
+  `3000`).
+
+## Diff layout and shell integration
+
+- `[appearance] diff_view`: default layout for diff views (`"unified"` or
+  `"side-by-side"`, `"split"` is also accepted). Toggle it live in any diff
+  window with the header button or `Cmd+Shift+V` / `Ctrl+Shift+V`.
+- `[shell] integration`: defaults to `true`. Automatically injects lightweight
+  `OSC 133` hooks for PowerShell, CMD, Git Bash/MSYS2/Cygwin, Bash, and Zsh
+  (Fish 3.4+/4+ emits `OSC 133` natively) to power prompt jumping and copying
+  the last command's output. Set to `false` if you manage `OSC 133` hooks
+  yourself.
 
 ## Shell profiles
 

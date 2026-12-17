@@ -216,6 +216,8 @@ fn default_template_parses_to_the_defaults() {
     assert_eq!(config.completion_min_chars, defaults.completion_min_chars);
     assert_eq!(config.render_mode, defaults.render_mode);
     assert_eq!(config.agents, defaults.agents);
+    assert_eq!(config.notifications, defaults.notifications);
+    assert_eq!(config.diff_view, defaults.diff_view);
     assert!(config.font_family.is_none());
     assert!(config.shell.is_none());
     assert!(config.forge_tokens.github.is_none());
@@ -282,4 +284,39 @@ fn writes_a_private_template_once() {
     // The template is only created once; an existing file is preserved.
     assert!(write_default_config(&path).is_err());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parses_notifications_config_and_clamps_cooldown() {
+    let text = r#"
+[notifications]
+enabled = false
+only_when_unfocused = false
+on_agent_attention = false
+on_agent_done = false
+on_agent_error = false
+on_osc = false
+on_bell = true
+sound = false
+request_attention = false
+cooldown_ms = 999999
+"#;
+    let config = Config::from_toml(text).unwrap();
+    assert!(!config.notifications.enabled);
+    assert!(!config.notifications.only_when_unfocused);
+    assert!(!config.notifications.on_agent_attention);
+    assert!(!config.notifications.on_agent_done);
+    assert!(!config.notifications.on_agent_error);
+    assert!(!config.notifications.on_osc);
+    assert!(config.notifications.on_bell);
+    assert!(!config.notifications.sound);
+    assert!(!config.notifications.request_attention);
+    assert_eq!(config.notifications.cooldown_ms, 60_000);
+}
+
+#[test]
+fn parses_shell_integration_flag() {
+    assert!(Config::default().shell_integration);
+    let parsed = Config::from_toml("[shell]\nintegration = false\n").unwrap();
+    assert!(!parsed.shell_integration);
 }

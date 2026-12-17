@@ -17,8 +17,10 @@
 | Mover foco entre panes | `Cmd+Alt+flechas`, <kbd>Cmd+&#96;</kbd> |
 | Mostrar/ocultar sidebar | `Cmd+B` |
 | Cambiar Sesiones / Archivos | `Cmd+Shift+E` (o `Cmd+Shift+H`) |
-| Buscar en el scrollback | `Cmd+Shift+F` |
-| Abrir enlace bajo el cursor | `Cmd+Click` |
+| Buscar en el scrollback (con `Aa`, `ab`, `.*`) | `Cmd+Shift+F` (toggles: `Cmd+Alt+C` / `W` / `R`) |
+| Saltar al prompt anterior / siguiente (`OSC 133`) | `Cmd+↑` / `Cmd+↓` |
+| Copiar salida del último comando (`OSC 133`) | `Cmd+Shift+L` |
+| Abrir enlace URL o `archivo:línea:col` bajo el cursor | `Cmd+Click` |
 | Abrir Code Review | `Cmd+Shift+R` |
 | Abrir gestor Git | `Cmd+Shift+M` |
 | Abrir Agentes | `Cmd+Shift+A` |
@@ -48,8 +50,10 @@
 | Mover foco entre panes | `Ctrl+Alt+flechas`, <kbd>Ctrl+Shift+&#96;</kbd> |
 | Mostrar/ocultar sidebar | `Ctrl+Shift+B` |
 | Cambiar Sesiones / Archivos | `Ctrl+Shift+H` (o `Ctrl+Shift+E`) |
-| Buscar en el scrollback | `Ctrl+Shift+F` |
-| Abrir enlace bajo el cursor | `Ctrl+Click` |
+| Buscar en el scrollback (con `Aa`, `ab`, `.*`) | `Ctrl+Shift+F` (toggles: `Alt+C` / `W` / `R`) |
+| Saltar al prompt anterior / siguiente (`OSC 133`) | `Ctrl+Shift+PgUp` / `Ctrl+Shift+PgDn` |
+| Copiar salida del último comando (`OSC 133`) | `Ctrl+Shift+L` |
+| Abrir enlace URL o `archivo:línea:col` bajo el cursor | `Ctrl+Click` |
 | Abrir Code Review | `Ctrl+Shift+R` |
 | Abrir gestor Git | `Ctrl+Shift+M` |
 | Abrir Agentes | `Ctrl+Shift+A` |
@@ -98,6 +102,8 @@ maximizar el pane necesita el modificador de la aplicación:
 | Inicio / fin de línea | `Cmd+←` / `Cmd+→`, `Home` / `End` | `Home` / `End` |
 | Inicio / fin de archivo | `Cmd+↑` / `Cmd+↓` | `Ctrl+Home` / `Ctrl+End` |
 | Borrar hasta inicio de línea | `Cmd+Backspace` | — |
+| Buscar en archivo | `Cmd+F` | `Ctrl+F` |
+| Buscar y reemplazar en archivo | `Cmd+Alt+F` | `Ctrl+H` |
 | Indentar / desindentar selección o línea | `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` |
 | Guardar | `Cmd+S` | `Ctrl+S` |
 | Limpiar selección / cerrar editor | `Esc` (o `Cmd+W`) | `Esc` (o `Ctrl+W`) |
@@ -119,6 +125,7 @@ maximizar el pane necesita el modificador de la aplicación:
 | Abrir review o PR | `Enter` |
 | Buscar PRs | `/` o `Cmd/Ctrl+F` |
 | Marcar archivo revisado | `Espacio` o `M` |
+| Alternar vista de diff Unificado / Lado a lado | `Cmd+Shift+V` (macOS) / `Ctrl+Shift+V` (Linux/Windows) |
 | Revertir archivo (solo Cambios locales) | `Supr`/`Backspace` o botón **Revert** |
 | Cambiar de panel | `Tab` |
 | Refrescar | `R` |
@@ -131,7 +138,8 @@ maximizar el pane necesita el modificador de la aplicación:
 |---|---|
 | Cambiar de panel | `Tab` |
 | Navegar listas | `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` |
-| Stage / unstage | `Enter` o `Espacio` |
+| Stage / unstage | `Enter` o `Espacio` (o botones por hunk en el diff) |
+| Alternar vista de diff Unificado / Lado a lado | `Cmd+Shift+V` (macOS) / `Ctrl+Shift+V` (Linux/Windows) |
 | Descartar cambios | `Supr` o `Backspace` |
 | Checkout / abrir stash | `Enter` |
 | Nueva rama | `N` |
@@ -167,6 +175,8 @@ maximizar el pane necesita el modificador de la aplicación:
 | Volver / avanzar en el historial de navegación | `Cmd+[` / `Cmd+]` (o botones del ratón) | `Ctrl+[` / `Ctrl+]` (o botones del ratón) |
 | Ir a línea | `Ctrl+G` | `Ctrl+G` |
 | Buscar en el archivo activo | `Cmd+F` | `Ctrl+F` |
+| Buscar y reemplazar en el archivo activo | `Cmd+Alt+F` | `Ctrl+H` |
+| Alternar vista de diff Unificado / Lado a lado | `Cmd+Shift+V` | `Ctrl+Shift+V` |
 | Buscar en todo el proyecto | `Cmd+Shift+F` | `Ctrl+Shift+F` |
 | Nueva sesión de agente | `Cmd+Shift+N` | `Ctrl+Shift+N` |
 | Mostrar / enfocar terminal dividida del agente | `Cmd+Shift+J` | `Ctrl+Shift+J` |

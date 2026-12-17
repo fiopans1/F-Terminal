@@ -90,6 +90,29 @@ impl FileExplorer {
         }
     }
 
+    /// Ensure `path` is marked expanded so newly created children stay visible.
+    pub fn expand(&mut self, path: &Path) {
+        self.expanded.insert(path.to_path_buf());
+    }
+
+    /// Remap expanded directory entries when `old` is renamed to `new`.
+    pub fn remap_expanded_prefix(&mut self, old: &Path, new: &Path) {
+        let updated: HashSet<PathBuf> = self
+            .expanded
+            .drain()
+            .map(|entry| {
+                crate::explorer_ops::remap_path_after_rename(&entry, old, new).unwrap_or(entry)
+            })
+            .collect();
+        self.expanded = updated;
+    }
+
+    /// Remove `path` and any descendants from the expanded set after deletion.
+    pub fn remove_expanded_prefix(&mut self, path: &Path) {
+        self.expanded
+            .retain(|entry| entry != path && !entry.starts_with(path));
+    }
+
     #[cfg(test)]
     pub fn toggle(&mut self, path: &Path) {
         self.toggle_expanded(path);

@@ -42,10 +42,11 @@ src/
     paths.rs       Rutas y caché del directorio actual
     git.rs         Refs Git directas para ramas/tags
   config.rs        Configuración TOML, validación, plantilla y recarga en caliente
-  diff_view.rs     Render compartido de diffs
-  editor.rs        Editor mínimo
+  diff_view.rs     Render compartido de diffs (unificado y side-by-side con sintaxis)
+  editor.rs        Editor integrado (undo/redo, selección, Find & Replace, tabs reales)
   event.rs         Eventos de background hacia la UI
   explorer.rs      Árbol de archivos del cwd
+  explorer_ops.rs  Operaciones seguras de archivo (crear, renombrar, duplicar, borrar)
   forge/
     mod.rs         Detección de GitHub/GitLab y modelo remoto común
     github.rs      API de pull requests de GitHub
@@ -57,27 +58,32 @@ src/
     status.rs      Parser de git status --porcelain=v2 -z
     refs.rs        Ramas, remotos, tags y stashes
     history.rs     Log de commits
-    ops.rs         Stage, commit, checkout, merge, stash, red, etc.
+    ops.rs         Stage, hunks, commit, checkout, merge, stash, red, etc.
+    patch.rs       Constructor de parches por hunk para git apply
   git_status.rs    Rama y +N/-N para el footer de cada pane
   git_window.rs    Ventana del gestor Git
   highlight.rs     Resaltado TextMate en background
   input.rs         Encoder xterm de teclado y ratón
   layout.rs        Geometría de panes, splits, topbar, footer y divisores
   menu.rs          Menú nativo macOS
-  pty.rs           PTY/ConPTY y hilo lector
+  notify.rs        Notificaciones nativas del SO (WinRT Toast, osascript, notify-send)
+  pty.rs           PTY/ConPTY, hilo lector e integración de shell OSC 133
   review.rs        Descubrimiento Git y parser de diffs
   review_window.rs Ventana de Code Review
   shell/
     mod.rs         TerminalProfile / ShellCatalog
+    quote.rs       Escapado y traducción de rutas por shell para Drag & Drop
     unix.rs        Detección en macOS/Linux
     windows.rs     cmd, PowerShell, Git Bash, MSYS2, Cygwin y WSL
   sidebar.rs       Árbol de sesiones/panes, selector de shells y hit-testing
   workspace.rs     Sesiones (tabs), panes, splits, zoom y PTYs
   term/
-    mod.rs         Term + parser + selección + búsqueda y enlaces
+    mod.rs         Term + parser + selección + búsqueda (Regex/Aa/ab) y enlaces
     color.rs       Paleta y conversión sRGB
     frame.rs       Snapshot del grid
-    program_status.rs  Parser OSC 7501 y notificaciones
+    links.rs       Resolución de URLs, OSC 8 y referencias archivo:línea:col
+    program_status.rs  Parser OSC 7501, OSC 133 y notificaciones
+    prompts.rs     Seguimiento de prompts y salida de comandos OSC 133
   render/
     mod.rs         Superficie wgpu y recursos GPU/texto compartidos
     scene.rs       Panes, labels y quads
@@ -198,11 +204,11 @@ Limitaciones conocidas:
 
 - Sin pantalla de ajustes; `font_family` y `render.mode` requieren reiniciar la
   app, el resto de `config.toml` se recarga en caliente.
-- Editor sin undo/redo, selección, file watching ni autoguardado. El resaltado
-  de sintaxis se desactiva en archivos grandes (más de 64 KB, 1.000 líneas o
-  líneas de más de 2 KB) para mantener la respuesta al teclear.
-- Code Review: soporte de GitHub y GitLab; sin comentarios inline, submit de
-  reviews ni resaltado de sintaxis dentro del diff.
+- Editor sin file watching ni autoguardado. El resaltado de sintaxis se
+  desactiva en archivos grandes (más de 64 KB, 1.000 líneas o líneas de más de
+  2 KB) para mantener la respuesta al teclear.
+- Code Review: soporte de GitHub y GitLab; sin comentarios inline ni submit de
+  reviews (sí incluye resaltado de sintaxis y vista side-by-side en el diff).
 - Self-hosted GitHub/GitLab se detecta en hosts `github.*` / `gitlab.*`; hosts
   con otros nombres necesitan configuración explícita (pendiente).
 - Marcas de archivos revisados solo en memoria.
@@ -234,14 +240,12 @@ Limitaciones conocidas:
 - Añadir más perfiles: NuShell, fish en Windows, distros WSL concretas.
 - Git: tags, rebase, cherry-pick, revert, force push con lease y resolución de
   conflictos.
-- Code Review: Bitbucket/Azure DevOps, comentarios inline, submit de reviews y
-  resaltado en el diff.
+- Code Review: Bitbucket/Azure DevOps, comentarios inline y submit de reviews.
 - Config por proveedor para hosts self-hosted con nombres arbitrarios.
 - Aprobaciones y discusiones de MRs/PRs.
-- Editor: undo/redo, selección, file watching y autoguardado.
-- Sidebar: renombrar y actividad en segundo plano.
-- Integración de shell (OSC 133) para completar comandos multilínea con
-  precisión y añadir flags/plugins específicos por comando.
+- Editor: file watching y autoguardado.
+- Autocompletado: completar comandos multilínea con precisión usando `OSC 133` y
+  añadir flags/plugins específicos por comando.
 - Menú nativo en Windows/Linux.
 - Mejoras de rendimiento: render incremental y menos re-shaping.
 - Tests de integración de PTY y snapshots de frames.

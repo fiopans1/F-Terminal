@@ -181,56 +181,82 @@ pub fn rank_files<'a>(files: &'a [String], query: &str, limit: usize) -> Vec<&'a
     scored.into_iter().take(limit).map(|(_, p)| p).collect()
 }
 
+/// Find all non-overlapping occurrences of `query` in a single line, returning
+/// `(col_start, col_end)` in 0-based character indices of `line`.
+pub fn find_in_line(line: &str, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if query.is_empty() || line.is_empty() {
+        return out;
+    }
+
+    if case_sensitive {
+        let needle_chars = query.chars().count();
+        let mut offset = 0usize;
+        while let Some(pos) = line[offset..].find(query) {
+            let byte_start = offset + pos;
+            let col_start = line[..byte_start].chars().count();
+            out.push((col_start, col_start + needle_chars));
+            offset = byte_start + query.len().max(1);
+        }
+        return out;
+    }
+
+    if line.is_ascii() && query.is_ascii() {
+        let lower_line = line.to_ascii_lowercase();
+        let lower_query = query.to_ascii_lowercase();
+        let mut offset = 0usize;
+        while let Some(pos) = lower_line[offset..].find(&lower_query) {
+            let start = offset + pos;
+            out.push((start, start + lower_query.len()));
+            offset = start + lower_query.len().max(1);
+        }
+        return out;
+    }
+
+    // Unicode-safe case-insensitive scan preserving exact original char indices.
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut folded_chars = Vec::new();
+    let mut orig_indices = Vec::new();
+    for (orig_idx, ch) in line.chars().enumerate() {
+        for lower in ch.to_lowercase() {
+            folded_chars.push(lower);
+            orig_indices.push(orig_idx);
+        }
+    }
+    let nlen = needle.len();
+    let mut i = 0usize;
+    while i + nlen <= folded_chars.len() {
+        if folded_chars[i..i + nlen] == needle[..] {
+            let col_start = orig_indices[i];
+            let col_end = orig_indices[i + nlen - 1] + 1;
+            out.push((col_start, col_end));
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Find all non-overlapping occurrences of `query` across `lines` (returned in
-/// character columns so overlay quads align with Unicode text).
+/// character columns so overlay quads align with Unicode text), capped at 2000.
 pub fn find_in_lines(lines: &[String], query: &str, case_sensitive: bool) -> Vec<FileMatch> {
     if query.is_empty() {
         return Vec::new();
     }
     let mut matches = Vec::new();
-    let needle = if case_sensitive {
-        query.to_owned()
-    } else {
-        query.to_lowercase()
-    };
-    let needle_chars = needle.chars().count();
-    if needle_chars == 0 {
-        return matches;
-    }
-
     for (row, line) in lines.iter().enumerate() {
-        if case_sensitive {
-            let mut offset = 0usize;
-            while let Some(pos) = line[offset..].find(&needle) {
-                let byte_start = offset + pos;
-                let col_start = line[..byte_start].chars().count();
-                let col_end = col_start + needle_chars;
-                matches.push(FileMatch {
-                    row,
-                    col_start,
-                    col_end,
-                });
-                offset = byte_start + needle.len().max(1);
-                if matches.len() >= 2_000 {
-                    return matches;
-                }
-            }
-        } else {
-            let lower = line.to_lowercase();
-            let mut offset = 0usize;
-            while let Some(pos) = lower[offset..].find(&needle) {
-                let byte_start = offset + pos;
-                let col_start = lower[..byte_start].chars().count();
-                let col_end = col_start + needle_chars;
-                matches.push(FileMatch {
-                    row,
-                    col_start,
-                    col_end,
-                });
-                offset = byte_start + needle.len().max(1);
-                if matches.len() >= 2_000 {
-                    return matches;
-                }
+        for (col_start, col_end) in find_in_line(line, query, case_sensitive) {
+            matches.push(FileMatch {
+                row,
+                col_start,
+                col_end,
+            });
+            if matches.len() >= 2_000 {
+                return matches;
             }
         }
     }

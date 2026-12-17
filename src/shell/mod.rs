@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+pub mod quote;
+
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 mod unix;
@@ -13,6 +15,19 @@ pub enum CwdMode {
     /// Start through wsl.exe, optionally in a specific distribution.
     #[cfg_attr(not(windows), allow(dead_code))]
     Wsl { distro: Option<String> },
+}
+
+/// Shell syntax family used for path translation and quoting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellKind {
+    Posix,
+    Fish,
+    PowerShell,
+    Cmd,
+    Wsl,
+    GitBash,
+    Msys,
+    Cygwin,
 }
 
 /// One launchable shell profile.
@@ -131,6 +146,40 @@ impl ShellCatalog {
 }
 
 impl TerminalProfile {
+    pub fn shell_kind(&self) -> ShellKind {
+        if matches!(self.cwd_mode, CwdMode::Wsl { .. }) || self.id.starts_with("windows:wsl") {
+            return ShellKind::Wsl;
+        }
+        match self.id.as_str() {
+            "windows:pwsh" | "windows:powershell" => return ShellKind::PowerShell,
+            "windows:cmd" => return ShellKind::Cmd,
+            "windows:git-bash" => return ShellKind::GitBash,
+            "windows:msys2" => return ShellKind::Msys,
+            "windows:cygwin" => return ShellKind::Cygwin,
+            _ => {}
+        }
+        let stem = self
+            .program
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match stem.as_str() {
+            "fish" => ShellKind::Fish,
+            "pwsh" | "powershell" => ShellKind::PowerShell,
+            "cmd" => ShellKind::Cmd,
+            "wsl" => ShellKind::Wsl,
+            _ => ShellKind::Posix,
+        }
+    }
+
+    pub fn wsl_distro_name(&self) -> Option<&str> {
+        match &self.cwd_mode {
+            CwdMode::Wsl { distro } => distro.as_deref(),
+            CwdMode::Native => None,
+        }
+    }
+
     fn wsl_distro(&self, distro: &str) -> Self {
         Self {
             id: format!("windows:wsl:{distro}"),
@@ -174,6 +223,71 @@ pub fn wsl_directory(path: &std::path::Path) -> Option<String> {
         let _ = path;
         None
     }
+}
+
+/// Convert a Windows path (`C:\foo` or `\\wsl.localhost\<distro>\home\...`)
+/// into its Linux path inside WSL (`/mnt/c/foo` or `/home/...`).
+pub fn windows_path_to_wsl(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    let stripped = value
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| value.strip_prefix(r"\\?\").map(ToOwned::to_owned))
+        .unwrap_or_else(|| value.into_owned());
+
+    for prefix in [r"\\wsl$\", r"\\wsl.localhost\"] {
+        if let Some(rest) = stripped.strip_prefix(prefix) {
+            return match rest.split_once('\\') {
+                Some((_distro, linux)) => format!("/{}", linux.replace('\\', "/")),
+                None => "/".to_owned(),
+            };
+        }
+    }
+
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = stripped[2..].replace('\\', "/");
+        if rest.is_empty() || rest == "/" {
+            return format!("/mnt/{drive}");
+        }
+        let rest = rest.trim_start_matches('/');
+        return format!("/mnt/{drive}/{rest}");
+    }
+
+    stripped.replace('\\', "/")
+}
+
+/// Convert a Linux WSL path (`/mnt/c/...` or `/home/...`) to a Windows host path.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn wsl_path_to_windows(path: &str, distro: Option<&str>) -> Option<PathBuf> {
+    if let Some(rest) = path.strip_prefix("/mnt/") {
+        let mut chars = rest.chars();
+        let drive = chars.next()?;
+        if drive.is_ascii_alphabetic() {
+            let tail = chars.as_str();
+            if tail.is_empty() || tail.starts_with('/') {
+                let win_drive = drive.to_ascii_uppercase();
+                let tail = tail.trim_start_matches('/').replace('/', r"\");
+                return Some(if tail.is_empty() {
+                    PathBuf::from(format!("{win_drive}:\\"))
+                } else {
+                    PathBuf::from(format!("{win_drive}:\\{tail}"))
+                });
+            }
+        }
+    }
+    if path.starts_with('/')
+        && let Some(distro) = distro.filter(|d| !d.is_empty())
+    {
+        let tail = path.trim_start_matches('/').replace('/', r"\");
+        return Some(if tail.is_empty() {
+            PathBuf::from(format!(r"\\wsl.localhost\{distro}"))
+        } else {
+            PathBuf::from(format!(r"\\wsl.localhost\{distro}\{tail}"))
+        });
+    }
+    None
 }
 
 fn fallback_profile() -> TerminalProfile {

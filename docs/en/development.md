@@ -42,10 +42,11 @@ src/
     paths.rs       Paths and current-directory cache
     git.rs         Direct Git refs for branches/tags
   config.rs        TOML configuration, validation, template and hot reload
-  diff_view.rs     Shared diff rendering
-  editor.rs        Minimal editor
+  diff_view.rs     Shared diff rendering (unified & syntax-highlighted side-by-side)
+  editor.rs        Built-in editor (undo/redo, selection, Find & Replace, real tabs)
   event.rs         Background events to the UI
   explorer.rs      cwd file tree
+  explorer_ops.rs  Safe file mutations (create, rename, duplicate, symlink-safe delete)
   forge/
     mod.rs         GitHub/GitLab detection and common remote model
     github.rs      GitHub pull request API
@@ -57,27 +58,32 @@ src/
     status.rs      git status --porcelain=v2 -z parser
     refs.rs        Branches, remotes, tags and stashes
     history.rs     Commit log
-    ops.rs         Stage, commit, checkout, merge, stash, network, etc.
+    ops.rs         Stage, hunks, commit, checkout, merge, stash, network, etc.
+    patch.rs       Per-hunk unified patch builder for git apply
   git_status.rs    Branch and +N/-N for each pane's footer
   git_window.rs    Git manager window
   highlight.rs     Background TextMate highlighting
   input.rs         xterm keyboard and mouse encoder
   layout.rs        Pane geometry, splits, topbar, footer and dividers
   menu.rs          Native macOS menu
-  pty.rs           PTY/ConPTY and reader thread
+  notify.rs        Native OS notifications (WinRT Toast, osascript, notify-send)
+  pty.rs           PTY/ConPTY, reader thread, and OSC 133 shell integration
   review.rs        Git discovery and diff parser
   review_window.rs Code Review window
   shell/
     mod.rs         TerminalProfile / ShellCatalog
+    quote.rs       Shell-aware path translation and quoting for Drag & Drop
     unix.rs        macOS/Linux detection
     windows.rs     cmd, PowerShell, Git Bash, MSYS2, Cygwin and WSL
   sidebar.rs       Session/pane tree, shell selector and hit-testing
   workspace.rs     Sessions (tabs), panes, splits, zoom and PTYs
   term/
-    mod.rs         Term + parser + selection + search and links
+    mod.rs         Term + parser + selection + search (Regex/Aa/ab) and links
     color.rs       Palette and sRGB conversion
     frame.rs       Grid snapshot
-    program_status.rs  OSC 7501 parser and notifications
+    links.rs       URL, OSC 8, and file:line:col resolution
+    program_status.rs  OSC 7501, OSC 133, and notification parser
+    prompts.rs     OSC 133 prompt and command-output tracking
   render/
     mod.rs         wgpu surface and shared GPU/text resources
     scene.rs       Panes, labels and quads
@@ -198,11 +204,11 @@ Known limitations:
 
 - No settings screen; `font_family` and `render.mode` require restarting the
   app, the rest of `config.toml` reloads live.
-- Editor without undo/redo, selection, file watching or autosave. Syntax
-  highlighting is disabled for large files (over 64 KB, 1,000 lines or lines
-  longer than 2 KB) to keep typing responsive.
-- Code Review: GitHub and GitLab support; no inline comments, review submission
-  or syntax highlighting inside the diff.
+- Editor without file watching or autosave. Syntax highlighting is disabled for
+  large files (over 64 KB, 1,000 lines or lines longer than 2 KB) to keep
+  typing responsive.
+- Code Review: GitHub and GitLab support; no inline comments or review
+  submission (syntax highlighting and side-by-side diff view are supported).
 - Self-hosted GitHub/GitLab is detected on `github.*` / `gitlab.*` hosts; hosts
   with other names need explicit configuration (pending).
 - Reviewed-file marks are in memory only.
@@ -234,14 +240,12 @@ Known limitations:
 - Add more profiles: NuShell, fish on Windows, specific WSL distributions.
 - Git: tags, rebase, cherry-pick, revert, force push with lease and conflict
   resolution.
-- Code Review: Bitbucket/Azure DevOps, inline comments, review submission and
-  diff highlighting.
+- Code Review: Bitbucket/Azure DevOps, inline comments, and review submission.
 - Per-provider config for self-hosted hosts with arbitrary names.
 - MR/PR approvals and discussions.
-- Editor: undo/redo, selection, file watching and autosave.
-- Sidebar: renaming and background activity.
-- Shell integration (OSC 133) to complete multiline commands accurately and add
-  command-specific flags/plugins.
+- Editor: file watching and autosave.
+- Autocomplete: multiline completion leveraging `OSC 133` and command-specific
+  flags/plugins.
 - Native menu on Windows/Linux.
 - Performance improvements: incremental rendering and less reshaping.
 - PTY integration tests and frame snapshots.

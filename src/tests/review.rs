@@ -85,7 +85,10 @@ fn rename_revert_paths_include_both_names() {
         deletions: 0,
         binary: false,
         untracked: false,
+        headers: Vec::new(),
+        truncated: false,
         lines: Vec::new(),
+        highlight: None,
     };
     assert_eq!(file.revert_paths(), vec!["new.rs", "old.rs"]);
 }

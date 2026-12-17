@@ -77,6 +77,34 @@ pub struct ProgramNotification {
     pub source: NotificationSource,
 }
 
+/// Semantic shell prompt/command mark reported through `OSC 133` (FinalTerm /
+/// iTerm2 / VS Code / Ghostty shell integration).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellMark {
+    /// `OSC 133;A` — primary prompt start.
+    PromptStart,
+    /// `OSC 133;B` — end of prompt / start of user command input.
+    CommandStart,
+    /// `OSC 133;C` — command accepted / start of command output.
+    OutputStart,
+    /// `OSC 133;D[;exit_code]` — command finished with optional exit status.
+    CommandEnd(Option<i32>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellEventKind {
+    Mark(ShellMark),
+    Reset,
+}
+
+/// A shell-integration event located at an exact exclusive byte offset inside
+/// the chunk passed to `ProgramStatus::feed_with_shell_events`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellEvent {
+    pub offset: usize,
+    pub kind: ShellEventKind,
+}
+
 #[derive(Default)]
 pub struct ProgramStatus {
     records: HashMap<String, ProgramRecord>,
@@ -89,19 +117,44 @@ pub struct ProgramStatus {
 }
 
 impl ProgramStatus {
+    #[cfg(test)]
     pub fn feed(&mut self, bytes: &[u8]) {
-        let mut frames = Vec::new();
-        let mut resets = 0;
-        self.scanner.feed(bytes, &mut frames, &mut resets);
+        let _ = self.feed_with_shell_events(bytes);
+    }
 
-        if resets > 0 {
-            self.records.clear();
-            self.revision = self.revision.wrapping_add(1);
-        }
+    /// Scan PTY bytes for `OSC 7501`, `OSC 7`, `OSC 9`, `OSC 777`, `OSC 133`,
+    /// and `ESC c` resets, returning `OSC 133` / reset events sorted by their
+    /// exact exclusive byte offset inside `bytes`.
+    pub fn feed_with_shell_events(&mut self, bytes: &[u8]) -> Vec<ShellEvent> {
+        let mut scanned = Vec::new();
+        self.scanner.feed(bytes, &mut scanned);
 
-        for (frame, bel) in frames {
-            self.handle_frame(&frame, bel);
+        let mut shell_events = Vec::new();
+        for item in scanned {
+            match item {
+                ScannedItem::Reset(offset) => {
+                    self.records.clear();
+                    self.revision = self.revision.wrapping_add(1);
+                    shell_events.push(ShellEvent {
+                        offset,
+                        kind: ShellEventKind::Reset,
+                    });
+                }
+                ScannedItem::Frame {
+                    data,
+                    bel,
+                    end_offset,
+                } => {
+                    if let Some(mark) = self.handle_frame(&data, bel) {
+                        shell_events.push(ShellEvent {
+                            offset: end_offset,
+                            kind: ShellEventKind::Mark(mark),
+                        });
+                    }
+                }
+            }
         }
+        shell_events
     }
 
     pub fn revision(&self) -> u64 {
@@ -178,9 +231,9 @@ impl ProgramStatus {
         self.records.get("").and_then(|record| record.app.clone())
     }
 
-    fn handle_frame(&mut self, frame: &[u8], bel: bool) {
+    fn handle_frame(&mut self, frame: &[u8], bel: bool) -> Option<ShellMark> {
         let Ok(body) = std::str::from_utf8(frame) else {
-            return;
+            return None;
         };
 
         if let Some(rest) = body.strip_prefix("7501;") {
@@ -209,9 +262,15 @@ impl ProgramStatus {
                     source: NotificationSource::Osc777,
                 });
             }
-        } else if body == "133;A" {
-            self.clear_active();
+        } else if let Some(rest) = body.strip_prefix("133;")
+            && let Some(mark) = parse_osc133(rest)
+        {
+            if mark == ShellMark::PromptStart {
+                self.clear_active();
+            }
+            return Some(mark);
         }
+        None
     }
 
     fn push_notification(&mut self, notification: ProgramNotification) {
@@ -509,6 +568,37 @@ fn decode_text(
     Ok(Some(text))
 }
 
+fn parse_osc133(rest: &str) -> Option<ShellMark> {
+    let mut parts = rest.split(';');
+    let code = parts.next()?.trim();
+    match code {
+        "A" => {
+            // Skip secondary (continuation) and right prompts (`k=s`, `k=r`)
+            // emitted by Fish 4 / Ghostty / Kitty shell integration.
+            for param in parts {
+                if let Some((key, value)) = param.split_once('=')
+                    && key.trim() == "k"
+                    && matches!(value.trim(), "s" | "r")
+                {
+                    return None;
+                }
+            }
+            Some(ShellMark::PromptStart)
+        }
+        "B" => Some(ShellMark::CommandStart),
+        "C" => Some(ShellMark::OutputStart),
+        "D" => {
+            let exit_code = parts
+                .next()
+                .map(str::trim)
+                .filter(|token| !token.is_empty() && !token.contains('='))
+                .and_then(|token| token.parse::<i32>().ok());
+            Some(ShellMark::CommandEnd(exit_code))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ScanState {
     #[default]
@@ -516,6 +606,15 @@ enum ScanState {
     Esc,
     Osc,
     OscEsc,
+}
+
+enum ScannedItem {
+    Frame {
+        data: Vec<u8>,
+        bel: bool,
+        end_offset: usize,
+    },
+    Reset(usize),
 }
 
 #[derive(Default)]
@@ -526,14 +625,17 @@ struct OscScanner {
 }
 
 impl OscScanner {
-    fn feed(&mut self, mut bytes: &[u8], frames: &mut Vec<(Vec<u8>, bool)>, resets: &mut usize) {
-        if self.state == ScanState::Ground {
-            let Some(start) = bytes.iter().position(|byte| *byte == 0x1b) else {
+    fn feed(&mut self, bytes: &[u8], out: &mut Vec<ScannedItem>) {
+        let start = if self.state == ScanState::Ground {
+            let Some(pos) = bytes.iter().position(|byte| *byte == 0x1b) else {
                 return;
             };
-            bytes = &bytes[start..];
-        }
-        for &byte in bytes {
+            pos
+        } else {
+            0
+        };
+        for (rel, &byte) in bytes[start..].iter().enumerate() {
+            let end_offset = start + rel + 1;
             match self.state {
                 ScanState::Ground => {
                     if byte == 0x1b {
@@ -548,13 +650,13 @@ impl OscScanner {
                     }
                     b'c' => {
                         self.state = ScanState::Ground;
-                        *resets += 1;
+                        out.push(ScannedItem::Reset(end_offset));
                     }
                     0x1b => {}
                     _ => self.state = ScanState::Ground,
                 },
                 ScanState::Osc => match byte {
-                    0x07 => self.finish(frames, true),
+                    0x07 => self.finish(out, true, end_offset),
                     0x1b => self.state = ScanState::OscEsc,
                     _ => {
                         if self.buffer.len() < MAX_OSC_BYTES {
@@ -565,7 +667,7 @@ impl OscScanner {
                     }
                 },
                 ScanState::OscEsc => match byte {
-                    b'\\' => self.finish(frames, false),
+                    b'\\' => self.finish(out, false, end_offset),
                     0x1b => {}
                     _ => {
                         self.state = ScanState::Ground;
@@ -577,9 +679,13 @@ impl OscScanner {
         }
     }
 
-    fn finish(&mut self, frames: &mut Vec<(Vec<u8>, bool)>, bel: bool) {
+    fn finish(&mut self, out: &mut Vec<ScannedItem>, bel: bool, end_offset: usize) {
         if !self.overflow {
-            frames.push((std::mem::take(&mut self.buffer), bel));
+            out.push(ScannedItem::Frame {
+                data: std::mem::take(&mut self.buffer),
+                bel,
+                end_offset,
+            });
         } else {
             self.buffer.clear();
         }

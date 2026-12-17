@@ -54,6 +54,11 @@ Estados:
 - **Inactivo**: el agente sigue vivo, esperando el siguiente prompt.
 - **En ejecución** (externo): proceso detectado, sin estado en tiempo real.
 
+Cuando ninguna ventana de F-Terminal tiene foco, los cambios de estado a
+**Pide permiso / respuesta / login**, **Terminado** o **Error** disparan además
+notificaciones nativas del sistema operativo (configurables en `[notifications]`
+de `config.toml`) y resaltan la ventana en el Dock o la barra de tareas.
+
 ## Detección
 
 La fuente principal es **OSC 7501** (Program Status Protocol). F-Terminal
