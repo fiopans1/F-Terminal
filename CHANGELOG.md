@@ -6,6 +6,8 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## Unreleased
 
+## 0.1.3 - 2026-12-17
+
 ### Added
 
 - Soporte de cuota de suscripción en vivo y consumo local para **Junie** en la
