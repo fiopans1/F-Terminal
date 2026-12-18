@@ -80,6 +80,72 @@ pub struct Config {
     pub agents: AgentsConfig,
     /// Desktop OS notification settings.
     pub notifications: NotificationsConfig,
+    /// Agent IDE editor, viewer, formatter, watcher, and LSP settings.
+    pub ide: IdeConfig,
+}
+
+/// Optional custom language server configuration under `[ide.lsp.servers.<lang>]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LspServerConfig {
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// Optional stdio Language Server Protocol settings under `[ide.lsp]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdeLspConfig {
+    /// Automatically discover and start installed language servers on demand.
+    pub enabled: bool,
+    /// Per-language server overrides (e.g., `"rust"`, `"typescript"`, `"python"`, `"go"`).
+    pub servers: HashMap<String, LspServerConfig>,
+}
+
+impl Default for IdeLspConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            servers: HashMap::new(),
+        }
+    }
+}
+
+/// Agent IDE configuration under `[ide]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdeConfig {
+    /// Soft-wrap long lines in the IDE editor (`Alt+Z` toggles at runtime).
+    pub word_wrap: bool,
+    /// Run the matching external formatter before saving (`Shift+Alt+F` formats on demand).
+    pub format_on_save: bool,
+    /// Automatically follow files modified by the active agent.
+    pub follow_agent: bool,
+    /// Automatically reload clean open buffers when files change on disk.
+    pub auto_reload_clean: bool,
+    /// Watch the active workspace for file and tree changes.
+    pub watch_files: bool,
+    /// Persist and restore Agent IDE tabs and layout across launches.
+    pub restore_session: bool,
+    /// Default tab width in columns (overridden by `.editorconfig` when present).
+    pub tab_width: usize,
+    /// Custom per-extension formatter commands (e.g. `rs = ["rustfmt", "--edition", "2024"]`).
+    pub formatters: HashMap<String, Vec<String>>,
+    /// Language Server Protocol settings.
+    pub lsp: IdeLspConfig,
+}
+
+impl Default for IdeConfig {
+    fn default() -> Self {
+        Self {
+            word_wrap: false,
+            format_on_save: false,
+            follow_agent: false,
+            auto_reload_clean: true,
+            watch_files: true,
+            restore_session: true,
+            tab_width: 4,
+            formatters: HashMap::new(),
+            lsp: IdeLspConfig::default(),
+        }
+    }
 }
 
 /// Desktop OS notification settings configured under `[notifications]`.
@@ -249,6 +315,7 @@ impl Default for Config {
             forge_tokens: ForgeTokens::default(),
             agents: AgentsConfig::default(),
             notifications: NotificationsConfig::default(),
+            ide: IdeConfig::default(),
         }
     }
 }
@@ -330,6 +397,8 @@ struct FileConfig {
     agents: FileAgents,
     #[serde(default)]
     notifications: FileNotifications,
+    #[serde(default)]
+    ide: FileIde,
 }
 
 #[derive(Deserialize, Default)]
@@ -433,6 +502,35 @@ struct FileNotifications {
     sound: Option<bool>,
     request_attention: Option<bool>,
     cooldown_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct FileLspServer {
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct FileIdeLsp {
+    enabled: Option<bool>,
+    #[serde(default)]
+    servers: HashMap<String, FileLspServer>,
+}
+
+#[derive(Deserialize, Default)]
+struct FileIde {
+    word_wrap: Option<bool>,
+    format_on_save: Option<bool>,
+    follow_agent: Option<bool>,
+    auto_reload_clean: Option<bool>,
+    watch_files: Option<bool>,
+    restore_session: Option<bool>,
+    tab_width: Option<usize>,
+    #[serde(default)]
+    formatters: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    lsp: FileIdeLsp,
 }
 
 impl FileConfig {
@@ -666,6 +764,64 @@ impl FileConfig {
                 .cooldown_ms
                 .unwrap_or(defaults.notifications.cooldown_ms)
                 .min(60_000),
+        };
+
+        let mut lsp_servers = HashMap::new();
+        for (lang, srv) in self.ide.lsp.servers {
+            let key = lang.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(command) = clean_token(srv.command) {
+                lsp_servers.insert(
+                    key,
+                    LspServerConfig {
+                        command,
+                        args: srv.args,
+                    },
+                );
+            }
+        }
+
+        let mut formatters = HashMap::new();
+        for (ext, cmd) in self.ide.formatters {
+            let key = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            let cleaned: Vec<String> = cmd
+                .into_iter()
+                .map(|part| part.trim().to_owned())
+                .filter(|part| !part.is_empty())
+                .collect();
+            if !key.is_empty() && !cleaned.is_empty() {
+                formatters.insert(key, cleaned);
+            }
+        }
+
+        config.ide = IdeConfig {
+            word_wrap: self.ide.word_wrap.unwrap_or(defaults.ide.word_wrap),
+            format_on_save: self
+                .ide
+                .format_on_save
+                .unwrap_or(defaults.ide.format_on_save),
+            follow_agent: self.ide.follow_agent.unwrap_or(defaults.ide.follow_agent),
+            auto_reload_clean: self
+                .ide
+                .auto_reload_clean
+                .unwrap_or(defaults.ide.auto_reload_clean),
+            watch_files: self.ide.watch_files.unwrap_or(defaults.ide.watch_files),
+            restore_session: self
+                .ide
+                .restore_session
+                .unwrap_or(defaults.ide.restore_session),
+            tab_width: self
+                .ide
+                .tab_width
+                .unwrap_or(defaults.ide.tab_width)
+                .clamp(1, 16),
+            formatters,
+            lsp: IdeLspConfig {
+                enabled: self.ide.lsp.enabled.unwrap_or(defaults.ide.lsp.enabled),
+                servers: lsp_servers,
+            },
         };
 
         config
@@ -1020,6 +1176,34 @@ cooldown_ms = 3000
 # default = "zsh"
 # Inject OSC 133 shell integration hooks (jump between prompts, copy last command output).
 integration = true
+
+[ide]
+# Soft-wrap long lines in the Agent IDE editor (Alt+Z toggles at runtime).
+word_wrap = false
+# Run the detected formatter before saving (Shift+Alt+F formats on demand).
+format_on_save = false
+# Automatically open/focus files modified by the active agent.
+follow_agent = false
+# Reload clean open editor buffers when changed on disk.
+auto_reload_clean = true
+# Watch the active workspace for file and tree changes.
+watch_files = true
+# Restore open Agent IDE tabs and layout between launches.
+restore_session = true
+# Default tab stop width in columns (overridden by .editorconfig when present).
+tab_width = 4
+# Optional per-extension formatter overrides (stdin -> stdout):
+# [ide.formatters]
+# rs = ["rustfmt", "--edition", "2024"]
+# ts = ["prettier", "--stdin-filepath"]
+
+[ide.lsp]
+# Start installed language servers (rust-analyzer, typescript-language-server, pyright, gopls, clangd...) on demand.
+enabled = true
+# Optional server overrides:
+# [ide.lsp.servers.rust]
+# command = "rust-analyzer"
+# args = []
 
 [forge.github]
 # token = "github_pat_..."

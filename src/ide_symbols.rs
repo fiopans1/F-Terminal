@@ -27,6 +27,13 @@ pub enum Language {
     Java,
     JavaScript,
     Python,
+    Rust,
+    Go,
+    CCpp,
+    CSharp,
+    Kotlin,
+    Ruby,
+    Php,
 }
 
 impl Language {
@@ -36,6 +43,13 @@ impl Language {
             "java" => Some(Self::Java),
             "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Some(Self::JavaScript),
             "py" | "pyi" | "pyw" | "py3" => Some(Self::Python),
+            "rs" => Some(Self::Rust),
+            "go" => Some(Self::Go),
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" => Some(Self::CCpp),
+            "cs" => Some(Self::CSharp),
+            "kt" | "kts" => Some(Self::Kotlin),
+            "rb" => Some(Self::Ruby),
+            "php" => Some(Self::Php),
             _ => None,
         }
     }
@@ -51,6 +65,13 @@ impl Language {
                 "*.ts", "*.tsx", "*.js", "*.jsx", "*.mjs", "*.cjs", "*.mts", "*.cts",
             ],
             Self::Python => &["*.py", "*.pyi", "*.pyw", "*.py3"],
+            Self::Rust => &["*.rs"],
+            Self::Go => &["*.go"],
+            Self::CCpp => &["*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hxx"],
+            Self::CSharp => &["*.cs"],
+            Self::Kotlin => &["*.kt", "*.kts"],
+            Self::Ruby => &["*.rb"],
+            Self::Php => &["*.php"],
         }
     }
 }
@@ -169,15 +190,15 @@ enum SymbolTarget {
 }
 
 #[derive(Clone, Debug)]
-struct ScannedDef {
-    name: String,
-    row: usize,
-    col: usize,
-    kind: DefinitionKind,
-    container: Option<String>,
-    preview: String,
-    is_exported: bool,
-    is_default_export: bool,
+pub(crate) struct ScannedDef {
+    pub name: String,
+    pub row: usize,
+    pub col: usize,
+    pub kind: DefinitionKind,
+    pub container: Option<String>,
+    pub preview: String,
+    pub is_exported: bool,
+    pub is_default_export: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -452,6 +473,13 @@ impl<'a> ResolverContext<'a> {
                         &mut push_candidate,
                     );
                 }
+                Language::Rust
+                | Language::Go
+                | Language::CCpp
+                | Language::CSharp
+                | Language::Kotlin
+                | Language::Ruby
+                | Language::Php => {}
             }
 
             // 2. Same-file definitions (local/enclosing class/top-level).
@@ -2132,7 +2160,13 @@ pub(crate) fn sanitize_lines(lang: Language, lines: &[String]) -> Vec<String> {
         let mut i = 0usize;
 
         match lang {
-            Language::Java => {
+            Language::Java
+            | Language::Rust
+            | Language::Go
+            | Language::CCpp
+            | Language::CSharp
+            | Language::Kotlin
+            | Language::Php => {
                 while i < bytes.len() {
                     if in_block_comment {
                         if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
@@ -2246,7 +2280,7 @@ pub(crate) fn sanitize_lines(lang: Language, lines: &[String]) -> Vec<String> {
                     }
                 }
             }
-            Language::Python => {
+            Language::Python | Language::Ruby => {
                 while i < bytes.len() {
                     if let Some(q) = py_triple_quote {
                         if i + 2 < bytes.len()
@@ -2305,8 +2339,16 @@ pub(crate) fn sanitize_lines(lang: Language, lines: &[String]) -> Vec<String> {
 
 fn is_ident_char(lang: Language, ch: char) -> bool {
     match lang {
-        Language::Java | Language::JavaScript => ch.is_alphanumeric() || ch == '_' || ch == '$',
-        Language::Python => ch.is_alphanumeric() || ch == '_',
+        Language::Java | Language::JavaScript | Language::Php => {
+            ch.is_alphanumeric() || ch == '_' || ch == '$'
+        }
+        Language::Python
+        | Language::Rust
+        | Language::Go
+        | Language::CCpp
+        | Language::CSharp
+        | Language::Kotlin
+        | Language::Ruby => ch.is_alphanumeric() || ch == '_',
     }
 }
 
@@ -2492,6 +2534,310 @@ fn is_keyword(lang: Language, word: &str) -> bool {
                 | "try"
                 | "while"
                 | "with"
+                | "yield"
+        ),
+        Language::Rust => matches!(
+            word,
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "crate"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "self"
+                | "Self"
+                | "static"
+                | "struct"
+                | "super"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
+        ),
+        Language::Go => matches!(
+            word,
+            "break"
+                | "case"
+                | "chan"
+                | "const"
+                | "continue"
+                | "default"
+                | "defer"
+                | "else"
+                | "fallthrough"
+                | "false"
+                | "for"
+                | "func"
+                | "go"
+                | "goto"
+                | "if"
+                | "import"
+                | "interface"
+                | "map"
+                | "nil"
+                | "package"
+                | "range"
+                | "return"
+                | "select"
+                | "struct"
+                | "switch"
+                | "true"
+                | "type"
+                | "var"
+        ),
+        Language::CCpp => matches!(
+            word,
+            "auto"
+                | "bool"
+                | "break"
+                | "case"
+                | "catch"
+                | "char"
+                | "class"
+                | "const"
+                | "constexpr"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "double"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "float"
+                | "for"
+                | "goto"
+                | "if"
+                | "inline"
+                | "int"
+                | "long"
+                | "namespace"
+                | "new"
+                | "nullptr"
+                | "private"
+                | "protected"
+                | "public"
+                | "return"
+                | "short"
+                | "signed"
+                | "sizeof"
+                | "static"
+                | "struct"
+                | "switch"
+                | "template"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "typedef"
+                | "typename"
+                | "unsigned"
+                | "using"
+                | "virtual"
+                | "void"
+                | "while"
+        ),
+        Language::CSharp => matches!(
+            word,
+            "abstract"
+                | "as"
+                | "async"
+                | "await"
+                | "base"
+                | "bool"
+                | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "default"
+                | "do"
+                | "else"
+                | "enum"
+                | "false"
+                | "finally"
+                | "for"
+                | "foreach"
+                | "if"
+                | "in"
+                | "int"
+                | "interface"
+                | "internal"
+                | "is"
+                | "namespace"
+                | "new"
+                | "null"
+                | "override"
+                | "private"
+                | "protected"
+                | "public"
+                | "readonly"
+                | "record"
+                | "return"
+                | "sealed"
+                | "static"
+                | "string"
+                | "struct"
+                | "switch"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "using"
+                | "var"
+                | "virtual"
+                | "void"
+                | "while"
+        ),
+        Language::Kotlin => matches!(
+            word,
+            "as" | "break"
+                | "class"
+                | "continue"
+                | "data"
+                | "do"
+                | "else"
+                | "enum"
+                | "false"
+                | "for"
+                | "fun"
+                | "if"
+                | "import"
+                | "in"
+                | "interface"
+                | "is"
+                | "null"
+                | "object"
+                | "override"
+                | "package"
+                | "private"
+                | "protected"
+                | "public"
+                | "return"
+                | "sealed"
+                | "super"
+                | "suspend"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "typealias"
+                | "val"
+                | "var"
+                | "when"
+                | "while"
+        ),
+        Language::Ruby => matches!(
+            word,
+            "alias"
+                | "and"
+                | "begin"
+                | "break"
+                | "case"
+                | "class"
+                | "def"
+                | "do"
+                | "else"
+                | "elsif"
+                | "end"
+                | "ensure"
+                | "false"
+                | "for"
+                | "if"
+                | "in"
+                | "module"
+                | "next"
+                | "nil"
+                | "not"
+                | "or"
+                | "redo"
+                | "rescue"
+                | "retry"
+                | "return"
+                | "self"
+                | "super"
+                | "then"
+                | "true"
+                | "undef"
+                | "unless"
+                | "until"
+                | "when"
+                | "while"
+                | "yield"
+        ),
+        Language::Php => matches!(
+            word,
+            "abstract"
+                | "and"
+                | "array"
+                | "as"
+                | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "default"
+                | "do"
+                | "echo"
+                | "else"
+                | "elseif"
+                | "enum"
+                | "extends"
+                | "false"
+                | "final"
+                | "finally"
+                | "fn"
+                | "for"
+                | "foreach"
+                | "function"
+                | "if"
+                | "implements"
+                | "include"
+                | "interface"
+                | "match"
+                | "namespace"
+                | "new"
+                | "null"
+                | "or"
+                | "private"
+                | "protected"
+                | "public"
+                | "readonly"
+                | "require"
+                | "return"
+                | "static"
+                | "switch"
+                | "throw"
+                | "trait"
+                | "true"
+                | "try"
+                | "use"
+                | "while"
                 | "yield"
         ),
     }
@@ -2754,11 +3100,26 @@ fn skip_angle_generics(s: &str) -> Option<&str> {
 // Per-language definition scanners
 // ---------------------------------------------------------------------------
 
+pub(crate) fn scan_definitions_for_outline(
+    lang: Language,
+    raw_lines: &[String],
+    cleaned: &[String],
+) -> Vec<ScannedDef> {
+    scan_definitions(lang, raw_lines, cleaned)
+}
+
 fn scan_definitions(lang: Language, raw_lines: &[String], cleaned: &[String]) -> Vec<ScannedDef> {
     match lang {
         Language::Java => scan_java_definitions(raw_lines, cleaned),
         Language::JavaScript => scan_js_definitions(raw_lines, cleaned),
         Language::Python => scan_python_definitions(raw_lines, cleaned),
+        Language::Rust => crate::ide::symbols_extra::scan_rust_definitions(raw_lines, cleaned),
+        Language::Go => crate::ide::symbols_extra::scan_go_definitions(raw_lines, cleaned),
+        Language::CCpp => crate::ide::symbols_extra::scan_ccpp_definitions(raw_lines, cleaned),
+        Language::CSharp => crate::ide::symbols_extra::scan_csharp_definitions(raw_lines, cleaned),
+        Language::Kotlin => crate::ide::symbols_extra::scan_kotlin_definitions(raw_lines, cleaned),
+        Language::Ruby => crate::ide::symbols_extra::scan_ruby_definitions(raw_lines, cleaned),
+        Language::Php => crate::ide::symbols_extra::scan_php_definitions(raw_lines, cleaned),
     }
 }
 
@@ -3646,6 +4007,13 @@ fn find_enclosing_class(
             }
             stack.last().map(|(_, c)| c.clone())
         }
+        Language::Rust
+        | Language::Go
+        | Language::CCpp
+        | Language::CSharp
+        | Language::Kotlin
+        | Language::Ruby
+        | Language::Php => None,
     }
 }
 

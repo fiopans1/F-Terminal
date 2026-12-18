@@ -958,6 +958,49 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::IdeGitGutterLoaded {
+                path,
+                revision,
+                diff,
+            } => {
+                if let Some(ide) = &mut self.ide {
+                    ide.on_git_gutter_loaded(path, revision, diff);
+                }
+                return;
+            }
+            UserEvent::IdeFormatFinished {
+                path,
+                revision,
+                save_after,
+                result,
+            } => {
+                if let Some(ide) = &mut self.ide {
+                    ide.on_format_finished(path, revision, save_after, result, &self.config);
+                }
+                return;
+            }
+            UserEvent::IdeFilesChanged {
+                root,
+                modified_files,
+                tree_changed,
+            } => {
+                if let Some(ide) = &mut self.ide {
+                    ide.on_files_changed(root, modified_files, tree_changed, &self.config);
+                }
+                return;
+            }
+            UserEvent::IdeProjectReplaceFinished { root, result } => {
+                if let Some(ide) = &mut self.ide {
+                    ide.on_project_replace_finished(root, result, &self.config);
+                }
+                return;
+            }
+            UserEvent::IdeLsp(event) => {
+                if let Some(ide) = &mut self.ide {
+                    ide.on_lsp_event(event, &self.config);
+                }
+                return;
+            }
             UserEvent::AgentTaskCreated { result } => {
                 if let Some(ide) = &mut self.ide {
                     ide.on_agent_task_created(result, &self.config);
@@ -1445,6 +1488,11 @@ impl ApplicationHandler<UserEvent> for App {
             | UserEvent::IdeProjectSearchLoaded { .. }
             | UserEvent::IdeGitStatusLoaded { .. }
             | UserEvent::IdeDefinitionResolved { .. }
+            | UserEvent::IdeGitGutterLoaded { .. }
+            | UserEvent::IdeFormatFinished { .. }
+            | UserEvent::IdeFilesChanged { .. }
+            | UserEvent::IdeProjectReplaceFinished { .. }
+            | UserEvent::IdeLsp(_)
             | UserEvent::AgentTaskCreated { .. }
             | UserEvent::AgentTaskDeleted { .. }
             | UserEvent::AgentTaskMerged { .. }
@@ -7863,12 +7911,7 @@ impl WindowState {
         }
 
         let bytes: usize = editor.lines.iter().map(|line| line.len() + 1).sum();
-        let too_large = bytes > HIGHLIGHT_LIMIT
-            || editor.lines.len() > HIGHLIGHT_MAX_LINES
-            || editor
-                .lines
-                .iter()
-                .any(|line| line.len() > HIGHLIGHT_MAX_LINE_BYTES);
+        let too_large = bytes > HIGHLIGHT_LIMIT || editor.lines.len() > HIGHLIGHT_MAX_LINES;
         if too_large {
             self.highlight_due = None;
             self.highlight_sent_generation = self.highlight_generation;
@@ -7903,6 +7946,7 @@ impl WindowState {
             revision: editor.revision,
             path: editor.path.clone(),
             lines: editor.lines.clone(),
+            theme: config.theme,
         };
 
         if sender.send(request).is_ok() {
@@ -9518,6 +9562,13 @@ impl WindowState {
             let mut shells = ShellCatalog::detect(config.shell.as_deref());
             shells.merge_profiles(extras);
             self.shells = shells;
+        }
+        if old.theme_name != config.theme_name
+            && let Some(editor) = &mut self.editor
+        {
+            editor.highlight_dirty = true;
+            self.highlight_generation = self.highlight_generation.wrapping_add(1);
+            self.highlight_due = Some(Instant::now());
         }
         if old.agents.enabled != config.agents.enabled {
             if config.agents.enabled {
@@ -15248,6 +15299,8 @@ impl WindowState {
             panes: scene_panes,
             labels,
             quads,
+            images: Vec::new(),
+            overlay_quads: Vec::new(),
         };
 
         if let Err(error) = self.renderer.render(&scene, theme) {
@@ -15257,6 +15310,7 @@ impl WindowState {
             panes: _,
             mut labels,
             mut quads,
+            ..
         } = scene;
         if labels.capacity() > 2048 {
             labels.clear();
@@ -18386,9 +18440,8 @@ fn push_cursor_quads(
     }
 }
 
-const HIGHLIGHT_LIMIT: usize = 64 * 1024;
-const HIGHLIGHT_MAX_LINES: usize = 1_000;
-const HIGHLIGHT_MAX_LINE_BYTES: usize = 2_048;
+const HIGHLIGHT_LIMIT: usize = 2 * 1024 * 1024;
+const HIGHLIGHT_MAX_LINES: usize = 40_000;
 
 struct PopupLayout {
     rect: Rect,

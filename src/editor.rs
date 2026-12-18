@@ -7,17 +7,199 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 
 use crate::highlight::StyledSpan;
+use crate::ide::editorconfig::{self, EditorConfigProps};
+use crate::ide_search::CommentStyle;
 use crate::layout::Rect;
 use crate::render::CellMetrics;
 use crate::render::quads::Quad;
 use crate::term::color::{Theme, to_linear};
 use crate::term::frame::{Cursor, CursorShapeKind, Frame, Row, Run};
 
-const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_EDITOR_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BYTES: usize = MAX_EDITOR_BYTES;
 const MAX_UNDO_OPS: usize = 512;
 const MAX_UNDO_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COALESCE_BYTES: usize = 256;
 pub const TAB_WIDTH: usize = 4;
+
+/// Detected text encoding for an open file, preserved across save.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileEncoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Latin1,
+}
+
+impl FileEncoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf8Bom => "UTF-8 BOM",
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+            Self::Latin1 => "Latin-1",
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<(String, Self)> {
+        if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
+            let units: Vec<u16> = bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            let text = String::from_utf16_lossy(&units);
+            return Ok((text, Self::Utf16Le));
+        }
+        if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+            let units: Vec<u16> = bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
+                .collect();
+            let text = String::from_utf16_lossy(&units);
+            return Ok((text, Self::Utf16Be));
+        }
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            let rest = &bytes[3..];
+            if rest.contains(&0) {
+                bail!("looks like a binary file");
+            }
+            if let Ok(text) = std::str::from_utf8(rest) {
+                return Ok((text.to_owned(), Self::Utf8Bom));
+            }
+        }
+        if bytes.contains(&0) {
+            bail!("looks like a binary file");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Ok((text.to_owned(), Self::Utf8)),
+            Err(_) => {
+                // Decode as ISO-8859-1 / Latin-1 so legacy non-UTF-8 files still open cleanly.
+                let text: String = bytes.iter().map(|&b| b as char).collect();
+                Ok((text, Self::Latin1))
+            }
+        }
+    }
+
+    pub fn encode(self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Utf8 => text.as_bytes().to_vec(),
+            Self::Utf8Bom => {
+                let mut out = Vec::with_capacity(3 + text.len());
+                out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                out.extend_from_slice(text.as_bytes());
+                out
+            }
+            Self::Utf16Le => {
+                let mut out = Vec::with_capacity(2 + text.len() * 2);
+                out.extend_from_slice(&[0xFF, 0xFE]);
+                for unit in text.encode_utf16() {
+                    out.extend_from_slice(&unit.to_le_bytes());
+                }
+                out
+            }
+            Self::Utf16Be => {
+                let mut out = Vec::with_capacity(2 + text.len() * 2);
+                out.extend_from_slice(&[0xFE, 0xFF]);
+                for unit in text.encode_utf16() {
+                    out.extend_from_slice(&unit.to_be_bytes());
+                }
+                out
+            }
+            Self::Latin1 => text
+                .chars()
+                .map(|ch| {
+                    let cp = ch as u32;
+                    if cp <= 0xFF { cp as u8 } else { b'?' }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Detected line-ending convention preserved when saving.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineEnding {
+    #[default]
+    Lf,
+    Crlf,
+}
+
+impl LineEnding {
+    pub fn detect(text: &str) -> Self {
+        let crlf = text.matches("\r\n").count();
+        let lf = text.bytes().filter(|&b| b == b'\n').count();
+        if crlf > 0 && crlf * 2 >= lf {
+            Self::Crlf
+        } else {
+            Self::Lf
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::Crlf => "CRLF",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Lf => Self::Crlf,
+            Self::Crlf => Self::Lf,
+        }
+    }
+}
+
+/// Additional simultaneous cursor/selection for multicursor editing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtraCursor {
+    pub pos: Pos,
+    pub anchor: Option<Pos>,
+}
+
+impl ExtraCursor {
+    pub fn selection_range(self) -> Option<(Pos, Pos)> {
+        let anchor = self.anchor?;
+        if anchor == self.pos {
+            None
+        } else if anchor < self.pos {
+            Some((anchor, self.pos))
+        } else {
+            Some((self.pos, anchor))
+        }
+    }
+}
+
+/// A collapsible code block spanning `start_row..=end_row` (inclusive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoldRegion {
+    pub start_row: usize,
+    pub end_row: usize,
+}
+
+/// Visual row produced after applying code folding and optional soft word wrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisualRow {
+    pub logical_row: usize,
+    pub vcol_start: usize,
+    pub vcol_end: usize,
+    pub is_continuation: bool,
+    pub folded_count: usize,
+}
 
 /// Detected indentation convention for an open file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +209,7 @@ pub enum IndentStyle {
 }
 
 impl IndentStyle {
-    fn detect(path: &Path, lines: &[String]) -> Self {
+    pub fn detect(path: &Path, lines: &[String]) -> Self {
         if let Some(name) = path.file_name().and_then(|n| n.to_str())
             && (name.eq_ignore_ascii_case("Makefile")
                 || name.eq_ignore_ascii_case("GNUmakefile")
@@ -37,25 +219,58 @@ impl IndentStyle {
         }
         let mut tab_lines = 0usize;
         let mut space_lines = 0usize;
-        for line in lines.iter().take(200) {
+        let mut delta_2 = 0usize;
+        let mut delta_4 = 0usize;
+        let mut prev_spaces = 0usize;
+
+        for line in lines.iter().take(300) {
+            if line.trim().is_empty() {
+                continue;
+            }
             if line.starts_with('\t') {
                 tab_lines += 1;
-            } else if line.starts_with("  ") {
-                space_lines += 1;
+                prev_spaces = 0;
+            } else {
+                let spaces = line.bytes().take_while(|&b| b == b' ').count();
+                if spaces >= 2 {
+                    space_lines += 1;
+                    let diff = spaces.abs_diff(prev_spaces);
+                    if diff == 2 || (prev_spaces == 0 && spaces == 2) {
+                        delta_2 += 1;
+                    } else if diff == 4 || (prev_spaces == 0 && spaces == 4) {
+                        delta_4 += 1;
+                    }
+                }
+                prev_spaces = spaces;
             }
         }
         if tab_lines > 0 && tab_lines >= space_lines {
             Self::Tabs
+        } else if delta_2 > 0 && delta_2 >= delta_4 {
+            Self::Spaces(2)
         } else {
             Self::Spaces(TAB_WIDTH)
         }
     }
 
-    fn unit_str(self) -> &'static str {
+    pub fn width(self, tab_width: usize) -> usize {
         match self {
-            Self::Tabs => "\t",
-            Self::Spaces(2) => "  ",
-            Self::Spaces(_) => "    ",
+            Self::Tabs => tab_width.max(1),
+            Self::Spaces(n) => n.clamp(1, 16),
+        }
+    }
+
+    pub fn label(self, tab_width: usize) -> String {
+        match self {
+            Self::Tabs => format!("Tabs: {}", tab_width.max(1)),
+            Self::Spaces(n) => format!("Spaces: {}", n.clamp(1, 16)),
+        }
+    }
+
+    fn unit_string(self) -> String {
+        match self {
+            Self::Tabs => "\t".to_owned(),
+            Self::Spaces(n) => " ".repeat(n.clamp(1, 16)),
         }
     }
 }
@@ -127,6 +342,13 @@ pub struct Editor {
     pub highlight: Vec<Vec<StyledSpan>>,
     pub highlight_dirty: bool,
     pub indent_style: IndentStyle,
+    pub tab_width: usize,
+    pub encoding: FileEncoding,
+    pub line_ending: LineEnding,
+    pub editorconfig: EditorConfigProps,
+    pub extra_cursors: Vec<ExtraCursor>,
+    pub word_wrap: bool,
+    pub folded_regions: Vec<FoldRegion>,
     undo_stack: VecDeque<EditOp>,
     redo_stack: Vec<EditOp>,
     undo_bytes: usize,
@@ -147,18 +369,34 @@ impl Editor {
                 bytes.len()
             );
         }
-        if bytes.contains(&0) {
-            bail!("{} looks like a binary file", path.display());
-        }
 
-        let text = String::from_utf8(bytes)
-            .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+        let (text, encoding) = FileEncoding::decode(&bytes)
+            .with_context(|| format!("failed to decode {}", path.display()))?;
+        let detected_eol = LineEnding::detect(&text);
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
         if lines.is_empty() {
             lines.push(String::new());
         }
-        let indent_style = IndentStyle::detect(path, &lines);
+
+        let ec = editorconfig::resolve_for(path);
+        let indent_style = ec
+            .indent_style
+            .unwrap_or_else(|| IndentStyle::detect(path, &lines));
+        let tab_width = ec
+            .tab_width
+            .or(ec.indent_size)
+            .unwrap_or(match indent_style {
+                IndentStyle::Spaces(n) => n,
+                IndentStyle::Tabs => TAB_WIDTH,
+            })
+            .clamp(1, 16);
+        let is_empty_file = lines.len() == 1 && lines[0].is_empty();
+        let line_ending = if is_empty_file {
+            ec.end_of_line.unwrap_or(detected_eol)
+        } else {
+            detected_eol
+        };
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -175,6 +413,13 @@ impl Editor {
             highlight: Vec::new(),
             highlight_dirty: true,
             indent_style,
+            tab_width,
+            encoding,
+            line_ending,
+            editorconfig: ec,
+            extra_cursors: Vec::new(),
+            word_wrap: false,
+            folded_regions: Vec::new(),
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             undo_bytes: 0,
@@ -185,7 +430,21 @@ impl Editor {
     }
 
     pub fn save(&mut self) -> Result<()> {
-        fs::write(&self.path, self.lines.join("\n"))
+        if self.editorconfig.trim_trailing_whitespace == Some(true) {
+            for line in &mut self.lines {
+                let trimmed_len = line.trim_end_matches([' ', '\t']).len();
+                line.truncate(trimmed_len);
+            }
+            self.cursor_col = self.cursor_col.min(char_len(&self.lines[self.cursor_row]));
+        }
+        if self.editorconfig.insert_final_newline == Some(true)
+            && self.lines.last().is_some_and(|l| !l.is_empty())
+        {
+            self.lines.push(String::new());
+        }
+        let joined = self.lines.join(self.line_ending.as_str());
+        let encoded = self.encoding.encode(&joined);
+        fs::write(&self.path, encoded)
             .with_context(|| format!("failed to write {}", self.path.display()))?;
         self.saved_state_id = Some(self.current_state_id());
         self.dirty = false;
@@ -194,6 +453,39 @@ impl Editor {
             .and_then(|meta| meta.modified())
             .ok();
         Ok(())
+    }
+
+    /// Toggle LF <-> CRLF line endings for saving and mark buffer dirty.
+    pub fn toggle_line_ending(&mut self) {
+        self.line_ending = self.line_ending.toggle();
+        self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Replace the entire buffer contents as a single atomic undoable edit
+    /// (used by external code formatters), preserving cursor row/col where possible.
+    pub fn replace_entire_text(&mut self, new_text: &str) -> bool {
+        let normalized = new_text.replace("\r\n", "\n").replace('\r', "\n");
+        let current = self.lines.join("\n");
+        if current == normalized {
+            return false;
+        }
+        let old_cursor = self.cursor();
+        let last_row = self.lines.len().saturating_sub(1);
+        let last_col = char_len(&self.lines[last_row]);
+        self.extra_cursors.clear();
+        self.folded_regions.clear();
+        let new_lines_count = normalized.split('\n').count().max(1);
+        let target_row = old_cursor.row.min(new_lines_count.saturating_sub(1));
+        self.record_edit_with_selection(
+            Pos::new(0, 0),
+            Pos::new(last_row, last_col),
+            &normalized,
+            EditKind::Other,
+            Pos::new(target_row, old_cursor.col),
+            None,
+        );
+        true
     }
 
     /// Whether the file changed on disk since it was opened or last saved.
@@ -296,7 +588,244 @@ impl Editor {
         self.cursor_col = col.min(char_len(&self.lines[self.cursor_row]));
     }
 
+    pub fn has_extra_cursors(&self) -> bool {
+        !self.extra_cursors.is_empty()
+    }
+
+    pub fn clear_extra_cursors(&mut self) {
+        self.extra_cursors.clear();
+    }
+
+    /// Add or toggle a secondary cursor at `(row, col)` (`Alt+Click`).
+    pub fn add_cursor_at(&mut self, row: usize, col: usize) {
+        self.coalesce_broken = true;
+        let row = row.min(self.lines.len().saturating_sub(1));
+        let col = col.min(char_len(&self.lines[row]));
+        let pos = Pos::new(row, col);
+        if pos == self.cursor() {
+            return;
+        }
+        if let Some(idx) = self.extra_cursors.iter().position(|c| c.pos == pos) {
+            self.extra_cursors.remove(idx);
+        } else {
+            self.extra_cursors.push(ExtraCursor { pos, anchor: None });
+        }
+    }
+
+    /// Select the word under cursor, or add the next matching occurrence as a
+    /// new cursor selection (`Cmd/Ctrl+D`).
+    pub fn select_next_occurrence(&mut self) -> bool {
+        self.coalesce_broken = true;
+        let Some((prim_start, prim_end)) = self.selection_range() else {
+            self.select_word_at(self.cursor_row, self.cursor_col);
+            return self.has_selection();
+        };
+        if prim_start.row != prim_end.row {
+            return false;
+        }
+        let needle = self.extract_range(prim_start, prim_end);
+        if needle.is_empty() {
+            return false;
+        }
+
+        let mut existing: Vec<(Pos, Pos)> = vec![(prim_start, prim_end)];
+        for ec in &self.extra_cursors {
+            if let Some(range) = ec.selection_range() {
+                existing.push(range);
+            }
+        }
+        existing.sort();
+        let search_after = existing
+            .iter()
+            .map(|(_, end)| *end)
+            .max()
+            .unwrap_or(prim_end);
+
+        let total = self.lines.len();
+        let needle_chars = needle.chars().count();
+        for step in 0..=total {
+            let row = (search_after.row + step) % total;
+            let line = &self.lines[row];
+            let start_char = if step == 0 { search_after.col } else { 0 };
+            let start_byte = byte_index(line, start_char);
+            let mut offset = start_byte;
+            while let Some(rel) = line[offset..].find(&needle) {
+                let abs_byte = offset + rel;
+                let col_start = line[..abs_byte].chars().count();
+                let col_end = col_start + needle_chars;
+                let candidate = (Pos::new(row, col_start), Pos::new(row, col_end));
+                if !existing.contains(&candidate) {
+                    self.unfold_containing(row);
+                    self.extra_cursors.push(ExtraCursor {
+                        pos: candidate.1,
+                        anchor: Some(candidate.0),
+                    });
+                    return true;
+                }
+                offset = abs_byte + needle.len().max(1);
+            }
+        }
+        false
+    }
+
+    fn all_cursors_sorted(&self) -> Vec<(bool, Pos, Option<Pos>)> {
+        let mut all = Vec::with_capacity(1 + self.extra_cursors.len());
+        all.push((true, self.cursor(), self.selection_anchor));
+        for ec in &self.extra_cursors {
+            all.push((false, ec.pos, ec.anchor));
+        }
+        all.sort_by_key(|(_, pos, anchor)| {
+            let start = anchor.map_or(*pos, |a| a.min(*pos));
+            (start, *pos)
+        });
+        all
+    }
+
+    /// Apply a simultaneous replacement at every cursor/selection as a single
+    /// atomic undo step. `build_replacement` receives `(cursor_index, total_cursors, selected_or_empty)`.
+    fn apply_multicursor_edit<F>(&mut self, mut build_replacement: F)
+    where
+        F: FnMut(usize, usize, Pos, Option<(Pos, Pos)>) -> (Pos, Pos, String),
+    {
+        let cursors = self.all_cursors_sorted();
+        let total = cursors.len();
+        if total <= 1 {
+            return;
+        }
+        let mut ops: Vec<(bool, Pos, Pos, String)> = Vec::with_capacity(total);
+        for (idx, (is_primary, pos, anchor)) in cursors.into_iter().enumerate() {
+            let sel = anchor.and_then(|a| {
+                if a == pos {
+                    None
+                } else if a < pos {
+                    Some((a, pos))
+                } else {
+                    Some((pos, a))
+                }
+            });
+            let (s, e, repl) = build_replacement(idx, total, pos, sel);
+            ops.push((is_primary, s, e, repl));
+        }
+        let min_row = ops.iter().map(|(_, s, _, _)| s.row).min().unwrap_or(0);
+        let max_row = ops
+            .iter()
+            .map(|(_, _, e, _)| e.row)
+            .max()
+            .unwrap_or(min_row);
+
+        let mut scratch: Vec<String> = self.lines[min_row..=max_row].to_vec();
+        // Apply from bottom-right to top-left so earlier coordinates stay valid.
+        for (_, s, e, repl) in ops.iter().rev() {
+            let ls = Pos::new(s.row - min_row, s.col);
+            let le = Pos::new(e.row - min_row, e.col);
+            if ls < le {
+                if ls.row == le.row {
+                    let b0 = byte_index(&scratch[ls.row], ls.col);
+                    let b1 = byte_index(&scratch[ls.row], le.col);
+                    scratch[ls.row].replace_range(b0..b1, "");
+                } else {
+                    let b0 = byte_index(&scratch[ls.row], ls.col);
+                    let b1 = byte_index(&scratch[le.row], le.col);
+                    let tail = scratch[le.row][b1..].to_owned();
+                    scratch[ls.row].truncate(b0);
+                    scratch[ls.row].push_str(&tail);
+                    scratch.drain((ls.row + 1)..=le.row);
+                }
+            }
+            if !repl.is_empty() {
+                let b = byte_index(&scratch[ls.row], ls.col);
+                if let Some((first, rest)) = repl.split_once('\n') {
+                    let tail = scratch[ls.row].split_off(b);
+                    scratch[ls.row].push_str(first);
+                    let mut ins: Vec<String> = rest.split('\n').map(str::to_owned).collect();
+                    if let Some(last) = ins.last_mut() {
+                        last.push_str(&tail);
+                    }
+                    scratch.splice((ls.row + 1)..(ls.row + 1), ins);
+                } else {
+                    scratch[ls.row].insert_str(b, repl);
+                }
+            }
+        }
+
+        // Compute final cursor positions in forward document order accounting for
+        // cumulative row and same-row column shifts caused by earlier edits.
+        let mut final_positions: Vec<(bool, Pos)> = Vec::with_capacity(ops.len());
+        let mut cum_row_shift: isize = 0;
+        let mut same_row_ref: Option<(usize, isize)> = None;
+        for (is_primary, s, e, repl) in &ops {
+            let new_lines = repl.matches('\n').count();
+            let old_lines = e.row - s.row;
+            let base_row = (s.row as isize + cum_row_shift).max(0) as usize;
+            let col_shift = match same_row_ref {
+                Some((r, dc)) if r == s.row => dc,
+                _ => 0,
+            };
+            let start_col = (s.col as isize + col_shift).max(0) as usize;
+            let end_pos = if new_lines == 0 {
+                Pos::new(base_row, start_col + char_len(repl))
+            } else {
+                let last_len = repl.rsplit('\n').next().map_or(0, char_len);
+                Pos::new(base_row + new_lines, last_len)
+            };
+            final_positions.push((*is_primary, end_pos));
+
+            if new_lines == 0 && old_lines == 0 {
+                let dc = char_len(repl) as isize - (e.col as isize - s.col as isize);
+                same_row_ref = Some((s.row, col_shift + dc));
+            } else {
+                same_row_ref = None;
+            }
+            cum_row_shift += new_lines as isize - old_lines as isize;
+        }
+
+        let range_start = Pos::new(min_row, 0);
+        let range_end = Pos::new(max_row, char_len(&self.lines[max_row]));
+        let replacement = scratch.join("\n");
+        let primary_pos = final_positions
+            .iter()
+            .find(|(p, _)| *p)
+            .map(|(_, pos)| *pos)
+            .unwrap_or(range_start);
+        let new_extras: Vec<ExtraCursor> = final_positions
+            .into_iter()
+            .filter(|(p, _)| !*p)
+            .map(|(_, pos)| ExtraCursor { pos, anchor: None })
+            .collect();
+
+        self.record_edit_with_selection(
+            range_start,
+            range_end,
+            &replacement,
+            EditKind::Other,
+            primary_pos,
+            None,
+        );
+        self.extra_cursors = new_extras
+            .into_iter()
+            .map(|mut ec| {
+                ec.pos.row = ec.pos.row.min(self.lines.len().saturating_sub(1));
+                ec.pos.col = ec.pos.col.min(char_len(&self.lines[ec.pos.row]));
+                ec
+            })
+            .collect();
+    }
+
     pub fn selected_text(&self) -> Option<String> {
+        if self.has_extra_cursors() {
+            let mut parts = Vec::new();
+            for (_, pos, anchor) in self.all_cursors_sorted() {
+                if let Some(a) = anchor
+                    && a != pos
+                {
+                    let (s, e) = if a < pos { (a, pos) } else { (pos, a) };
+                    parts.push(self.extract_range(s, e));
+                }
+            }
+            if !parts.is_empty() {
+                return Some(parts.join("\n"));
+            }
+        }
         let (start, end) = self.selection_range()?;
         Some(self.extract_range(start, end))
     }
@@ -322,6 +851,14 @@ impl Editor {
         }
         let mut buf = [0u8; 4];
         let text = character.encode_utf8(&mut buf);
+        if self.has_extra_cursors() {
+            let s = text.to_owned();
+            self.apply_multicursor_edit(|_, _, pos, sel| {
+                let (start, end) = sel.unwrap_or((pos, pos));
+                (start, end, s.clone())
+            });
+            return;
+        }
         let kind = if self.has_selection() || character == '\t' {
             EditKind::Other
         } else {
@@ -341,6 +878,19 @@ impl Editor {
             Cow::Borrowed(text)
         };
 
+        if self.has_extra_cursors() {
+            let per_line: Vec<&str> = text.split('\n').collect();
+            let total_cursors = 1 + self.extra_cursors.len();
+            let distribute = per_line.len() == total_cursors;
+            let full = text.as_ref();
+            self.apply_multicursor_edit(|idx, _, pos, sel| {
+                let (start, end) = sel.unwrap_or((pos, pos));
+                let piece = if distribute { per_line[idx] } else { full };
+                (start, end, piece.to_owned())
+            });
+            return;
+        }
+
         let kind = if !self.has_selection() && !text.contains('\n') && text.chars().count() == 1 {
             EditKind::Insert
         } else {
@@ -350,6 +900,13 @@ impl Editor {
     }
 
     pub fn insert_newline(&mut self) {
+        if self.has_extra_cursors() {
+            self.apply_multicursor_edit(|_, _, pos, sel| {
+                let (start, end) = sel.unwrap_or((pos, pos));
+                (start, end, "\n".to_owned())
+            });
+            return;
+        }
         // Preserve exact leading whitespace (tabs and/or spaces) from the
         // current line up to the insertion column.
         let insert_pos = self
@@ -389,13 +946,34 @@ impl Editor {
     /// `replacement` as a single atomic undo step. Returns the number of
     /// replacements made.
     pub fn replace_all(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
+        let opts = crate::ide_search::SearchOptions {
+            case_sensitive,
+            ..Default::default()
+        };
+        self.replace_all_with_options(query, replacement, &opts)
+            .unwrap_or(0)
+    }
+
+    /// Replace every non-overlapping match of `(query, opts)` (supporting regex
+    /// and whole-word matching) as a single atomic undo step.
+    pub fn replace_all_with_options(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        opts: &crate::ide_search::SearchOptions,
+    ) -> std::result::Result<usize, String> {
         if query.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let normalized_repl = if replacement.contains('\r') {
             Cow::Owned(replacement.replace("\r\n", "\n").replace('\r', "\n"))
         } else {
             Cow::Borrowed(replacement)
+        };
+        let compiled_re = if opts.regex || opts.whole_word {
+            Some(crate::ide_search::build_search_regex(query, opts)?)
+        } else {
+            None
         };
 
         let mut total_replaced = 0usize;
@@ -404,22 +982,37 @@ impl Editor {
         let mut updated_rows: Vec<(usize, String)> = Vec::new();
 
         for (row, line) in self.lines.iter().enumerate() {
-            let hits = crate::ide_search::find_in_line(line, query, case_sensitive);
-            if hits.is_empty() {
-                continue;
-            }
-            let mut rebuilt = String::with_capacity(line.len());
-            let mut prev_col = 0usize;
-            for (col_start, col_end) in &hits {
-                let b0 = Self::char_to_byte(line, prev_col);
-                let b1 = Self::char_to_byte(line, *col_start);
-                rebuilt.push_str(&line[b0..b1]);
-                rebuilt.push_str(&normalized_repl);
-                prev_col = *col_end;
-                total_replaced += 1;
-            }
-            let tail_byte = Self::char_to_byte(line, prev_col);
-            rebuilt.push_str(&line[tail_byte..]);
+            let rebuilt = if let Some(ref re) = compiled_re {
+                let count = re.find_iter(line).count();
+                if count == 0 {
+                    continue;
+                }
+                total_replaced += count;
+                if opts.regex {
+                    re.replace_all(line, normalized_repl.as_ref()).into_owned()
+                } else {
+                    re.replace_all(line, regex::NoExpand(normalized_repl.as_ref()))
+                        .into_owned()
+                }
+            } else {
+                let hits = crate::ide_search::find_in_line(line, query, opts.case_sensitive);
+                if hits.is_empty() {
+                    continue;
+                }
+                let mut out = String::with_capacity(line.len());
+                let mut prev_col = 0usize;
+                for (col_start, col_end) in &hits {
+                    let b0 = Self::char_to_byte(line, prev_col);
+                    let b1 = Self::char_to_byte(line, *col_start);
+                    out.push_str(&line[b0..b1]);
+                    out.push_str(&normalized_repl);
+                    prev_col = *col_end;
+                    total_replaced += 1;
+                }
+                let tail_byte = Self::char_to_byte(line, prev_col);
+                out.push_str(&line[tail_byte..]);
+                out
+            };
 
             if first_row.is_none() {
                 first_row = Some(row);
@@ -429,7 +1022,7 @@ impl Editor {
         }
 
         let Some(first_row) = first_row else {
-            return 0;
+            return Ok(0);
         };
 
         let mut block = String::new();
@@ -458,7 +1051,7 @@ impl Editor {
             after_cursor,
             None,
         );
-        total_replaced
+        Ok(total_replaced)
     }
 
     /// Delete the current selection, returning `true` if anything was deleted.
@@ -473,11 +1066,38 @@ impl Editor {
     /// Cut the current selection and return the removed text.
     pub fn cut_selection(&mut self) -> Option<String> {
         let text = self.selected_text()?;
+        if self.has_extra_cursors() {
+            self.apply_multicursor_edit(|_, _, pos, sel| {
+                let (start, end) = sel.unwrap_or((pos, pos));
+                (start, end, String::new())
+            });
+            return Some(text);
+        }
         self.delete_selection();
         Some(text)
     }
 
     pub fn backspace(&mut self) {
+        if self.has_extra_cursors() {
+            let lines_snapshot: Vec<usize> = self.lines.iter().map(|l| char_len(l)).collect();
+            self.apply_multicursor_edit(|_, _, pos, sel| {
+                if let Some((s, e)) = sel {
+                    return (s, e, String::new());
+                }
+                if pos.col > 0 {
+                    (Pos::new(pos.row, pos.col - 1), pos, String::new())
+                } else if pos.row > 0 {
+                    (
+                        Pos::new(pos.row - 1, lines_snapshot[pos.row - 1]),
+                        pos,
+                        String::new(),
+                    )
+                } else {
+                    (pos, pos, String::new())
+                }
+            });
+            return;
+        }
         if self.delete_selection() {
             return;
         }
@@ -498,6 +1118,24 @@ impl Editor {
     }
 
     pub fn delete(&mut self) {
+        if self.has_extra_cursors() {
+            let lines_snapshot: Vec<usize> = self.lines.iter().map(|l| char_len(l)).collect();
+            let line_count = lines_snapshot.len();
+            self.apply_multicursor_edit(|_, _, pos, sel| {
+                if let Some((s, e)) = sel {
+                    return (s, e, String::new());
+                }
+                let line_len = lines_snapshot[pos.row];
+                if pos.col < line_len {
+                    (pos, Pos::new(pos.row, pos.col + 1), String::new())
+                } else if pos.row + 1 < line_count {
+                    (pos, Pos::new(pos.row + 1, 0), String::new())
+                } else {
+                    (pos, pos, String::new())
+                }
+            });
+            return;
+        }
         if self.delete_selection() {
             return;
         }
@@ -559,7 +1197,7 @@ impl Editor {
     /// Indent the selected lines (when spanning multiple lines), or insert
     /// one indent unit (`\t` or spaces matching `self.indent_style`).
     pub fn indent(&mut self) {
-        let unit = self.indent_style.unit_str();
+        let unit = self.indent_style.unit_string();
         let unit_chars = unit.chars().count();
         if let Some((start, end)) = self.selection_range()
             && start.row != end.row
@@ -578,7 +1216,7 @@ impl Editor {
                 if offset > 0 {
                     replacement.push('\n');
                 }
-                replacement.push_str(unit);
+                replacement.push_str(&unit);
                 replacement.push_str(line);
             }
 
@@ -603,12 +1241,13 @@ impl Editor {
             );
             return;
         }
-        self.replace_selection_with(unit, EditKind::Other);
+        self.replace_selection_with(&unit, EditKind::Other);
     }
 
     /// Unindent the current line or all selected lines by one leading `\t` or
-    /// up to `TAB_WIDTH` leading spaces.
+    /// up to one indent unit of leading spaces.
     pub fn unindent(&mut self) {
+        let step_width = self.indent_style.width(self.tab_width);
         let (first_row, last_row) = if let Some((start, end)) = self.selection_range() {
             let last = if end.col == 0 && end.row > start.row {
                 end.row - 1
@@ -627,7 +1266,7 @@ impl Editor {
                 1
             } else {
                 line.bytes()
-                    .take(TAB_WIDTH)
+                    .take(step_width)
                     .take_while(|byte| *byte == b' ')
                     .count()
             };
@@ -840,7 +1479,9 @@ impl Editor {
     pub fn set_cursor(&mut self, row: usize, col: usize) {
         self.coalesce_broken = true;
         self.selection_anchor = None;
+        self.extra_cursors.clear();
         self.cursor_row = row.min(self.lines.len().saturating_sub(1));
+        self.unfold_containing(self.cursor_row);
         self.cursor_col = col.min(char_len(&self.lines[self.cursor_row]));
     }
 
@@ -855,8 +1496,311 @@ impl Editor {
     pub fn center_on_row(&mut self, row: usize, visible_rows: usize) {
         let visible_rows = visible_rows.max(1);
         let target_row = row.min(self.lines.len().saturating_sub(1));
+        self.unfold_containing(target_row);
         let max_scroll = self.lines.len().saturating_sub(visible_rows);
         self.scroll_row = target_row.saturating_sub(visible_rows / 3).min(max_scroll);
+    }
+
+    // ------------------------------------------------------------------
+    // Code folding & soft word wrap
+    // ------------------------------------------------------------------
+
+    /// Compute collapsible code regions (brace/bracket blocks and indented blocks).
+    pub fn compute_fold_regions(&self) -> Vec<FoldRegion> {
+        let mut regions = Vec::new();
+        let total = self.lines.len();
+        if total < 2 {
+            return regions;
+        }
+        let max_scan = total.min(20_000);
+        // 1. Brace / bracket matching blocks `{ ... }` and `[ ... ]`.
+        let mut stack: Vec<(char, usize)> = Vec::new();
+        for (row, line) in self.lines.iter().take(max_scan).enumerate() {
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut prev_bs = false;
+            for ch in line.chars() {
+                if in_double {
+                    if ch == '"' && !prev_bs {
+                        in_double = false;
+                    }
+                    prev_bs = ch == '\\' && !prev_bs;
+                    continue;
+                }
+                if in_single {
+                    if ch == '\'' && !prev_bs {
+                        in_single = false;
+                    }
+                    prev_bs = ch == '\\' && !prev_bs;
+                    continue;
+                }
+                match ch {
+                    '"' => in_double = true,
+                    '\'' => in_single = true,
+                    '{' | '[' => stack.push((ch, row)),
+                    '}' | ']' => {
+                        let opener = if ch == '}' { '{' } else { '[' };
+                        if let Some(pos) = stack.iter().rposition(|(c, _)| *c == opener) {
+                            let (_, start_row) = stack.remove(pos);
+                            if row > start_row {
+                                regions.push(FoldRegion {
+                                    start_row,
+                                    end_row: row,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Indentation-based blocks (Python, YAML, TOML, etc.) for rows not
+        //    already starting a brace block.
+        let mut has_start = vec![false; max_scan];
+        for r in &regions {
+            has_start[r.start_row] = true;
+        }
+        for row in 0..max_scan.saturating_sub(1) {
+            if has_start[row] {
+                continue;
+            }
+            let line = &self.lines[row];
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("//")
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("/*")
+            {
+                continue;
+            }
+            let base_indent = leading_visual_indent(line, self.tab_width);
+            let mut end_row = row;
+            for next in (row + 1)..max_scan {
+                let nline = &self.lines[next];
+                if nline.trim().is_empty() {
+                    continue;
+                }
+                let next_indent = leading_visual_indent(nline, self.tab_width);
+                if next_indent > base_indent {
+                    end_row = next;
+                } else {
+                    break;
+                }
+            }
+            if end_row > row {
+                regions.push(FoldRegion {
+                    start_row: row,
+                    end_row,
+                });
+            }
+        }
+
+        regions.sort_by_key(|r| (r.start_row, std::cmp::Reverse(r.end_row)));
+        regions.dedup_by_key(|r| r.start_row);
+        regions
+    }
+
+    pub fn is_row_hidden(&self, row: usize) -> bool {
+        self.folded_regions
+            .iter()
+            .any(|r| row > r.start_row && row <= r.end_row)
+    }
+
+    pub fn fold_end_for_start(&self, row: usize) -> Option<usize> {
+        self.folded_regions
+            .iter()
+            .find(|r| r.start_row == row)
+            .map(|r| r.end_row)
+    }
+
+    pub fn unfold_containing(&mut self, row: usize) {
+        self.folded_regions
+            .retain(|r| !(row > r.start_row && row <= r.end_row));
+    }
+
+    pub fn toggle_fold_at(&mut self, row: usize) -> bool {
+        if let Some(pos) = self.folded_regions.iter().position(|r| r.start_row == row) {
+            self.folded_regions.remove(pos);
+            return true;
+        }
+        let candidates = self.compute_fold_regions();
+        if let Some(region) = candidates.into_iter().find(|r| r.start_row == row) {
+            self.insert_fold(region);
+            return true;
+        }
+        false
+    }
+
+    pub fn fold_at_cursor(&mut self) -> bool {
+        let row = self.cursor_row;
+        let candidates = self.compute_fold_regions();
+        // Pick the innermost foldable block containing `row`.
+        let best = candidates
+            .into_iter()
+            .filter(|r| row >= r.start_row && row <= r.end_row)
+            .filter(|r| {
+                !self
+                    .folded_regions
+                    .iter()
+                    .any(|f| f.start_row == r.start_row)
+            })
+            .min_by_key(|r| r.end_row - r.start_row);
+        if let Some(region) = best {
+            self.insert_fold(region);
+            return true;
+        }
+        false
+    }
+
+    pub fn unfold_at_cursor(&mut self) -> bool {
+        let row = self.cursor_row;
+        let before = self.folded_regions.len();
+        self.folded_regions
+            .retain(|r| !(row >= r.start_row && row <= r.end_row));
+        self.folded_regions.len() != before
+    }
+
+    pub fn fold_all(&mut self) {
+        let candidates = self.compute_fold_regions();
+        self.folded_regions.clear();
+        for region in candidates {
+            if !self.folded_regions.iter().any(|existing| {
+                region.start_row >= existing.start_row && region.start_row <= existing.end_row
+            }) {
+                self.folded_regions.push(region);
+            }
+        }
+        if self.is_row_hidden(self.cursor_row)
+            && let Some(enclosing) = self
+                .folded_regions
+                .iter()
+                .find(|r| self.cursor_row > r.start_row && self.cursor_row <= r.end_row)
+        {
+            self.cursor_row = enclosing.start_row;
+            self.cursor_col = self.cursor_col.min(char_len(&self.lines[self.cursor_row]));
+        }
+    }
+
+    pub fn unfold_all(&mut self) {
+        self.folded_regions.clear();
+    }
+
+    fn insert_fold(&mut self, region: FoldRegion) {
+        self.folded_regions
+            .retain(|r| !(r.start_row >= region.start_row && r.end_row <= region.end_row));
+        self.folded_regions.push(region);
+        self.folded_regions.sort_by_key(|r| r.start_row);
+        if self.cursor_row > region.start_row && self.cursor_row <= region.end_row {
+            self.cursor_row = region.start_row;
+            self.cursor_col = self.cursor_col.min(char_len(&self.lines[self.cursor_row]));
+            self.selection_anchor = None;
+        }
+    }
+
+    /// Build the visible visual rows starting from `self.scroll_row`, honoring
+    /// both collapsed code folds and optional soft word wrapping at `cols`.
+    pub fn visible_visual_rows(&self, max_rows: usize, cols: usize) -> Vec<VisualRow> {
+        let mut out = Vec::with_capacity(max_rows);
+        let wrap_cols = cols.max(1);
+        let mut logical = self.scroll_row;
+        while logical < self.lines.len() && out.len() < max_rows {
+            if self.is_row_hidden(logical) {
+                logical += 1;
+                continue;
+            }
+            let folded_count = self
+                .fold_end_for_start(logical)
+                .map(|end| end.saturating_sub(logical))
+                .unwrap_or(0);
+            if !self.word_wrap || folded_count > 0 {
+                let vlen =
+                    Self::col_to_visual_with_tab(&self.lines[logical], usize::MAX, self.tab_width);
+                out.push(VisualRow {
+                    logical_row: logical,
+                    vcol_start: 0,
+                    vcol_end: vlen,
+                    is_continuation: false,
+                    folded_count,
+                });
+            } else {
+                let vlen =
+                    Self::col_to_visual_with_tab(&self.lines[logical], usize::MAX, self.tab_width);
+                if vlen == 0 {
+                    out.push(VisualRow {
+                        logical_row: logical,
+                        vcol_start: 0,
+                        vcol_end: 0,
+                        is_continuation: false,
+                        folded_count: 0,
+                    });
+                } else {
+                    let mut start = 0usize;
+                    let mut cont = false;
+                    while start < vlen && out.len() < max_rows {
+                        let end = (start + wrap_cols).min(vlen);
+                        out.push(VisualRow {
+                            logical_row: logical,
+                            vcol_start: start,
+                            vcol_end: end,
+                            is_continuation: cont,
+                            folded_count: 0,
+                        });
+                        start = end;
+                        cont = true;
+                    }
+                }
+            }
+            logical = if folded_count > 0 {
+                logical + folded_count + 1
+            } else {
+                logical + 1
+            };
+        }
+        out
+    }
+
+    /// Map a viewport cell `(vis_row, vis_col)` to a logical buffer `(row, col)`,
+    /// honoring both code folding and soft word wrap.
+    pub fn viewport_cell_to_pos(
+        &self,
+        vis_row: usize,
+        vis_col: usize,
+        text_cols: usize,
+    ) -> (usize, usize) {
+        let rows = self.visible_visual_rows(vis_row + 1, text_cols);
+        let Some(vr) = rows.get(vis_row) else {
+            let last = self.lines.len().saturating_sub(1);
+            return (last, char_len(&self.lines[last]));
+        };
+        let target_vcol = if self.word_wrap {
+            vr.vcol_start + vis_col
+        } else {
+            self.scroll_col + vis_col
+        };
+        (
+            vr.logical_row,
+            self.visual_to_col(vr.logical_row, target_vcol),
+        )
+    }
+
+    /// Map a viewport cell `(vis_row, vis_col)` to an exact character position
+    /// (for hover/Cmd+Click symbols), honoring folding and word wrap.
+    pub fn viewport_cell_to_exact_pos(
+        &self,
+        vis_row: usize,
+        vis_col: usize,
+        text_cols: usize,
+    ) -> Option<(usize, usize)> {
+        let rows = self.visible_visual_rows(vis_row + 1, text_cols);
+        let vr = rows.get(vis_row)?;
+        let target_vcol = if self.word_wrap {
+            vr.vcol_start + vis_col
+        } else {
+            self.scroll_col + vis_col
+        };
+        let col = self.visual_to_exact_col(vr.logical_row, target_vcol)?;
+        Some((vr.logical_row, col))
     }
 
     /// Visual column width of a line with `\t` expanded to `TAB_WIDTH` stops.
@@ -866,13 +1810,18 @@ impl Editor {
 
     /// Convert a 0-based character column in `line` to a 0-based visual column.
     pub fn col_to_visual(line: &str, char_col: usize) -> usize {
+        Self::col_to_visual_with_tab(line, char_col, TAB_WIDTH)
+    }
+
+    pub fn col_to_visual_with_tab(line: &str, char_col: usize, tab_width: usize) -> usize {
+        let tw = tab_width.max(1);
         let mut vcol = 0usize;
         for (idx, ch) in line.chars().enumerate() {
             if idx >= char_col {
                 break;
             }
             if ch == '\t' {
-                vcol += TAB_WIDTH - (vcol % TAB_WIDTH);
+                vcol += tw - (vcol % tw);
             } else {
                 vcol += 1;
             }
@@ -885,13 +1834,10 @@ impl Editor {
         let Some(line) = self.lines.get(row) else {
             return 0;
         };
+        let tw = self.tab_width.max(1);
         let mut vcol = 0usize;
         for (idx, ch) in line.chars().enumerate() {
-            let width = if ch == '\t' {
-                TAB_WIDTH - (vcol % TAB_WIDTH)
-            } else {
-                1
-            };
+            let width = if ch == '\t' { tw - (vcol % tw) } else { 1 };
             if target_vcol < vcol + width {
                 // Snap past the tab if clicking in the second half of its visual span.
                 return if ch == '\t' && target_vcol >= vcol + width.div_ceil(2) {
@@ -909,13 +1855,10 @@ impl Editor {
     /// (returns `None` when past line end or over a tab cell).
     pub fn visual_to_exact_col(&self, row: usize, target_vcol: usize) -> Option<usize> {
         let line = self.lines.get(row)?;
+        let tw = self.tab_width.max(1);
         let mut vcol = 0usize;
         for (idx, ch) in line.chars().enumerate() {
-            let width = if ch == '\t' {
-                TAB_WIDTH - (vcol % TAB_WIDTH)
-            } else {
-                1
-            };
+            let width = if ch == '\t' { tw - (vcol % tw) } else { 1 };
             if target_vcol < vcol + width {
                 return (ch != '\t').then_some(idx);
             }
@@ -926,9 +1869,9 @@ impl Editor {
 
     /// Visual column of `(row, char_col)`.
     pub fn line_col_to_visual(&self, row: usize, char_col: usize) -> usize {
-        self.lines
-            .get(row)
-            .map_or(0, |line| Self::col_to_visual(line, char_col))
+        self.lines.get(row).map_or(0, |line| {
+            Self::col_to_visual_with_tab(line, char_col, self.tab_width)
+        })
     }
 
     /// Visual column of the active cursor.
@@ -944,15 +1887,27 @@ impl Editor {
 
         if self.cursor_row < self.scroll_row {
             self.scroll_row = self.cursor_row;
-        } else if self.cursor_row >= self.scroll_row + rows {
-            self.scroll_row = self.cursor_row + 1 - rows;
+        } else if !self.word_wrap && self.folded_regions.is_empty() {
+            if self.cursor_row >= self.scroll_row + rows {
+                self.scroll_row = self.cursor_row + 1 - rows;
+            }
+        } else {
+            let vis = self.visible_visual_rows(rows, cols);
+            let cursor_in_vis = vis.iter().any(|vr| vr.logical_row == self.cursor_row);
+            if !cursor_in_vis {
+                self.scroll_row = self.cursor_row.saturating_sub(rows / 2);
+            }
         }
 
-        let vis_col = self.cursor_visual_col();
-        if vis_col < self.scroll_col {
-            self.scroll_col = vis_col;
-        } else if vis_col >= self.scroll_col + cols {
-            self.scroll_col = vis_col + 1 - cols;
+        if self.word_wrap {
+            self.scroll_col = 0;
+        } else {
+            let vis_col = self.cursor_visual_col();
+            if vis_col < self.scroll_col {
+                self.scroll_col = vis_col;
+            } else if vis_col >= self.scroll_col + cols {
+                self.scroll_col = vis_col + 1 - cols;
+            }
         }
     }
 
@@ -1277,6 +2232,24 @@ impl Editor {
             }
         }
 
+        // Keep folded regions aligned when lines are inserted or removed.
+        if !self.folded_regions.is_empty() {
+            let new_added_lines = new_end.row - start.row;
+            let delta = new_added_lines as isize - old_removed_lines as isize;
+            let edit_end = end.row;
+            self.folded_regions.retain_mut(|region| {
+                // Drop folds directly intersected by the edit.
+                if start.row <= region.end_row && edit_end >= region.start_row {
+                    return false;
+                }
+                if region.start_row > edit_end {
+                    region.start_row = (region.start_row as isize + delta).max(0) as usize;
+                    region.end_row = (region.end_row as isize + delta).max(0) as usize;
+                }
+                region.end_row > region.start_row
+            });
+        }
+
         new_end
     }
 
@@ -1338,7 +2311,7 @@ impl Editor {
         (self.lines.len().max(1).ilog10() as usize + 1).max(3)
     }
 
-    /// Build the line-number gutter frame for this editor.
+    /// Build the line-number gutter frame for this editor (unwrapped fallback).
     pub fn build_gutter_frame(
         &self,
         gutter: Rect,
@@ -1346,16 +2319,40 @@ impl Editor {
         metrics: CellMetrics,
         theme: &Theme,
     ) -> Frame {
+        self.build_gutter_frame_for_cols(gutter, digits, usize::MAX / 2, metrics, theme)
+    }
+
+    /// Build the line-number gutter frame honoring both code folding and soft
+    /// word wrap at `text_cols`, showing fold markers on collapsed header rows.
+    pub fn build_gutter_frame_for_cols(
+        &self,
+        gutter: Rect,
+        digits: usize,
+        text_cols: usize,
+        metrics: CellMetrics,
+        theme: &Theme,
+    ) -> Frame {
         let rows = (gutter.height / metrics.height).floor().max(1.0) as usize;
-        let total_lines = self.lines.len();
+        let vis_rows = self.visible_visual_rows(rows, text_cols);
         let mut frame_rows = Vec::with_capacity(rows);
 
         for index in 0..rows {
             let mut row = Row::default();
-            let line_index = self.scroll_row + index;
-            if line_index < total_lines {
-                let text = format!("{:>width$}", line_index + 1, width = digits);
-                let color = if line_index == self.cursor_row {
+            if let Some(vr) = vis_rows.get(index)
+                && !vr.is_continuation
+            {
+                let text = if vr.folded_count > 0 {
+                    format!(
+                        "{:>width$}▸",
+                        vr.logical_row + 1,
+                        width = digits.saturating_sub(1)
+                    )
+                } else {
+                    format!("{:>width$}", vr.logical_row + 1, width = digits)
+                };
+                let color = if vr.folded_count > 0 {
+                    theme.accent
+                } else if vr.logical_row == self.cursor_row {
                     theme.foreground
                 } else {
                     theme.sidebar_text_dim
@@ -1377,24 +2374,53 @@ impl Editor {
     /// Beam cursor position relative to the visible viewport, if inside bounds.
     pub fn cursor_in_viewport(&self, rows: usize, cols: usize) -> Option<Cursor> {
         let vis_col = self.cursor_visual_col();
-        if self.cursor_row >= self.scroll_row
-            && self.cursor_row < self.scroll_row + rows
-            && vis_col >= self.scroll_col
-            && vis_col < self.scroll_col + cols
-        {
-            Some(Cursor {
-                row: self.cursor_row - self.scroll_row,
-                col: vis_col - self.scroll_col,
-                shape: CursorShapeKind::Beam,
-            })
-        } else {
-            None
+        if !self.word_wrap && self.folded_regions.is_empty() {
+            if self.cursor_row >= self.scroll_row
+                && self.cursor_row < self.scroll_row + rows
+                && vis_col >= self.scroll_col
+                && vis_col < self.scroll_col + cols
+            {
+                return Some(Cursor {
+                    row: self.cursor_row - self.scroll_row,
+                    col: vis_col - self.scroll_col,
+                    shape: CursorShapeKind::Beam,
+                });
+            }
+            return None;
         }
+        let vis_rows = self.visible_visual_rows(rows, cols);
+        for (row_idx, vr) in vis_rows.iter().enumerate() {
+            if vr.logical_row != self.cursor_row {
+                continue;
+            }
+            if self.word_wrap {
+                let is_last_seg = vis_rows
+                    .get(row_idx + 1)
+                    .is_none_or(|next| next.logical_row != vr.logical_row);
+                if vis_col >= vr.vcol_start
+                    && (vis_col < vr.vcol_end || (is_last_seg && vis_col <= vr.vcol_start + cols))
+                {
+                    let c = (vis_col - vr.vcol_start).min(cols.saturating_sub(1));
+                    return Some(Cursor {
+                        row: row_idx,
+                        col: c,
+                        shape: CursorShapeKind::Beam,
+                    });
+                }
+            } else if vis_col >= self.scroll_col && vis_col < self.scroll_col + cols {
+                return Some(Cursor {
+                    row: row_idx,
+                    col: vis_col - self.scroll_col,
+                    shape: CursorShapeKind::Beam,
+                });
+            }
+        }
+        None
     }
 
     /// Build the syntax-highlighted editor text frame for `text` area,
-    /// visually expanding real `\t` characters to `TAB_WIDTH` column stops so
-    /// `TextPipeline` stays on its aligned cell grid without mutating the buffer.
+    /// visually expanding real `\t` characters to `self.tab_width` column stops,
+    /// honoring collapsed code folds and optional soft word wrap.
     pub fn build_frame(
         &self,
         text_rect: Rect,
@@ -1404,20 +2430,33 @@ impl Editor {
     ) -> Frame {
         let cols = (text_rect.width / metrics.width).floor().max(1.0) as usize;
         let rows = (text_rect.height / metrics.height).floor().max(1.0) as usize;
+        let vis_rows = self.visible_visual_rows(rows, cols);
+        let tw = self.tab_width.max(1);
 
         let mut frame_rows = Vec::with_capacity(rows);
         for index in 0..rows {
             let mut row = Row::default();
-            let line_index = self.scroll_row + index;
-            if let Some(line) = self.lines.get(line_index) {
+            if let Some(vr) = vis_rows.get(index)
+                && let Some(line) = self.lines.get(vr.logical_row)
+            {
                 let spans = self
                     .highlight
-                    .get(line_index)
+                    .get(vr.logical_row)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 let mut span_idx = 0usize;
                 let mut vcol = 0usize;
                 let mut emitted_cols = 0usize;
+                let start_vcol = if self.word_wrap {
+                    vr.vcol_start
+                } else {
+                    self.scroll_col
+                };
+                let max_emit = if self.word_wrap {
+                    (vr.vcol_end.saturating_sub(vr.vcol_start)).min(cols)
+                } else {
+                    cols
+                };
 
                 for (byte_pos, ch) in line.char_indices() {
                     while span_idx < spans.len() && spans[span_idx].range.end <= byte_pos {
@@ -1433,23 +2472,34 @@ impl Editor {
                     };
 
                     if ch == '\t' {
-                        let tab_w = TAB_WIDTH - (vcol % TAB_WIDTH);
+                        let tab_w = tw - (vcol % tw);
                         for _ in 0..tab_w {
-                            if vcol >= self.scroll_col && emitted_cols < cols {
+                            if vcol >= start_vcol && emitted_cols < max_emit {
                                 push_editor_char(&mut row, ' ', color);
                                 emitted_cols += 1;
                             }
                             vcol += 1;
                         }
                     } else {
-                        if vcol >= self.scroll_col && emitted_cols < cols {
+                        if vcol >= start_vcol && emitted_cols < max_emit {
                             push_editor_char(&mut row, ch, color);
                             emitted_cols += 1;
                         }
                         vcol += 1;
                     }
-                    if emitted_cols >= cols {
+                    if emitted_cols >= max_emit {
                         break;
+                    }
+                }
+
+                if vr.folded_count > 0 && emitted_cols < cols {
+                    let badge = format!(" … {} lines", vr.folded_count);
+                    for ch in badge.chars() {
+                        if emitted_cols >= cols {
+                            break;
+                        }
+                        push_editor_char(&mut row, ch, theme.accent);
+                        emitted_cols += 1;
                     }
                 }
             }
@@ -1475,9 +2525,15 @@ impl Editor {
         let fresh = Self::open(&self.path)?;
         self.lines = fresh.lines;
         self.indent_style = fresh.indent_style;
+        self.tab_width = fresh.tab_width;
+        self.encoding = fresh.encoding;
+        self.line_ending = fresh.line_ending;
+        self.editorconfig = fresh.editorconfig;
         self.disk_modified = fresh.disk_modified;
         self.dirty = false;
         self.selection_anchor = None;
+        self.extra_cursors.clear();
+        self.folded_regions.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.undo_bytes = 0;
@@ -1492,6 +2548,79 @@ impl Editor {
         self.last_edit_multiline = true;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
+    }
+
+    /// Toggle comments using either line prefixes (`//`, `#`, `--`) or block
+    /// wrappers (`<!-- -->`, `/* */`).
+    pub fn toggle_comment(&mut self, style: CommentStyle) {
+        match style {
+            CommentStyle::Line(prefix) => self.toggle_line_comment(prefix),
+            CommentStyle::Block(open, close) => self.toggle_block_comment(open, close),
+        }
+    }
+
+    fn toggle_block_comment(&mut self, open: &str, close: &str) {
+        let (first_row, last_row) = match self.selection_range() {
+            Some((start, end)) => {
+                let last = if end.col == 0 && end.row > start.row {
+                    end.row - 1
+                } else {
+                    end.row
+                };
+                (start.row, last)
+            }
+            None => (self.cursor_row, self.cursor_row),
+        };
+        let open_sp = format!("{open} ");
+        let close_sp = format!(" {close}");
+        let all_wrapped = (first_row..=last_row)
+            .filter(|&r| !self.lines[r].trim().is_empty())
+            .all(|r| {
+                let t = self.lines[r].trim();
+                t.starts_with(open) && t.ends_with(close) && t.len() >= open.len() + close.len()
+            });
+
+        let mut replacement = String::new();
+        for (offset, row) in (first_row..=last_row).enumerate() {
+            if offset > 0 {
+                replacement.push('\n');
+            }
+            let line = &self.lines[row];
+            let indent = line.len() - line.trim_start().len();
+            if line.trim().is_empty() {
+                replacement.push_str(line);
+                continue;
+            }
+            if all_wrapped {
+                let rest = line[indent..].trim_end();
+                let inner = rest
+                    .strip_prefix(&open_sp)
+                    .or_else(|| rest.strip_prefix(open))
+                    .unwrap_or(rest);
+                let inner = inner
+                    .strip_suffix(&close_sp)
+                    .or_else(|| inner.strip_suffix(close))
+                    .unwrap_or(inner);
+                replacement.push_str(&line[..indent]);
+                replacement.push_str(inner);
+            } else {
+                replacement.push_str(&line[..indent]);
+                replacement.push_str(&open_sp);
+                replacement.push_str(&line[indent..]);
+                replacement.push_str(&close_sp);
+            }
+        }
+        let range_start = Pos::new(first_row, 0);
+        let range_end = Pos::new(last_row, char_len(&self.lines[last_row]));
+        let after_cursor = Pos::new(self.cursor_row, self.cursor_col);
+        self.record_edit_with_selection(
+            range_start,
+            range_end,
+            &replacement,
+            EditKind::Other,
+            after_cursor,
+            None,
+        );
     }
 
     /// Toggle a line-comment prefix (e.g. `"//"`, `"#"`, `"--"`) on the current
@@ -1653,6 +2782,10 @@ impl Editor {
     /// Insert a single typed character with smart auto-closing pairs (`()[]{}"'\``)
     /// and closing-delimiter skip-over.
     pub fn insert_char_smart(&mut self, ch: char) {
+        if self.has_extra_cursors() {
+            self.insert_char(ch);
+            return;
+        }
         if self.selection_range().is_none() {
             let line = self
                 .lines
@@ -1697,6 +2830,10 @@ impl Editor {
     /// Backspace that also removes the matching closing delimiter when deleting
     /// an empty pair like `(|)`, `[|]`, `{|}`, `"|"`.
     pub fn backspace_smart(&mut self) {
+        if self.has_extra_cursors() {
+            self.backspace();
+            return;
+        }
         if self.selection_range().is_none()
             && self.cursor_col > 0
             && let Some(line) = self.lines.get(self.cursor_row)
@@ -1779,8 +2916,9 @@ impl Editor {
         None
     }
 
-    /// Push selection highlight, indent guides, matching-bracket highlights, and
-    /// subtle active-line quads for the visible editor viewport.
+    /// Push selection highlight (primary + multicursors), secondary cursor beams,
+    /// indent guides, matching-bracket highlights, and active-line quads for the
+    /// visible editor viewport (honoring folding and soft word wrap).
     pub fn push_overlay_quads(
         &self,
         content: Rect,
@@ -1792,42 +2930,47 @@ impl Editor {
     ) {
         let visible_rows = frame.rows.len();
         let visible_cols = frame.cols;
-        if self.cursor_row >= self.scroll_row && self.cursor_row < self.scroll_row + visible_rows {
-            let y = content.y + (self.cursor_row - self.scroll_row) as f32 * metrics.height;
-            quads.push(Quad::new(
-                row_band.x,
-                y,
-                row_band.width,
-                metrics.height,
-                to_linear(theme.sidebar_hover, 0.35),
-            ));
+        let vis_rows = self.visible_visual_rows(visible_rows, visible_cols);
+        let tw = self.tab_width.max(1);
+
+        // Active line highlight band (including wrapped continuations).
+        for (row_index, vr) in vis_rows.iter().enumerate() {
+            if vr.logical_row == self.cursor_row {
+                let y = content.y + row_index as f32 * metrics.height;
+                quads.push(Quad::new(
+                    row_band.x,
+                    y,
+                    row_band.width,
+                    metrics.height,
+                    to_linear(theme.sidebar_hover, 0.35),
+                ));
+            }
         }
 
-        // Subtle 1px indent guides every TAB_WIDTH visual columns of leading whitespace.
+        // Subtle 1px indent guides every indent unit of leading whitespace.
+        let guide_step = self.indent_style.width(tw);
         let guide_color = to_linear(theme.border, 0.42);
-        for row_index in 0..visible_rows {
-            let line_index = self.scroll_row + row_index;
-            let Some(line) = self.lines.get(line_index) else {
-                break;
-            };
-            let mut leading = 0usize;
-            for b in line.bytes() {
-                if b == b' ' {
-                    leading += 1;
-                } else if b == b'\t' {
-                    leading += TAB_WIDTH - (leading % TAB_WIDTH);
-                } else {
-                    break;
-                }
+        for (row_index, vr) in vis_rows.iter().enumerate() {
+            if vr.is_continuation {
+                continue;
             }
-            let mut col = TAB_WIDTH;
+            let Some(line) = self.lines.get(vr.logical_row) else {
+                continue;
+            };
+            let leading = leading_visual_indent(line, tw);
+            let mut col = guide_step;
+            let start_vcol = if self.word_wrap {
+                vr.vcol_start
+            } else {
+                self.scroll_col
+            };
             while col < leading {
-                if col >= self.scroll_col && col < self.scroll_col + visible_cols {
-                    let gx = content.x + (col - self.scroll_col) as f32 * metrics.width;
+                if col >= start_vcol && col < start_vcol + visible_cols {
+                    let gx = content.x + (col - start_vcol) as f32 * metrics.width;
                     let gy = content.y + row_index as f32 * metrics.height;
                     quads.push(Quad::new(gx, gy, 1.0, metrics.height, guide_color));
                 }
-                col += TAB_WIDTH;
+                col += guide_step;
             }
         }
 
@@ -1837,70 +2980,135 @@ impl Editor {
             let bracket_bar = to_linear(theme.accent, 0.85);
             for pos in [a, b] {
                 let vis_col = self.line_col_to_visual(pos.row, pos.col);
-                if pos.row >= self.scroll_row
-                    && pos.row < self.scroll_row + visible_rows
-                    && vis_col >= self.scroll_col
-                    && vis_col < self.scroll_col + visible_cols
-                {
-                    let bx = content.x + (vis_col - self.scroll_col) as f32 * metrics.width;
-                    let by = content.y + (pos.row - self.scroll_row) as f32 * metrics.height;
-                    quads.push(Quad::rounded(
-                        bx,
-                        by,
-                        metrics.width,
-                        metrics.height,
-                        2.0,
-                        bracket_bg,
-                    ));
-                    quads.push(Quad::new(
-                        bx,
-                        by + metrics.height - 2.0,
-                        metrics.width,
-                        2.0,
-                        bracket_bar,
-                    ));
+                for (row_index, vr) in vis_rows.iter().enumerate() {
+                    if vr.logical_row != pos.row {
+                        continue;
+                    }
+                    let start_vcol = if self.word_wrap {
+                        vr.vcol_start
+                    } else {
+                        self.scroll_col
+                    };
+                    let seg_end = if self.word_wrap {
+                        vr.vcol_end
+                    } else {
+                        start_vcol + visible_cols
+                    };
+                    if vis_col >= start_vcol && vis_col < seg_end.min(start_vcol + visible_cols) {
+                        let bx = content.x + (vis_col - start_vcol) as f32 * metrics.width;
+                        let by = content.y + row_index as f32 * metrics.height;
+                        quads.push(Quad::rounded(
+                            bx,
+                            by,
+                            metrics.width,
+                            metrics.height,
+                            2.0,
+                            bracket_bg,
+                        ));
+                        quads.push(Quad::new(
+                            bx,
+                            by + metrics.height - 2.0,
+                            metrics.width,
+                            2.0,
+                            bracket_bar,
+                        ));
+                    }
                 }
             }
         }
 
-        let Some((start, end)) = self.selection_range() else {
-            return;
-        };
+        // Selection ranges (primary + any multicursor selections).
         let selection_color = to_linear(theme.selection, 1.0);
-        for row_index in 0..visible_rows {
-            let line_index = self.scroll_row + row_index;
-            if line_index < start.row || line_index > end.row {
-                continue;
+        let mut selections = Vec::new();
+        if let Some(range) = self.selection_range() {
+            selections.push(range);
+        }
+        for ec in &self.extra_cursors {
+            if let Some(range) = ec.selection_range() {
+                selections.push(range);
             }
-            let line_vis_len = self
-                .lines
-                .get(line_index)
-                .map_or(0, |line| Self::line_visual_len(line));
-            let sel_start = if line_index == start.row {
-                self.line_col_to_visual(line_index, start.col)
-            } else {
-                0
-            };
-            let sel_end = if line_index == end.row {
-                self.line_col_to_visual(line_index, end.col)
-            } else {
-                line_vis_len + 1
-            };
-            if sel_end <= self.scroll_col {
-                continue;
+        }
+        for (start, end) in selections {
+            for (row_index, vr) in vis_rows.iter().enumerate() {
+                let line_index = vr.logical_row;
+                if line_index < start.row || line_index > end.row {
+                    continue;
+                }
+                let line_vis_len = self
+                    .lines
+                    .get(line_index)
+                    .map_or(0, |line| Self::col_to_visual_with_tab(line, usize::MAX, tw));
+                let sel_start = if line_index == start.row {
+                    self.line_col_to_visual(line_index, start.col)
+                } else {
+                    0
+                };
+                let sel_end = if line_index == end.row {
+                    self.line_col_to_visual(line_index, end.col)
+                } else {
+                    line_vis_len + 1
+                };
+                let start_vcol = if self.word_wrap {
+                    vr.vcol_start
+                } else {
+                    self.scroll_col
+                };
+                let seg_end_vcol = if self.word_wrap {
+                    vr.vcol_end.max(vr.vcol_start + 1)
+                } else {
+                    start_vcol + visible_cols
+                };
+                if sel_end <= start_vcol || sel_start >= seg_end_vcol {
+                    continue;
+                }
+                let vis_start = sel_start.saturating_sub(start_vcol);
+                let vis_end = sel_end
+                    .min(seg_end_vcol)
+                    .saturating_sub(start_vcol)
+                    .min(visible_cols);
+                if vis_end <= vis_start {
+                    continue;
+                }
+                quads.push(Quad::new(
+                    content.x + vis_start as f32 * metrics.width,
+                    content.y + row_index as f32 * metrics.height,
+                    (vis_end - vis_start) as f32 * metrics.width,
+                    metrics.height,
+                    selection_color,
+                ));
             }
-            let vis_start = sel_start.saturating_sub(self.scroll_col);
-            let vis_end = sel_end.saturating_sub(self.scroll_col).min(visible_cols);
-            if vis_end <= vis_start {
-                continue;
+        }
+
+        // Secondary multicursor beams.
+        if !self.extra_cursors.is_empty() {
+            let beam_color = to_linear(theme.cursor, 0.92);
+            for ec in &self.extra_cursors {
+                let vis_col = self.line_col_to_visual(ec.pos.row, ec.pos.col);
+                for (row_index, vr) in vis_rows.iter().enumerate() {
+                    if vr.logical_row != ec.pos.row {
+                        continue;
+                    }
+                    let start_vcol = if self.word_wrap {
+                        vr.vcol_start
+                    } else {
+                        self.scroll_col
+                    };
+                    let seg_end = if self.word_wrap {
+                        vr.vcol_end
+                    } else {
+                        start_vcol + visible_cols
+                    };
+                    if vis_col >= start_vcol
+                        && vis_col <= seg_end
+                        && vis_col < start_vcol + visible_cols
+                    {
+                        let cx = content.x + (vis_col - start_vcol) as f32 * metrics.width;
+                        let cy = content.y + row_index as f32 * metrics.height;
+                        quads.push(Quad::new(cx, cy, 2.0, metrics.height, beam_color));
+                        break;
+                    }
+                }
             }
-            quads.push(Quad::new(
-                content.x + vis_start as f32 * metrics.width,
-                content.y + row_index as f32 * metrics.height,
-                (vis_end - vis_start) as f32 * metrics.width,
-                metrics.height,
-                selection_color,
-            ));
         }
     }
 
@@ -1918,46 +3126,77 @@ impl Editor {
     ) {
         let visible_rows = frame.rows.len();
         let visible_cols = frame.cols;
+        let vis_rows = self.visible_visual_rows(visible_rows, visible_cols);
         let other_bg = to_linear(theme.ansi[3], 0.24);
         let active_bg = to_linear(theme.ansi[3], 0.52);
         let active_bar = to_linear(theme.accent, 0.95);
         for (idx, m) in matches.iter().enumerate() {
-            if m.row < self.scroll_row || m.row >= self.scroll_row + visible_rows {
-                continue;
-            }
-            let start_vcol = self.line_col_to_visual(m.row, m.col_start);
-            let end_vcol = self.line_col_to_visual(m.row, m.col_end);
-            if end_vcol <= self.scroll_col {
-                continue;
-            }
-            let vis_start = start_vcol.saturating_sub(self.scroll_col);
-            let vis_end = end_vcol.saturating_sub(self.scroll_col).min(visible_cols);
-            if vis_end <= vis_start {
-                continue;
-            }
-            let mx = content.x + vis_start as f32 * metrics.width;
-            let my = content.y + (m.row - self.scroll_row) as f32 * metrics.height;
-            let mw = (vis_end - vis_start) as f32 * metrics.width;
-            let is_current = idx == current_index;
-            quads.push(Quad::rounded(
-                mx,
-                my,
-                mw,
-                metrics.height,
-                2.0,
-                if is_current { active_bg } else { other_bg },
-            ));
-            if is_current {
-                quads.push(Quad::new(
+            let start_vcol_m = self.line_col_to_visual(m.row, m.col_start);
+            let end_vcol_m = self.line_col_to_visual(m.row, m.col_end);
+            for (row_index, vr) in vis_rows.iter().enumerate() {
+                if vr.logical_row != m.row {
+                    continue;
+                }
+                let seg_start = if self.word_wrap {
+                    vr.vcol_start
+                } else {
+                    self.scroll_col
+                };
+                let seg_end = if self.word_wrap {
+                    vr.vcol_end
+                } else {
+                    seg_start + visible_cols
+                };
+                if end_vcol_m <= seg_start || start_vcol_m >= seg_end {
+                    continue;
+                }
+                let vis_start = start_vcol_m.saturating_sub(seg_start);
+                let vis_end = end_vcol_m
+                    .min(seg_end)
+                    .saturating_sub(seg_start)
+                    .min(visible_cols);
+                if vis_end <= vis_start {
+                    continue;
+                }
+                let mx = content.x + vis_start as f32 * metrics.width;
+                let my = content.y + row_index as f32 * metrics.height;
+                let mw = (vis_end - vis_start) as f32 * metrics.width;
+                let is_current = idx == current_index;
+                quads.push(Quad::rounded(
                     mx,
-                    my + metrics.height - 2.0,
+                    my,
                     mw,
+                    metrics.height,
                     2.0,
-                    active_bar,
+                    if is_current { active_bg } else { other_bg },
                 ));
+                if is_current {
+                    quads.push(Quad::new(
+                        mx,
+                        my + metrics.height - 2.0,
+                        mw,
+                        2.0,
+                        active_bar,
+                    ));
+                }
             }
         }
     }
+}
+
+fn leading_visual_indent(line: &str, tab_width: usize) -> usize {
+    let tw = tab_width.max(1);
+    let mut leading = 0usize;
+    for b in line.bytes() {
+        if b == b' ' {
+            leading += 1;
+        } else if b == b'\t' {
+            leading += tw - (leading % tw);
+        } else {
+            break;
+        }
+    }
+    leading
 }
 
 fn push_editor_char(row: &mut Row, ch: char, color: crate::term::color::Rgb) {

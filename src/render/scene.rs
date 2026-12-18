@@ -1,7 +1,23 @@
+use std::sync::Arc;
+
 use crate::layout::Rect;
 use crate::render::quads::Quad;
 use crate::term::color::Rgb;
 use crate::term::frame::Frame;
+
+/// A textured RGBA8 image quad drawn by `ImageRenderer` between base quads and
+/// overlay/modal quads.
+#[derive(Clone)]
+pub struct ImageLayer {
+    pub id: u64,
+    pub revision: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+    pub dst: Rect,
+    pub clip: Rect,
+    pub uv: [f32; 4],
+}
 
 /// Inline completion text drawn at a cell position.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,4 +68,7 @@ pub struct Scene<'a> {
     pub panes: Vec<PaneLayer<'a>>,
     pub labels: Vec<Label>,
     pub quads: Vec<Quad>,
+    pub images: Vec<ImageLayer>,
+    /// Quads rendered on top of `images` (e.g. floating modals, popovers, dropdowns).
+    pub overlay_quads: Vec<Quad>,
 }

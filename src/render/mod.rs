@@ -1,4 +1,5 @@
 mod font_cache;
+pub mod images;
 pub mod quads;
 pub mod scene;
 pub mod text;
@@ -113,6 +114,7 @@ pub struct Renderer {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     quads: quads::QuadRenderer,
+    images: images::ImageRenderer,
     text: text::TextPipeline,
     window: Arc<Window>,
     scale_factor: f64,
@@ -236,6 +238,12 @@ impl Renderer {
             format,
             [width as f32, height as f32],
         );
+        let images = images::ImageRenderer::new(
+            gpu.device.as_ref(),
+            gpu.queue.as_ref(),
+            format,
+            [width as f32, height as f32],
+        );
 
         let preloaded_fonts = font_worker.and_then(|worker| match worker.join() {
             Ok(fonts) => Some(fonts),
@@ -268,6 +276,7 @@ impl Renderer {
             surface,
             config: surface_config,
             quads,
+            images,
             text,
             window,
             scale_factor,
@@ -319,6 +328,7 @@ impl Renderer {
     pub fn release_idle_caches(&mut self) {
         self.text.release_idle_caches();
         self.quads.shrink_to_base(self.gpu.device.as_ref());
+        self.images.clear_cache();
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -333,6 +343,8 @@ impl Renderer {
         self.surface
             .configure(self.gpu.device.as_ref(), &self.config);
         self.quads
+            .set_screen(self.gpu.queue.as_ref(), width as f32, height as f32);
+        self.images
             .set_screen(self.gpu.queue.as_ref(), width as f32, height as f32);
     }
 
@@ -398,8 +410,18 @@ impl Renderer {
         for quad in &scene.quads {
             self.quads.push(*quad);
         }
+        let base_quads_end = self.quads.queued_len();
+        for quad in &scene.overlay_quads {
+            self.quads.push(*quad);
+        }
+        let total_quads = self.quads.queued_len();
         self.quads
             .prepare(self.gpu.device.as_ref(), self.gpu.queue.as_ref());
+        self.images.prepare(
+            self.gpu.device.as_ref(),
+            self.gpu.queue.as_ref(),
+            &scene.images,
+        );
 
         let view = frame_texture
             .texture
@@ -435,7 +457,10 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            self.quads.render(&mut pass);
+            self.quads.render_range(&mut pass, 0..base_quads_end);
+            self.images.render(&mut pass, width, height);
+            self.quads
+                .render_range(&mut pass, base_quads_end..total_quads);
             self.text.render(&mut pass);
         }
 

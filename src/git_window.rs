@@ -2597,6 +2597,8 @@ impl GitWindow {
                 panes: Vec::new(),
                 labels,
                 quads,
+                images: Vec::new(),
+                overlay_quads: Vec::new(),
             };
             if let Err(error) = self.renderer.render(&scene, theme) {
                 log::error!("git dialog render failed: {error:#}");
@@ -2645,6 +2647,8 @@ impl GitWindow {
             panes: scene_panes,
             labels,
             quads,
+            images: Vec::new(),
+            overlay_quads: Vec::new(),
         };
         if let Err(error) = self.renderer.render(&scene, theme) {
             log::error!("git window render failed: {error:#}");

@@ -285,6 +285,8 @@ fn renders_glyphs_offscreen() {
             bold: true,
         }],
         quads: vec![],
+        images: vec![],
+        overlay_quads: vec![],
     };
 
     let texture = render_pipeline(
@@ -357,6 +359,8 @@ fn reshapes_clean_rows_after_skipping_a_frame() {
         }],
         labels: vec![],
         quads: vec![],
+        images: vec![],
+        overlay_quads: vec![],
     };
     let first_glyph = |pipeline: &TextPipeline| {
         pipeline.pane_buffers[&1].rows[0]
@@ -406,6 +410,8 @@ fn renders_color_emoji_with_fallback() {
         }],
         labels: vec![],
         quads: vec![],
+        images: vec![],
+        overlay_quads: vec![],
     };
     let width = 140;
     let height = 60;
@@ -458,6 +464,8 @@ fn shared_text_atlas_survives_alternating_window_renders() {
         }],
         labels: vec![],
         quads: vec![],
+        images: vec![],
+        overlay_quads: vec![],
     };
     let second_scene = Scene {
         panes: vec![PaneLayer {
@@ -473,6 +481,8 @@ fn shared_text_atlas_survives_alternating_window_renders() {
         }],
         labels: vec![],
         quads: vec![],
+        images: vec![],
+        overlay_quads: vec![],
     };
 
     let first_texture = render_pipeline(
@@ -568,6 +578,8 @@ fn release_idle_caches_drops_buffers_and_rebuilds_cleanly() {
             bold: false,
         }],
         quads: Vec::new(),
+        images: Vec::new(),
+        overlay_quads: Vec::new(),
     };
     let target = Target {
         width: 200,
@@ -625,6 +637,8 @@ fn plain_ascii_row_keeps_single_buffer_fast_path() {
         }],
         labels: Vec::new(),
         quads: Vec::new(),
+        images: Vec::new(),
+        overlay_quads: Vec::new(),
     };
     pipeline.update_viewport(&queue, width as u32, height as u32);
     pipeline.prepare(&device, &queue, &scene, &theme);
@@ -677,6 +691,8 @@ fn custom_prompt_icons_keep_typed_text_and_right_prompt_locked_to_grid() {
         }],
         labels: Vec::new(),
         quads: Vec::new(),
+        images: Vec::new(),
+        overlay_quads: Vec::new(),
     };
     let texture = render_pipeline(
         &mut pipeline,
@@ -791,6 +807,8 @@ fn wide_chars_and_emoji_keep_following_cells_at_exact_columns() {
         }],
         labels: Vec::new(),
         quads: Vec::new(),
+        images: Vec::new(),
+        overlay_quads: Vec::new(),
     };
     pipeline.update_viewport(&queue, pane_w as u32, pane_h as u32);
     pipeline.prepare(&device, &queue, &scene, &theme);

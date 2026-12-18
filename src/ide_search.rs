@@ -4,8 +4,28 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use regex::RegexBuilder;
+
 use crate::git;
+use crate::ide::editorconfig::glob_match;
 use crate::process;
+
+/// Search options shared by in-file Find/Replace and Project Search/Replace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    /// Optional comma-separated include/exclude globs (e.g. `"*.rs, !tests/*"`).
+    pub file_filter: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectReplaceReport {
+    pub files_changed: usize,
+    pub replacements: usize,
+    pub modified_paths: Vec<PathBuf>,
+}
 
 const MAX_INDEXED_FILES: usize = 20_000;
 const MAX_WALK_DEPTH: usize = 32;
@@ -263,49 +283,196 @@ pub fn find_in_lines(lines: &[String], query: &str, case_sensitive: bool) -> Vec
     matches
 }
 
+/// Find all non-overlapping occurrences of `query` in `lines` with full
+/// [`SearchOptions`] (case sensitivity, whole-word boundaries, regex).
+/// Returns `Err(message)` when `opts.regex` is enabled and `query` is invalid.
+pub fn find_in_lines_opts(
+    lines: &[String],
+    query: &str,
+    opts: &SearchOptions,
+) -> Result<Vec<FileMatch>, String> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !opts.regex && !opts.whole_word {
+        return Ok(find_in_lines(lines, query, opts.case_sensitive));
+    }
+    let re = build_search_regex(query, opts)?;
+    let mut matches = Vec::new();
+    for (row, line) in lines.iter().enumerate() {
+        for m in re.find_iter(line) {
+            if m.start() == m.end() {
+                continue;
+            }
+            let col_start = line[..m.start()].chars().count();
+            let col_end = col_start + line[m.start()..m.end()].chars().count();
+            matches.push(FileMatch {
+                row,
+                col_start,
+                col_end,
+            });
+            if matches.len() >= 2_000 {
+                return Ok(matches);
+            }
+        }
+    }
+    Ok(matches)
+}
+
+/// Find occurrences in a single line using full [`SearchOptions`].
+#[cfg(test)]
+pub fn find_in_line_opts(
+    line: &str,
+    query: &str,
+    opts: &SearchOptions,
+) -> Result<Vec<(usize, usize)>, String> {
+    if query.is_empty() || line.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !opts.regex && !opts.whole_word {
+        return Ok(find_in_line(line, query, opts.case_sensitive));
+    }
+    let re = build_search_regex(query, opts)?;
+    let mut out = Vec::new();
+    for m in re.find_iter(line) {
+        if m.start() == m.end() {
+            continue;
+        }
+        let col_start = line[..m.start()].chars().count();
+        let col_end = col_start + line[m.start()..m.end()].chars().count();
+        out.push((col_start, col_end));
+    }
+    Ok(out)
+}
+
+pub fn build_search_regex(query: &str, opts: &SearchOptions) -> Result<regex::Regex, String> {
+    let body = if opts.regex {
+        query.to_owned()
+    } else {
+        regex::escape(query)
+    };
+    let pattern = if opts.whole_word {
+        format!(r"\b(?:{body})\b")
+    } else {
+        body
+    };
+    RegexBuilder::new(&pattern)
+        .case_insensitive(!opts.case_sensitive)
+        .build()
+        .map_err(|err| format!("Invalid regex: {err}"))
+}
+
+/// Split comma-separated file filter into `(includes, excludes)`.
+pub fn parse_file_globs(filter: &str) -> (Vec<String>, Vec<String>) {
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    for raw in filter.split([',', ';']) {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if let Some(neg) = pat.strip_prefix('!') {
+            let neg = neg.trim();
+            if !neg.is_empty() {
+                excludes.push(neg.to_owned());
+            }
+        } else {
+            includes.push(pat.to_owned());
+        }
+    }
+    (includes, excludes)
+}
+
+pub fn path_matches_globs(rel_path: &str, includes: &[String], excludes: &[String]) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let filename = norm.rsplit('/').next().unwrap_or(&norm);
+    for ex in excludes {
+        if glob_match(ex, &norm) || glob_match(ex, filename) {
+            return false;
+        }
+    }
+    if includes.is_empty() {
+        return true;
+    }
+    includes
+        .iter()
+        .any(|inc| glob_match(inc, &norm) || glob_match(inc, filename))
+}
+
 /// Search across workspace files for `query` (fixed-string search).
 /// Uses `rg`, falling back to `git grep`, falling back to a bounded pure-Rust scan.
+#[cfg(test)]
 pub fn search_project(
     root: &Path,
     query: &str,
     case_sensitive: bool,
     limit: usize,
 ) -> Result<Vec<ProjectMatch>, String> {
+    let opts = SearchOptions {
+        case_sensitive,
+        ..SearchOptions::default()
+    };
+    search_project_opts(root, query, &opts, limit)
+}
+
+/// Search across workspace files with full [`SearchOptions`] (case sensitivity,
+/// whole word, regex, and include/exclude file globs).
+pub fn search_project_opts(
+    root: &Path,
+    query: &str,
+    opts: &SearchOptions,
+    limit: usize,
+) -> Result<Vec<ProjectMatch>, String> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(matches) = search_with_rg(root, query, case_sensitive, limit) {
+    // Validate regex upfront so UI gets an immediate clear error message.
+    if opts.regex {
+        let _ = build_search_regex(query, opts)?;
+    }
+    if let Some(matches) = search_with_rg_opts(root, query, opts, limit) {
         return Ok(matches);
     }
-    if let Some(matches) = search_with_git_grep(root, query, case_sensitive, limit) {
+    if let Some(matches) = search_with_git_grep_opts(root, query, opts, limit) {
         return Ok(matches);
     }
-    Ok(search_fallback(root, query, case_sensitive, limit))
+    search_fallback_opts(root, query, opts, limit)
 }
 
-fn search_with_rg(
+fn search_with_rg_opts(
     root: &Path,
     query: &str,
-    case_sensitive: bool,
+    opts: &SearchOptions,
     limit: usize,
 ) -> Option<Vec<ProjectMatch>> {
     let mut cmd = process::command("rg");
     cmd.current_dir(root).args([
         "--vimgrep",
         "--no-heading",
-        "--fixed-strings",
         "--max-count",
         "30",
         "--max-filesize",
         "512K",
     ]);
-    if !case_sensitive {
+    if !opts.regex {
+        cmd.arg("--fixed-strings");
+    }
+    if opts.whole_word {
+        cmd.arg("--word-regexp");
+    }
+    if !opts.case_sensitive {
         cmd.arg("--ignore-case");
+    }
+    let (includes, excludes) = parse_file_globs(&opts.file_filter);
+    for inc in &includes {
+        cmd.arg("--glob").arg(inc);
+    }
+    for ex in &excludes {
+        cmd.arg("--glob").arg(format!("!{ex}"));
     }
     cmd.arg("--").arg(query).arg(".");
     let output = cmd.output().ok()?;
-    // rg returns 0 on matches, 1 on no matches, 2 on error.
     if !output.status.success() && output.status.code() != Some(1) {
         return None;
     }
@@ -316,17 +483,25 @@ fn search_with_rg(
     ))
 }
 
-fn search_with_git_grep(
+fn search_with_git_grep_opts(
     root: &Path,
     query: &str,
-    case_sensitive: bool,
+    opts: &SearchOptions,
     limit: usize,
 ) -> Option<Vec<ProjectMatch>> {
     let mut cmd = process::git_command();
     cmd.arg("-C")
         .arg(root)
-        .args(["grep", "-n", "--column", "-I", "-F"]);
-    if !case_sensitive {
+        .args(["grep", "-n", "--column", "-I"]);
+    if opts.regex {
+        cmd.arg("-E");
+    } else {
+        cmd.arg("-F");
+    }
+    if opts.whole_word {
+        cmd.arg("-w");
+    }
+    if !opts.case_sensitive {
         cmd.arg("-i");
     }
     cmd.arg("-e").arg(query);
@@ -334,11 +509,153 @@ fn search_with_git_grep(
     if !output.status.success() && output.status.code() != Some(1) {
         return None;
     }
-    Some(parse_vimgrep_output(
-        root,
-        &String::from_utf8_lossy(&output.stdout),
-        limit,
-    ))
+    let (includes, excludes) = parse_file_globs(&opts.file_filter);
+    let raw = parse_vimgrep_output(root, &String::from_utf8_lossy(&output.stdout), limit * 4);
+    if includes.is_empty() && excludes.is_empty() {
+        return Some(raw.into_iter().take(limit).collect());
+    }
+    Some(
+        raw.into_iter()
+            .filter(|m| path_matches_globs(&m.rel_path, &includes, &excludes))
+            .take(limit)
+            .collect(),
+    )
+}
+
+fn search_fallback_opts(
+    root: &Path,
+    query: &str,
+    opts: &SearchOptions,
+    limit: usize,
+) -> Result<Vec<ProjectMatch>, String> {
+    let files = index_workspace_files(root);
+    let (includes, excludes) = parse_file_globs(&opts.file_filter);
+    let re = if opts.regex || opts.whole_word {
+        Some(build_search_regex(query, opts)?)
+    } else {
+        None
+    };
+    let needle = if opts.case_sensitive {
+        query.to_owned()
+    } else {
+        query.to_lowercase()
+    };
+    let mut results = Vec::new();
+    for rel in files {
+        if results.len() >= limit {
+            break;
+        }
+        if !path_matches_globs(&rel, &includes, &excludes) {
+            continue;
+        }
+        let full = root.join(&rel);
+        let Ok(meta) = fs::metadata(&full) else {
+            continue;
+        };
+        if meta.len() > MAX_GREP_FILE_BYTES {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&full) else {
+            continue;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            let found_byte = if let Some(ref regex) = re {
+                regex.find(line).map(|m| m.start())
+            } else if opts.case_sensitive {
+                line.find(&needle)
+            } else {
+                line.to_lowercase().find(&needle)
+            };
+            if let Some(byte_pos) = found_byte {
+                let col = line
+                    .get(..byte_pos)
+                    .map(|prefix| prefix.chars().count() + 1)
+                    .unwrap_or(1);
+                let preview: String = line.trim().chars().take(120).collect();
+                results.push(ProjectMatch {
+                    path: full.clone(),
+                    rel_path: rel.clone(),
+                    line: idx + 1,
+                    col,
+                    preview,
+                });
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// Replace all occurrences matching `(query, opts)` with `replacement` across
+/// workspace files (respecting file globs, skipping binary & oversized files,
+/// and preserving CRLF/LF line endings).
+pub fn replace_in_project(
+    root: &Path,
+    query: &str,
+    replacement: &str,
+    opts: &SearchOptions,
+) -> Result<ProjectReplaceReport, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(ProjectReplaceReport {
+            files_changed: 0,
+            replacements: 0,
+            modified_paths: Vec::new(),
+        });
+    }
+    let re = build_search_regex(query, opts)?;
+    let matches = search_project_opts(root, query, opts, 5_000)?;
+    let mut unique_paths: Vec<PathBuf> = Vec::new();
+    for m in matches {
+        if !unique_paths.contains(&m.path) {
+            unique_paths.push(m.path);
+        }
+    }
+
+    let mut files_changed = 0usize;
+    let mut replacements = 0usize;
+    let mut modified_paths = Vec::new();
+
+    for path in unique_paths {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > MAX_GREP_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let count = re.find_iter(&text).count();
+        if count == 0 {
+            continue;
+        }
+        let replaced = if opts.regex {
+            re.replace_all(&text, replacement).into_owned()
+        } else {
+            re.replace_all(&text, regex::NoExpand(replacement))
+                .into_owned()
+        };
+        if replaced != text && fs::write(&path, replaced).is_ok() {
+            files_changed += 1;
+            replacements += count;
+            modified_paths.push(path);
+        }
+    }
+
+    Ok(ProjectReplaceReport {
+        files_changed,
+        replacements,
+        modified_paths,
+    })
 }
 
 pub fn parse_vimgrep_output(root: &Path, stdout: &str, limit: usize) -> Vec<ProjectMatch> {
@@ -381,75 +698,59 @@ pub fn parse_vimgrep_output(root: &Path, stdout: &str, limit: usize) -> Vec<Proj
     results
 }
 
-fn search_fallback(
-    root: &Path,
-    query: &str,
-    case_sensitive: bool,
-    limit: usize,
-) -> Vec<ProjectMatch> {
-    let files = index_workspace_files(root);
-    let needle = if case_sensitive {
-        query.to_owned()
-    } else {
-        query.to_lowercase()
-    };
-    let mut results = Vec::new();
-    for rel in files {
-        if results.len() >= limit {
-            break;
-        }
-        let full = root.join(&rel);
-        let Ok(meta) = fs::metadata(&full) else {
-            continue;
-        };
-        if meta.len() > MAX_GREP_FILE_BYTES {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&full) else {
-            continue;
-        };
-        for (idx, line) in text.lines().enumerate() {
-            let found = if case_sensitive {
-                line.find(&needle)
-            } else {
-                line.to_lowercase().find(&needle)
-            };
-            if let Some(byte_pos) = found {
-                let col = line
-                    .get(..byte_pos)
-                    .map(|prefix| prefix.chars().count() + 1)
-                    .unwrap_or(1);
-                let preview: String = line.trim().chars().take(120).collect();
-                results.push(ProjectMatch {
-                    path: full.clone(),
-                    rel_path: rel.clone(),
-                    line: idx + 1,
-                    col,
-                    preview,
-                });
-                if results.len() >= limit {
-                    break;
-                }
-            }
-        }
-    }
-    results
+/// Line or block comment syntax for comment toggling (`Cmd/Ctrl+/`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentStyle {
+    Line(&'static str),
+    Block(&'static str, &'static str),
 }
 
-/// Comment prefix for line-comment toggling (`Cmd/Ctrl+/`) by file extension.
-pub fn line_comment_prefix(path: &Path) -> &'static str {
+/// Comment style for `path` (supports line prefixes and block wrappers like
+/// HTML `<!-- -->` and CSS `/* */`).
+pub fn comment_style(path: &Path) -> CommentStyle {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower == "dockerfile"
+            || lower == "containerfile"
+            || lower == "makefile"
+            || lower == "gnumakefile"
+            || lower == "cmakelists.txt"
+            || lower == "justfile"
+            || lower == ".justfile"
+            || lower == ".editorconfig"
+            || lower == ".env"
+            || lower.starts_with(".env.")
+        {
+            return CommentStyle::Line("#");
+        }
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase());
     match ext.as_deref() {
+        Some("html" | "htm" | "xml" | "svg" | "md" | "markdown" | "vue" | "svelte" | "astro") => {
+            CommentStyle::Block("<!--", "-->")
+        }
+        Some("css") => CommentStyle::Block("/*", "*/"),
         Some(
-            "py" | "sh" | "bash" | "zsh" | "fish" | "toml" | "yaml" | "yml" | "rb" | "pl" | "r"
-            | "dockerfile" | "makefile" | "mk" | "conf" | "ini" | "env",
-        ) => "#",
-        Some("sql" | "lua" | "hs" | "elm") => "--",
-        Some("lisp" | "clj" | "scm" | "asm") => ";",
-        _ => "//",
+            "py" | "pyi" | "pyw" | "sh" | "bash" | "zsh" | "fish" | "toml" | "yaml" | "yml" | "rb"
+            | "pl" | "r" | "dockerfile" | "makefile" | "mk" | "conf" | "ini" | "env" | "ps1"
+            | "psm1" | "psd1" | "graphql" | "gql" | "nix" | "ex" | "exs" | "cmake" | "just" | "tf"
+            | "tfvars" | "hcl" | "editorconfig" | "properties",
+        ) => CommentStyle::Line("#"),
+        Some("sql" | "lua" | "hs" | "elm") => CommentStyle::Line("--"),
+        Some("lisp" | "clj" | "scm" | "asm") => CommentStyle::Line(";"),
+        _ => CommentStyle::Line("//"),
+    }
+}
+
+/// Comment prefix for line-comment toggling (`Cmd/Ctrl+/`) by file extension.
+#[cfg(test)]
+pub fn line_comment_prefix(path: &Path) -> &'static str {
+    match comment_style(path) {
+        CommentStyle::Line(prefix) => prefix,
+        CommentStyle::Block(open, _) => open,
     }
 }
 

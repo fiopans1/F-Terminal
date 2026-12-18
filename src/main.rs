@@ -16,6 +16,8 @@ mod git_status;
 mod git_window;
 mod harness_usage;
 mod highlight;
+mod highlight_grammars;
+mod ide;
 mod ide_mode;
 mod ide_search;
 mod ide_symbols;

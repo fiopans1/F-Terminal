@@ -254,15 +254,21 @@ impl QuadRenderer {
         );
     }
 
-    pub fn render(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.count == 0 {
+    pub fn render_range(&self, pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>) {
+        let start = range.start.min(self.count);
+        let end = range.end.min(self.count);
+        if start >= end {
             return;
         }
 
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..6, 0..self.count);
+        pass.draw(0..6, start..end);
+    }
+
+    pub fn queued_len(&self) -> u32 {
+        self.instances.len() as u32
     }
 
     /// Release oversized GPU/CPU instance buffers when the window is idle/hidden.

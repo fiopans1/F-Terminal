@@ -188,16 +188,31 @@ impl Default for GitPrModal {
 pub struct DiffCommentPopover {
     pub file_path: String,
     pub line_number: Option<u32>,
+    pub end_line: Option<u32>,
+    pub snippet: Option<String>,
     pub draft: String,
 }
 
 impl DiffCommentPopover {
     pub fn format_prompt(&self) -> String {
         let comment = self.draft.trim();
-        match self.line_number {
-            Some(line) => format!("Regarding {}:{}: {}\n", self.file_path, line, comment),
-            None => format!("Regarding {}: {}\n", self.file_path, comment),
+        let loc = match (self.line_number, self.end_line) {
+            (Some(s), Some(e)) if e > s => format!("{}:{s}-{e}", self.file_path),
+            (Some(s), _) => format!("{}:{s}", self.file_path),
+            (None, _) => self.file_path.clone(),
+        };
+        if let Some(snip) = &self.snippet
+            && !snip.trim().is_empty()
+        {
+            if comment.is_empty() {
+                return format!("Regarding {loc}:\n```\n{}\n```\n", snip.trim_end());
+            }
+            return format!(
+                "Regarding {loc}: {comment}\n```\n{}\n```\n",
+                snip.trim_end()
+            );
         }
+        format!("Regarding {loc}: {comment}\n")
     }
 }
 
@@ -310,6 +325,11 @@ pub struct IdeLayout {
     pub right_btn_refresh_files: Rect,
     pub right_search_input: Rect,
     pub right_search_case: Rect,
+    pub right_search_whole_word: Rect,
+    pub right_search_regex: Rect,
+    pub right_search_glob_input: Rect,
+    pub right_search_replace_input: Rect,
+    pub right_search_replace_btn: Rect,
     pub right_btn_ask_diff: Rect,
     pub right_btn_refresh_diff: Rect,
     pub right_btn_commit: Rect,
@@ -349,6 +369,11 @@ pub enum IdeAction {
     RefreshFiles,
     FocusProjectSearch,
     ToggleProjectSearchCase,
+    ToggleProjectSearchWholeWord,
+    ToggleProjectSearchRegex,
+    FocusProjectSearchGlob,
+    FocusProjectSearchReplace,
+    RunProjectReplace,
     RefreshDiff,
     OpenDiffComment,
     SubmitDiffComment(String),
@@ -446,7 +471,11 @@ pub fn compute_layout(
             *slot = Rect::new(rp.x + rpad + i as f32 * (rtw + rgap), rty, rtw, rth);
         }
 
-        let subbar_h = ui::px(34.0, scale);
+        let subbar_h = if state.right_tab == IdeRightTab::Search {
+            ui::px(92.0, scale)
+        } else {
+            ui::px(34.0, scale)
+        };
         layout.right_subbar = Rect::new(rp.x, layout.right_tab_bar.bottom(), rp.width, subbar_h);
         layout.right_body = Rect::new(
             rp.x,
@@ -456,7 +485,12 @@ pub fn compute_layout(
         );
 
         let sub_btn_h = ui::px(24.0, scale);
-        let sub_btn_y = layout.right_subbar.y + ((subbar_h - sub_btn_h) / 2.0).max(0.0);
+        let sub_btn_y = layout.right_subbar.y
+            + if state.right_tab == IdeRightTab::Search {
+                ui::px(6.0, scale)
+            } else {
+                ((subbar_h - sub_btn_h) / 2.0).max(0.0)
+            };
         match state.right_tab {
             IdeRightTab::Files => {
                 let mut rx = rp.right() - rpad;
@@ -496,13 +530,39 @@ pub fn compute_layout(
                 }
             }
             IdeRightTab::Search => {
-                let case_w = ui::px(28.0, scale);
-                layout.right_search_case =
-                    Rect::new(rp.right() - rpad - case_w, sub_btn_y, case_w, sub_btn_h);
+                let opt_w = ui::px(24.0, scale);
+                let mut rx = rp.right() - rpad;
+                rx -= opt_w;
+                layout.right_search_regex = Rect::new(rx, sub_btn_y, opt_w, sub_btn_h);
+                rx -= rgap + opt_w;
+                layout.right_search_whole_word = Rect::new(rx, sub_btn_y, opt_w, sub_btn_h);
+                rx -= rgap + opt_w;
+                layout.right_search_case = Rect::new(rx, sub_btn_y, opt_w, sub_btn_h);
                 layout.right_search_input = Rect::new(
                     rp.x + rpad,
                     sub_btn_y,
                     (layout.right_search_case.x - rgap - (rp.x + rpad)).max(1.0),
+                    sub_btn_h,
+                );
+                let row2_y = sub_btn_y + sub_btn_h + ui::px(4.0, scale);
+                layout.right_search_glob_input = Rect::new(
+                    rp.x + rpad,
+                    row2_y,
+                    (rp.width - rpad * 2.0).max(1.0),
+                    sub_btn_h,
+                );
+                let row3_y = row2_y + sub_btn_h + ui::px(4.0, scale);
+                let repl_btn_w = ui::px(58.0, scale);
+                layout.right_search_replace_btn = Rect::new(
+                    rp.right() - rpad - repl_btn_w,
+                    row3_y,
+                    repl_btn_w,
+                    sub_btn_h,
+                );
+                layout.right_search_replace_input = Rect::new(
+                    rp.x + rpad,
+                    row3_y,
+                    (layout.right_search_replace_btn.x - rgap - (rp.x + rpad)).max(1.0),
                     sub_btn_h,
                 );
             }
@@ -2078,6 +2138,30 @@ pub fn handle_click(state: &mut AgentIdeState, x: f32, y: f32) -> IdeAction {
                 }
                 if layout.right_search_case.width > 1.0 && layout.right_search_case.contains(x, y) {
                     return IdeAction::ToggleProjectSearchCase;
+                }
+                if layout.right_search_whole_word.width > 1.0
+                    && layout.right_search_whole_word.contains(x, y)
+                {
+                    return IdeAction::ToggleProjectSearchWholeWord;
+                }
+                if layout.right_search_regex.width > 1.0 && layout.right_search_regex.contains(x, y)
+                {
+                    return IdeAction::ToggleProjectSearchRegex;
+                }
+                if layout.right_search_glob_input.width > 1.0
+                    && layout.right_search_glob_input.contains(x, y)
+                {
+                    return IdeAction::FocusProjectSearchGlob;
+                }
+                if layout.right_search_replace_input.width > 1.0
+                    && layout.right_search_replace_input.contains(x, y)
+                {
+                    return IdeAction::FocusProjectSearchReplace;
+                }
+                if layout.right_search_replace_btn.width > 1.0
+                    && layout.right_search_replace_btn.contains(x, y)
+                {
+                    return IdeAction::RunProjectReplace;
                 }
             }
             IdeRightTab::Changes => {

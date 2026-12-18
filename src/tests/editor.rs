@@ -458,3 +458,127 @@ fn replace_range_and_atomic_replace_all_undo_cleanly() {
 
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn roundtrips_encodings_and_preserves_or_toggles_crlf() {
+    let dir = std::env::temp_dir().join(format!("f-terminal-enc-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    // UTF-8 BOM + CRLF
+    let bom_path = dir.join("bom.txt");
+    let raw_bom = b"\xEF\xBB\xBFalpha\r\nbeta\r\n";
+    fs::write(&bom_path, raw_bom).unwrap();
+    let mut ed = Editor::open(&bom_path).unwrap();
+    assert_eq!(ed.encoding, FileEncoding::Utf8Bom);
+    assert_eq!(ed.line_ending, LineEnding::Crlf);
+    assert_eq!(ed.lines, ["alpha", "beta", ""]);
+    ed.save().unwrap();
+    let saved = fs::read(&bom_path).unwrap();
+    assert!(saved.starts_with(&[0xEF, 0xBB, 0xBF]));
+    assert!(saved.windows(2).any(|w| w == b"\r\n"));
+
+    // Toggle to LF and save
+    ed.toggle_line_ending();
+    assert_eq!(ed.line_ending, LineEnding::Lf);
+    ed.save().unwrap();
+    let saved_lf = fs::read(&bom_path).unwrap();
+    assert!(!saved_lf.windows(2).any(|w| w == b"\r\n"));
+
+    // UTF-16 LE BOM roundtrip
+    let u16_path = dir.join("utf16le.txt");
+    let mut u16_bytes = vec![0xFF, 0xFE];
+    for unit in "hi\r\ncafé".encode_utf16() {
+        u16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(&u16_path, &u16_bytes).unwrap();
+    let ed16 = Editor::open(&u16_path).unwrap();
+    assert_eq!(ed16.encoding, FileEncoding::Utf16Le);
+    assert_eq!(ed16.lines, ["hi", "café"]);
+
+    // Latin-1 fallback
+    let latin_path = dir.join("latin1.txt");
+    fs::write(&latin_path, b"caf\xE9\n").unwrap();
+    let ed_lat = Editor::open(&latin_path).unwrap();
+    assert_eq!(ed_lat.encoding, FileEncoding::Latin1);
+    assert_eq!(ed_lat.lines, ["café", ""]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn detects_two_space_indent_editorconfig_and_block_comments() {
+    let dir = std::env::temp_dir().join(format!("f-terminal-ec-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    fs::write(
+        dir.join(".editorconfig"),
+        "root = true\n\n[*.html]\nindent_style = space\nindent_size = 2\n",
+    )
+    .unwrap();
+    let html = dir.join("index.html");
+    fs::write(&html, "<div>\n  <span>hi</span>\n</div>\n").unwrap();
+
+    let mut ed = Editor::open(&html).unwrap();
+    assert_eq!(ed.indent_style, IndentStyle::Spaces(2));
+    assert_eq!(ed.tab_width, 2);
+
+    // Block comment toggle (<!-- -->)
+    ed.set_cursor(1, 2);
+    ed.toggle_comment(crate::ide_search::comment_style(&html));
+    assert!(ed.lines[1].contains("<!--") && ed.lines[1].contains("-->"));
+    ed.toggle_comment(crate::ide_search::comment_style(&html));
+    assert_eq!(ed.lines[1], "  <span>hi</span>");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multicursor_select_next_occurrence_and_atomic_undo() {
+    let path = scratch_file("let val = 1;\nlet x = val + val;");
+    let mut ed = Editor::open(&path).unwrap();
+    ed.set_cursor(0, 4); // on "val"
+    assert!(ed.select_next_occurrence()); // selects first "val"
+    assert!(ed.select_next_occurrence()); // adds cursor on second "val"
+    assert!(ed.select_next_occurrence()); // adds cursor on third "val"
+    assert_eq!(ed.extra_cursors.len(), 2);
+
+    ed.insert_str("num");
+    assert_eq!(ed.lines, ["let num = 1;", "let x = num + num;"]);
+
+    // One undo reverts all simultaneous multicursor edits
+    assert!(ed.undo());
+    assert_eq!(ed.lines, ["let val = 1;", "let x = val + val;"]);
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn code_folding_and_word_wrap_visual_rows() {
+    let path = scratch_file("fn demo() {\n    let a = 1;\n    let b = 2;\n}\nlet tail = 3;");
+    let mut ed = Editor::open(&path).unwrap();
+    let regions = ed.compute_fold_regions();
+    assert!(!regions.is_empty());
+    assert_eq!(regions[0].start_row, 0);
+    assert_eq!(regions[0].end_row, 3);
+
+    assert!(ed.toggle_fold_at(0));
+    assert!(ed.is_row_hidden(1));
+    assert!(ed.is_row_hidden(2));
+    assert!(!ed.is_row_hidden(4));
+
+    let vis = ed.visible_visual_rows(10, 40);
+    assert_eq!(vis.len(), 2); // line 0 (folded) + line 4
+    assert_eq!(vis[0].logical_row, 0);
+    assert!(vis[0].folded_count > 0);
+    assert_eq!(vis[1].logical_row, 4);
+
+    // Unfold restores all rows; word wrap splits long line across multiple visual rows
+    assert!(ed.toggle_fold_at(0));
+    assert!(!ed.is_row_hidden(1));
+    ed.lines[0] = "abcdefghij1234567890".to_owned();
+    ed.word_wrap = true;
+    let wrapped = ed.visible_visual_rows(10, 8);
+    assert!(wrapped.len() > ed.lines.len());
+    assert!(wrapped[1].is_continuation);
+
+    fs::remove_file(path).unwrap();
+}

@@ -320,3 +320,49 @@ fn parses_shell_integration_flag() {
     let parsed = Config::from_toml("[shell]\nintegration = false\n").unwrap();
     assert!(!parsed.shell_integration);
 }
+
+#[test]
+fn parses_ide_and_lsp_configuration() {
+    let text = r#"
+[ide]
+word_wrap = true
+format_on_save = true
+follow_agent = true
+auto_reload_clean = false
+watch_files = false
+restore_session = false
+tab_width = 2
+
+[ide.formatters]
+rust = ["rustfmt", "--edition", "2024"]
+
+[ide.lsp]
+enabled = true
+
+[ide.lsp.servers.rust]
+command = "rust-analyzer"
+args = ["--log-file", "/tmp/ra.log"]
+"#;
+    let config = Config::from_toml(text).unwrap();
+    assert!(config.ide.word_wrap);
+    assert!(config.ide.format_on_save);
+    assert!(config.ide.follow_agent);
+    assert!(!config.ide.auto_reload_clean);
+    assert!(!config.ide.watch_files);
+    assert!(!config.ide.restore_session);
+    assert_eq!(config.ide.tab_width, 2);
+    assert_eq!(
+        config.ide.formatters.get("rust").map(Vec::as_slice),
+        Some(
+            &[
+                "rustfmt".to_owned(),
+                "--edition".to_owned(),
+                "2024".to_owned()
+            ][..]
+        )
+    );
+    assert!(config.ide.lsp.enabled);
+    let ra = config.ide.lsp.servers.get("rust").expect("rust lsp server");
+    assert_eq!(ra.command, "rust-analyzer");
+    assert_eq!(ra.args, vec!["--log-file", "/tmp/ra.log"]);
+}

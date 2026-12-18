@@ -667,3 +667,58 @@ fn ambiguous_dynamic_method_returns_multiple_candidates_and_supports_unsaved_buf
         }
     }
 }
+
+#[test]
+fn resolves_rust_and_go_definitions_and_extracts_document_outline() {
+    let ws = TempWorkspace::new("rust-go");
+    let lib_src =
+        "pub struct Engine {\n    id: usize,\n}\n\nimpl Engine {\n    pub fn boot(&self) {}\n}\n";
+    let main_src = "fn main() {\n    let e = Engine { id: 1 };\n    e.boot();\n}\n";
+    let lib_p = ws.write("src/lib.rs", lib_src);
+    let main_p = ws.write("src/main.rs", main_src);
+    let files = ws.files(&["src/lib.rs", "src/main.rs"]);
+    let main_lines = lines_of(main_src);
+
+    let (_, res) = resolve(
+        &ws,
+        &main_p,
+        main_src,
+        1,
+        col_of(&main_lines, 1, "Engine"),
+        files.clone(),
+    );
+    match res {
+        DefinitionLookup::Jump(def) => {
+            assert_eq!(def.path, lib_p);
+            assert_eq!(def.row, 0);
+        }
+        other => panic!("expected Jump to Rust struct Engine, got {other:?}"),
+    }
+
+    // Document outline across Rust, Go, Markdown, and TOML
+    let rust_outline = crate::ide::symbols_extra::extract_document_symbols(
+        Path::new("lib.rs"),
+        &lines_of(lib_src),
+    );
+    assert!(rust_outline.iter().any(|s| s.name == "Engine"));
+    assert!(rust_outline.iter().any(|s| s.name == "boot"));
+
+    let go_lines = lines_of("package main\ntype Server struct{}\nfunc (s *Server) Run() {}\n");
+    let go_outline =
+        crate::ide::symbols_extra::extract_document_symbols(Path::new("main.go"), &go_lines);
+    assert!(go_outline.iter().any(|s| s.name == "Server"));
+    assert!(go_outline.iter().any(|s| s.name == "Run"));
+
+    let md_lines = lines_of("# Architecture\n\n## Rendering\nText\n");
+    let md_outline =
+        crate::ide::symbols_extra::extract_document_symbols(Path::new("README.md"), &md_lines);
+    assert_eq!(md_outline.len(), 2);
+    assert_eq!(md_outline[0].name, "# Architecture");
+    assert_eq!(md_outline[1].name, "## Rendering");
+
+    let toml_lines = lines_of("[package]\nname = \"demo\"\n[dependencies]\nregex = \"1\"\n");
+    let toml_outline =
+        crate::ide::symbols_extra::extract_document_symbols(Path::new("Cargo.toml"), &toml_lines);
+    assert_eq!(toml_outline.len(), 2);
+    assert_eq!(toml_outline[0].name, "package");
+}

@@ -23,6 +23,8 @@ fn diff_comment_formats_with_and_without_line_number() {
     let with_line = DiffCommentPopover {
         file_path: "src/app.rs".into(),
         line_number: Some(42),
+        end_line: None,
+        snippet: None,
         draft: "Handle empty input".into(),
     };
     assert_eq!(
@@ -33,11 +35,25 @@ fn diff_comment_formats_with_and_without_line_number() {
     let without_line = DiffCommentPopover {
         file_path: "src/tasks.rs".into(),
         line_number: None,
+        end_line: None,
+        snippet: None,
         draft: "Add doc comments".into(),
     };
     assert_eq!(
         without_line.format_prompt(),
         "Regarding src/tasks.rs: Add doc comments\n"
+    );
+
+    let with_range_snippet = DiffCommentPopover {
+        file_path: "src/editor.rs".into(),
+        line_number: Some(10),
+        end_line: Some(12),
+        snippet: Some("fn foo() {}\n".into()),
+        draft: "Optimize this".into(),
+    };
+    assert_eq!(
+        with_range_snippet.format_prompt(),
+        "Regarding src/editor.rs:10-12: Optimize this\n```\nfn foo() {}\n```\n"
     );
 }
 

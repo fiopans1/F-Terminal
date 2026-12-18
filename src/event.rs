@@ -119,6 +119,32 @@ pub enum UserEvent {
         origin_col: usize,
         result: crate::ide_symbols::DefinitionLookup,
     },
+    /// Line-level Git gutter diff markers computed in the background for an IDE file.
+    IdeGitGutterLoaded {
+        path: PathBuf,
+        revision: u64,
+        diff: crate::ide::git_gutter::FileGutterDiff,
+    },
+    /// Background external formatter completed for an Agent IDE editor tab.
+    IdeFormatFinished {
+        path: PathBuf,
+        revision: u64,
+        save_after: bool,
+        result: Result<String, String>,
+    },
+    /// Background file watcher detected external modifications or tree changes.
+    IdeFilesChanged {
+        root: PathBuf,
+        modified_files: Vec<PathBuf>,
+        tree_changed: bool,
+    },
+    /// Project-wide Replace All completed in the background.
+    IdeProjectReplaceFinished {
+        root: PathBuf,
+        result: Result<crate::ide_search::ProjectReplaceReport, String>,
+    },
+    /// Asynchronous event from an active stdio LSP language server.
+    IdeLsp(crate::ide::lsp::LspEvent),
     /// Result of creating an isolated worktree task in the background.
     AgentTaskCreated { result: Result<AgentTask, String> },
     /// Result of deleting a task worktree in the background.

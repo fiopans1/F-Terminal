@@ -2024,6 +2024,8 @@ impl AgentWindow {
             panes: Vec::new(),
             labels,
             quads,
+            images: Vec::new(),
+            overlay_quads: Vec::new(),
         };
         if let Err(error) = self.renderer.render(&scene, theme) {
             log::error!("agent window render failed: {error:#}");
