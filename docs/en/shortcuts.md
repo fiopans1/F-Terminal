@@ -171,21 +171,35 @@ Linux/Windows.
 | Action | macOS | Linux / Windows |
 |---|---|---|
 | Quick Open (fuzzy file finder or `:line`) | `Cmd+P` | `Ctrl+P` |
-| Go to definition (Java, JS/TS, Python) | `Cmd+Click` or `F12` | `Ctrl+Click` or `F12` |
+| Outline / Go to Symbol in current file | `Cmd+Shift+O` | `Ctrl+Shift+O` |
+| Go to definition (LSP + 10 built-in languages) | `Cmd+Click` or `F12` | `Ctrl+Click` or `F12` |
+| Find references (LSP) | `Shift+F12` | `Shift+F12` |
+| Documentation / type hover (LSP) | `Alt+H` | `Alt+H` |
+| Code completion (LSP) | `Ctrl+Space` | `Ctrl+Space` |
+| Rename symbol across workspace (LSP) | `F2` | `F2` |
 | Navigate back / forward in jump history | `Cmd+[` / `Cmd+]` (or mouse buttons) | `Ctrl+[` / `Ctrl+]` (or mouse buttons) |
-| Go to line | `Ctrl+G` | `Ctrl+G` |
-| Find in current file | `Cmd+F` | `Ctrl+F` |
+| Go to line (editor and large file viewer) | `Ctrl+G` | `Ctrl+G` |
+| Find in current file (`Aa`, `ab`, `.*`) | `Cmd+F` | `Ctrl+F` |
 | Find and replace in current file | `Cmd+Alt+F` | `Ctrl+H` |
+| Find and replace in project (Regex, `ab`, globs) | `Cmd+Shift+F` | `Ctrl+Shift+F` |
+| Select next occurrence (multicursor) | `Cmd+D` | `Ctrl+D` |
+| Add extra cursor with mouse | `Alt+Click` | `Alt+Click` |
+| Toggle soft word wrap | `Alt+Z` | `Alt+Z` |
+| Fold / unfold block at cursor (add `Shift` for all) | `Alt+[` / `Alt+]` | `Alt+[` / `Alt+]` |
+| Format active file | `Shift+Alt+F` | `Shift+Alt+F` |
+| Revert Git hunk at cursor (or `Alt+Click` in gutter) | `Alt+Shift+R` | `Alt+Shift+R` |
+| Split editor side-by-side | `Cmd+\` | `Ctrl+\` |
+| Send selection or context to active agent | `Cmd+Shift+L` | `Ctrl+Shift+L` |
 | Toggle Unified / Side-by-Side diff view | `Cmd+Shift+V` | `Ctrl+Shift+V` |
-| Find in project | `Cmd+Shift+F` | `Ctrl+Shift+F` |
 | New agent session | `Cmd+Shift+N` | `Ctrl+Shift+N` |
 | Toggle / focus split agent terminal | `Cmd+Shift+J` | `Ctrl+Shift+J` |
-| Switch to tab 1–9 | `Cmd+1..9` | `Ctrl+1..9` |
+| Switch to tab 1–9 (or drag to reorder) | `Cmd+1..9` | `Ctrl+1..9` |
 | Previous / next tab | `Cmd+Shift+[` / `]` | `Ctrl+Shift+[` / `]` |
 | Toggle right inspector panel | `Cmd+B` | `Ctrl+Shift+B` |
-| Toggle line / selection comment | `Cmd+/` | `Ctrl+/` |
+| Toggle line / block comment (`//`, `#`, `<!-- -->`, `/* */`) | `Cmd+/` | `Ctrl+/` |
 | Duplicate line or selection | `Cmd+Shift+D` | `Ctrl+Shift+D` |
 | Move line(s) up / down | `Alt+↑` / `Alt+↓` | `Alt+↑` / `Alt+↓` |
+| Image viewer zoom | `+` / `-` / `0` (or wheel) | `+` / `-` / `0` (or wheel) |
 | Save file in editor | `Cmd+S` | `Ctrl+S` |
 | Close active tab (or window if none left) | `Cmd+W` | `Ctrl+Shift+W` (`Ctrl+W` in editor) |
 

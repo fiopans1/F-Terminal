@@ -8,6 +8,41 @@ usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Added
 
+- **Gran actualización de Agent IDE, visores nativos de formatos y editor**:
+  - **24 nuevas gramáticas TextMate y resaltado adaptado al tema**: TypeScript,
+    TSX/JSX, TOML, Dockerfile, Vue, Svelte, Astro, Kotlin, Zig, Terraform/HCL,
+    PowerShell, Fish, GraphQL, SCSS, WGSL, Protobuf, Nix, Prisma, Dart, Swift,
+    Elixir, INI/Dotenv/EditorConfig, CMake y Justfile, con colores derivados
+    dinámicamente del tema activo de F-Terminal y límite ampliado a **2 MB** /
+    40.000 líneas (saltando únicamente líneas individuales > 8 KB).
+  - **Visores especializados y pipeline GPU de imágenes (`wgpu`)**: visor de
+    imágenes (`PNG`, `BMP`, `ICO`, `TGA`, `PPM/PGM`, `QOI`, `GIF`, `JPEG`, `SVG`
+    con botón *Source*, metadatos `WebP`, zoom, paneo y fondo ajedrez), vista
+    previa de **Markdown** (*Source* / *Split* / *Preview* con bloques de código
+    resaltados, tablas y checklists), tabla estructurada **CSV/TSV** (RFC 4180),
+    validador y formateador **JSON**, visor en streaming para archivos de texto
+    > 2 MB y visor **Hexadecimal** paginado con detección de tipo binario.
+  - **Editor profesional multi-formato**: soporte de codificaciones (`UTF-8`,
+    `UTF-8 BOM`, `UTF-16 LE`, `UTF-16 BE`, `Latin-1`), detección/preservación y
+    cambio en vivo de `LF`/`CRLF`, detección de sangría de 2/4 espacios/tabs con
+    resolución de `.editorconfig`, comentarios de bloque (`<!-- -->`, `/* */`),
+    **multicursor** (`Cmd/Ctrl+D`, `Alt+Click`, deshacer atómico), ajuste de
+    línea suave (`Alt+Z`), **plegado de código** (`Alt+[`/`]`), editores
+    divididos lado a lado (`Cmd/Ctrl+\`), pestañas reordenables por arrastre y
+    marcas en la barra de scroll (*overview ruler*).
+  - **Inteligencia de código, búsqueda avanzada, LSP, Git gutter, formateador y
+    puente con agentes**: búsqueda y reemplazo en archivo y proyecto con Regex
+    (`.*`), palabra completa (`ab`) y filtros glob (`*.rs, !tests/*`);
+    *Outline* (`Cmd/Ctrl+Shift+O`) e Ir a definición integrado en 10 lenguajes
+    (Rust, Go, C/C++, C#, Kotlin, Ruby, PHP, Java, JS/TS, Python); cliente **LSP
+    stdio** opcional (`[ide.lsp]`) con diagnósticos, definición, referencias
+    (`Shift+F12`), hover (`Alt+H`), autocompletado (`Ctrl+Espacio`) y renombrado
+    (`F2`); marcadores de **Git gutter** por línea con reversión de hunk
+    (`Alt+Shift+R`); formateador externo (`Shift+Alt+F` y `format_on_save`);
+    vigilancia de archivos en vivo con recarga limpia y banner de conflicto;
+    persistencia de sesión (`ide-session.json`) y puente **Editor ↔ Agente**
+    (`Cmd/Ctrl+Shift+L` y modo *Follow Agent*), todo configurable en caliente
+    bajo `[ide]` y `[ide.lsp]` en `config.toml`.
 - **Notificaciones nativas del sistema operativo** sin dependencias externas:
   avisos nativos en Windows (WinRT Toast con `CREATE_NO_WINDOW`), macOS
   (`osascript` con argumentos seguros vía `on run argv`) y Linux (`notify-send`)

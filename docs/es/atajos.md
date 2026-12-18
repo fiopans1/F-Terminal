@@ -171,21 +171,35 @@ maximizar el pane necesita el modificador de la aplicación:
 | Acción | macOS | Linux / Windows |
 |---|---|---|
 | Quick Open (abrir archivo por búsqueda difusa o `:línea`) | `Cmd+P` | `Ctrl+P` |
-| Ir a definición (Java, JS/TS, Python) | `Cmd+Click` o `F12` | `Ctrl+Click` o `F12` |
+| Outline / Ir a símbolo en el archivo actual | `Cmd+Shift+O` | `Ctrl+Shift+O` |
+| Ir a definición (LSP + 10 lenguajes integrados) | `Cmd+Click` o `F12` | `Ctrl+Click` o `F12` |
+| Buscar referencias (LSP) | `Shift+F12` | `Shift+F12` |
+| Hover de documentación/tipos (LSP) | `Alt+H` | `Alt+H` |
+| Autocompletado de código (LSP) | `Ctrl+Espacio` | `Ctrl+Espacio` |
+| Renombrar símbolo en el proyecto (LSP) | `F2` | `F2` |
 | Volver / avanzar en el historial de navegación | `Cmd+[` / `Cmd+]` (o botones del ratón) | `Ctrl+[` / `Ctrl+]` (o botones del ratón) |
-| Ir a línea | `Ctrl+G` | `Ctrl+G` |
-| Buscar en el archivo activo | `Cmd+F` | `Ctrl+F` |
+| Ir a línea (editor y visor de archivos grandes) | `Ctrl+G` | `Ctrl+G` |
+| Buscar en el archivo activo (`Aa`, `ab`, `.*`) | `Cmd+F` | `Ctrl+F` |
 | Buscar y reemplazar en el archivo activo | `Cmd+Alt+F` | `Ctrl+H` |
+| Buscar y reemplazar en proyecto (Regex, `ab`, globs) | `Cmd+Shift+F` | `Ctrl+Shift+F` |
+| Seleccionar siguiente ocurrencia (multicursor) | `Cmd+D` | `Ctrl+D` |
+| Añadir cursor adicional con el ratón | `Alt+Click` | `Alt+Click` |
+| Alternar ajuste de línea suave (*Word Wrap*) | `Alt+Z` | `Alt+Z` |
+| Plegar / desplegar bloque en cursor (o todos con `Shift`) | `Alt+[` / `Alt+]` | `Alt+[` / `Alt+]` |
+| Formatear archivo actual | `Shift+Alt+F` | `Shift+Alt+F` |
+| Revertir hunk Git en línea actual (o `Alt+Click` en gutter) | `Alt+Shift+R` | `Alt+Shift+R` |
+| Dividir editor lado a lado | `Cmd+\` | `Ctrl+\` |
+| Enviar selección o contexto al agente activo | `Cmd+Shift+L` | `Ctrl+Shift+L` |
 | Alternar vista de diff Unificado / Lado a lado | `Cmd+Shift+V` | `Ctrl+Shift+V` |
-| Buscar en todo el proyecto | `Cmd+Shift+F` | `Ctrl+Shift+F` |
 | Nueva sesión de agente | `Cmd+Shift+N` | `Ctrl+Shift+N` |
 | Mostrar / enfocar terminal dividida del agente | `Cmd+Shift+J` | `Ctrl+Shift+J` |
-| Cambiar a pestaña 1–9 | `Cmd+1..9` | `Ctrl+1..9` |
+| Cambiar a pestaña 1–9 (o arrastrar para reordenar) | `Cmd+1..9` | `Ctrl+1..9` |
 | Pestaña anterior / siguiente | `Cmd+Shift+[` / `]` | `Ctrl+Shift+[` / `]` |
 | Mostrar/ocultar panel derecho | `Cmd+B` | `Ctrl+Shift+B` |
-| Comentar / descomentar línea o selección | `Cmd+/` | `Ctrl+/` |
+| Comentar / descomentar línea o bloque (`//`, `#`, `<!-- -->`, `/* */`) | `Cmd+/` | `Ctrl+/` |
 | Duplicar línea o selección | `Cmd+Shift+D` | `Ctrl+Shift+D` |
 | Mover línea(s) arriba / abajo | `Alt+↑` / `Alt+↓` | `Alt+↑` / `Alt+↓` |
+| Zoom en visor de imágenes | `+` / `-` / `0` (o rueda) | `+` / `-` / `0` (o rueda) |
 | Guardar archivo en el editor | `Cmd+S` | `Ctrl+S` |
 | Cerrar pestaña activa (o ventana si no hay pestañas) | `Cmd+W` | `Ctrl+Shift+W` (`Ctrl+W` en el editor) |
 

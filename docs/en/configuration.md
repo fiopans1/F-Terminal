@@ -122,6 +122,33 @@ cooldown_ms = 3000
 # Inject OSC 133 shell integration hooks (jump between prompts, copy last command output).
 integration = true
 
+[ide]
+# Default soft word wrap (toggle live with Alt+Z).
+word_wrap = false
+# Automatically format active file on save (Shift+Alt+F formats on demand).
+format_on_save = false
+# Automatically follow files edited by the active agent.
+follow_agent = false
+# Auto-reload unmodified buffers when changed on disk.
+auto_reload_clean = true
+# Background file watching for the workspace and open files.
+watch_files = true
+# Persist and restore open tabs, cursors, splits, and panel widths.
+restore_session = true
+# Default visual tab width when no .editorconfig applies.
+tab_width = 4
+# Optional per-language formatter command overrides:
+# [ide.formatters]
+# rust = ["rustfmt", "--edition", "2024"]
+
+[ide.lsp]
+# Optional stdio LSP client (auto-discovers servers installed in PATH).
+enabled = false
+# Optional per-language server overrides:
+# [ide.lsp.servers.rust]
+# command = "rust-analyzer"
+# args = []
+
 [forge.github]
 # token = "github_pat_..."
 
@@ -298,6 +325,30 @@ window has focus:
   (Fish 3.4+/4+ emits `OSC 133` natively) to power prompt jumping and copying
   the last command's output. Set to `false` if you manage `OSC 133` hooks
   yourself.
+
+## Agent IDE (`[ide]` & `[ide.lsp]`)
+
+The **Agent IDE** window (`Cmd+Shift+I` / `Ctrl+Shift+I`) supports live-reloaded
+settings under `[ide]` and `[ide.lsp]`:
+
+- `word_wrap`: enables soft word wrap by default (`Alt+Z` toggles live).
+- `format_on_save`: runs the language formatter before saving (`Shift+Alt+F`
+  formats on demand using `rustfmt`, `prettier`, `ruff`/`black`, `gofmt`,
+  `clang-format`, `shfmt`, `taplo`, `zig fmt`, or built-in JSON formatting).
+- `follow_agent`: automatically opens files edited by the active agent.
+- `auto_reload_clean` / `watch_files`: watches the workspace and open buffers in
+  the background; cleanly reloads unmodified buffers and displays an actionable
+  **Reload** / **Keep Mine** conflict banner when a dirty buffer changes on disk.
+- `restore_session`: saves and restores open tabs, cursor positions, split
+  editor state, preview modes, and panel widths in `ide-session.json`.
+- `tab_width`: default visual tab stop width when `.editorconfig` does not
+  specify one.
+- `[ide.formatters.<language>]`: custom command + args array overriding the
+  built-in formatter table.
+- `[ide.lsp] enabled = true`: enables the built-in stdio JSON-RPC LSP client
+  (inline diagnostics, go-to-definition, references, hover, completion, rename,
+  and document symbols), auto-detecting language servers on `PATH` with optional
+  overrides under `[ide.lsp.servers.<language>]`.
 
 ## Shell profiles
 

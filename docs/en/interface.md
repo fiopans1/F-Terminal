@@ -159,23 +159,47 @@ If you want to restore tabs and directories but not the previous content, keep
   **Discard**, and **Cancel**. Use `Tab` or the left and right arrow keys
   to choose an action, `Enter` to confirm, or `Esc` to cancel.
 - Clicking with the mouse places the cursor at the clicked row and column.
-- TextMate highlighting with `syntect` on a separate thread, with a 400 ms
-  debounce and a single in-flight job so complete files are not queued while
-  you type.
-- `.jsx`, `.mjs`, `.cjs`, `.ts` and `.tsx` use the JavaScript grammar as a
-  fallback; `.jsonc` and `.json5` use the JSON grammar, and `.py`, `.py3`,
-  `.pyw` and `.pyi` use the Python grammar. TOML does not yet have a grammar in
-  the default package and is displayed without colors.
+- TextMate highlighting with `syntect` on a background thread, dynamically
+  adapted to F-Terminal's active theme, bundling 24 modern grammars
+  (TypeScript, TSX/JSX, TOML, Dockerfile, Vue, Svelte, Astro, Kotlin, Zig,
+  Terraform/HCL, PowerShell, Fish, GraphQL, SCSS, WGSL, Protobuf, Nix, Prisma,
+  Dart, Swift, Elixir, INI/Dotenv/EditorConfig, CMake, and Justfile) on top of
+  the default pack, up to **2 MB** / 40,000 lines (skipping only individual
+  pathological lines > 8 KB).
+- Multi-encoding open/save (`UTF-8`, `UTF-8 BOM`, `UTF-16 LE`, `UTF-16 BE`,
+  `Latin-1`), `LF` / `CRLF` detection, preservation and live toggle, accurate
+  indentation detection (2 spaces, 4 spaces, or tabs) with `.editorconfig`
+  resolution, and line or block comments (`<!-- -->`, `/* */`).
+- **Agent IDE** (`Cmd+Shift+I` / `Ctrl+Shift+I`) additionally provides:
+  - **Native specialized file viewers**: GPU-textured **Image Viewer** (`PNG`,
+    `BMP`, `ICO`, `TGA`, `PPM/PGM`, `QOI`, `GIF`, `JPEG`, `SVG` with *Source*
+    toggle, `WebP` metadata, zoom/pan/checkerboard), **Markdown Preview**
+    (Source / Split / Preview), structured **CSV/TSV** table viewer, **JSON**
+    validator & formatter, streaming **Large File Viewer** for > 2 MB text
+    files, and paginated **Hex Viewer** with magic file-type detection for
+    binaries.
+  - **Modern editing**: multicursor (`Cmd/Ctrl+D`, `Alt+Click`), soft word wrap
+    (`Alt+Z`), code folding (`Alt+[`/`]`), side-by-side split editors
+    (`Cmd/Ctrl+\`), drag-to-reorder tabs, and overview ruler ticks on the
+    scrollbar.
+  - **Code intelligence, search & Git**: Regex (`.*`), Whole Word (`ab`), file
+    glob filters and **Replace in Project**, **Outline** (`Cmd/Ctrl+Shift+O`),
+    built-in Go-to-Definition across 10 languages (Rust, Go, C/C++, C#, Kotlin,
+    Ruby, PHP, Java, JS/TS, Python), optional **stdio LSP client**
+    (`[ide.lsp]`), line-level **Git gutter** markers with hunk revert
+    (`Alt+Shift+R`), external **Formatter** (`Shift+Alt+F` / `format_on_save`),
+    live workspace **File Watcher** with conflict banner, **Session Restore**
+    (`ide-session.json`), and **Editor ↔ Agent bridge** (`Cmd/Ctrl+Shift+L` and
+    *Follow Agent*).
 - Text buffers are cached per pane; on edit only the edited row is reshaped,
   and cursor movement does not reshape text.
 
-Current editor limitations:
+Current limitations of the quick main-window editor panel:
 
-- No file watching or autosave.
-- No live highlighting for large files: over 64 KB, over 1,000 lines or lines
-  longer than 2 KB.
-- UTF-8 only, files up to 2 MB.
-- Closing the editor discards unsaved changes.
+- File watching and autosave are not enabled in the main-window quick editor
+  (available in **Agent IDE**).
+- Closing the main-window quick editor discards unsaved changes unless saved
+  first.
 
 ## Per-terminal Git footer
 

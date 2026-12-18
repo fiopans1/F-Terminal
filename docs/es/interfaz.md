@@ -160,22 +160,48 @@ mantén `restore = true` y pon `restore_scrollback = false`.
   **Guardar**, **Descartar** o **Cancelar**. Usa `Tab` o las flechas izquierda
   y derecha para elegir, `Enter` para confirmar o `Esc` para cancelar.
 - Clic con el ratón coloca el cursor en la fila y columna pulsadas.
-- Resaltado TextMate con `syntect` en un hilo aparte, con debounce de 400 ms y un
-  único trabajo en vuelo para no encolar ficheros completos mientras escribes.
-- `.jsx`, `.mjs`, `.cjs`, `.ts` y `.tsx` usan la gramática de JavaScript como
-  fallback; `.jsonc` y `.json5` usan la de JSON, y `.py`, `.py3`, `.pyw` y
-  `.pyi` usan la de Python. TOML todavía no tiene gramática en el paquete por
-  defecto y se muestra sin colores.
+- Resaltado TextMate con `syntect` en un hilo aparte, adaptado dinámicamente al
+  tema activo de F-Terminal, con soporte de 24 gramáticas modernas integradas
+  (TypeScript, TSX/JSX, TOML, Dockerfile, Vue, Svelte, Astro, Kotlin, Zig,
+  Terraform/HCL, PowerShell, Fish, GraphQL, SCSS, WGSL, Protobuf, Nix, Prisma,
+  Dart, Swift, Elixir, INI/Dotenv/EditorConfig, CMake y Justfile) además del
+  paquete por defecto, hasta **2 MB** / 40.000 líneas (saltando únicamente
+  líneas patológicas individuales > 8 KB).
+- Soporte multi-codificación (`UTF-8`, `UTF-8 BOM`, `UTF-16 LE`, `UTF-16 BE`,
+  `Latin-1`), detección y preservación de saltos de línea `LF` / `CRLF` con
+  cambio en vivo, detección precisa de sangría (2 espacios, 4 espacios o tabs)
+  con lectura de `.editorconfig`, y comentarios de línea o bloque
+  (`<!-- -->`, `/* */`).
+- En **Agent IDE** (`Cmd+Shift+I` / `Ctrl+Shift+I`) se añaden además:
+  - **Visores nativos especializados**: visor GPU de imágenes (`PNG`, `BMP`,
+    `ICO`, `TGA`, `PPM/PGM`, `QOI`, `GIF`, `JPEG`, `SVG` con conmutador
+    *Source*, metadatos `WebP`, zoom/pan/ajedrez), previsualización de
+    **Markdown** (Source / Split / Preview), tabla estructurada **CSV/TSV**,
+    validador y formateador **JSON**, visor en streaming para archivos de texto
+    > 2 MB y visor **Hexadecimal** paginado para binarios con detección de firma
+    mágica.
+  - **Edición avanzada**: multicursor (`Cmd/Ctrl+D`, `Alt+Click`), ajuste de
+    línea suave (`Alt+Z`), plegado de código (`Alt+[`/`]`), editores divididos
+    lado a lado (`Cmd/Ctrl+\`), pestañas arrastrables y minimapa/regla de
+    resumen en la barra de scroll.
+  - **Inteligencia de código, búsqueda y Git**: búsqueda y reemplazo en archivo
+    y proyecto con Regex (`.*`), palabra completa (`ab`) y filtros glob,
+    *Outline* (`Cmd/Ctrl+Shift+O`), Ir a definición integrado en 10 lenguajes
+    (Rust, Go, C/C++, C#, Kotlin, Ruby, PHP, Java, JS/TS, Python), cliente **LSP
+    stdio** opcional (`[ide.lsp]`), marcas de diff Git por línea en el gutter
+    con reversión de hunk (`Alt+Shift+R`), formateador externo (`Shift+Alt+F` /
+    `format_on_save`), vigilancia de archivos en vivo con banner de conflicto,
+    persistencia de sesión (`ide-session.json`) y puente **Editor ↔ Agente**
+    (`Cmd/Ctrl+Shift+L` y modo *Follow Agent*).
 - Los buffers de texto se cachean por pane; al escribir solo se reescala la fila
   editada y los movimientos de cursor no reescalan texto.
 
-Limitaciones actuales del editor:
+Limitaciones actuales del editor rápido de la ventana principal:
 
-- Sin file watching ni autoguardado.
-- Sin resaltado en vivo para archivos grandes: más de 64 KB, más de 1.000
-  líneas o líneas de más de 2 KB.
-- Solo UTF-8 y archivos de hasta 2 MB.
-- Cerrar el editor descarta cambios no guardados.
+- El panel rápido de la ventana principal no activa file watching ni autoguardado
+  (disponibles en **Agent IDE**).
+- Cerrar el editor de la ventana principal descarta cambios no guardados tras
+  confirmación cuando abres otro archivo.
 
 ## Footer Git por terminal
 

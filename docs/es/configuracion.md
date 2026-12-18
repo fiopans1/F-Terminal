@@ -122,6 +122,33 @@ cooldown_ms = 3000
 # Inyecta hooks de integración de shell OSC 133 (salto de prompts y copia de última salida).
 integration = true
 
+[ide]
+# Ajuste de línea suave por defecto (Alt+Z lo alterna en vivo).
+word_wrap = false
+# Formatear automáticamente al guardar (Shift+Alt+F formatea bajo demanda).
+format_on_save = false
+# Seguir automáticamente los archivos editados por el agente activo.
+follow_agent = false
+# Recargar automáticamente búferes limpios si cambian en disco.
+auto_reload_clean = true
+# Vigilancia en segundo plano del workspace y archivos abiertos.
+watch_files = true
+# Restaurar pestañas, cursores, splits y anchos de panel entre sesiones.
+restore_session = true
+# Ancho visual de tabulación por defecto (si .editorconfig no define otro).
+tab_width = 4
+# Formateadores personalizados por lenguaje:
+# [ide.formatters]
+# rust = ["rustfmt", "--edition", "2024"]
+
+[ide.lsp]
+# Cliente LSP stdio opcional (usa servidores instalados en PATH).
+enabled = false
+# Overrides opcionales por lenguaje:
+# [ide.lsp.servers.rust]
+# command = "rust-analyzer"
+# args = []
+
 [forge.github]
 # token = "github_pat_..."
 
@@ -300,6 +327,32 @@ Linux) y puede solicitar atención en el Dock o la barra de tareas
   Zsh (en Fish 3.4+/4+ el soporte ya es nativo) para saltar entre prompts y
   copiar la salida del último comando. Ponlo en `false` si prefieres gestionar
   tus propios hooks `OSC 133`.
+
+## Agent IDE (`[ide]` y `[ide.lsp]`)
+
+La ventana **Agent IDE** (`Cmd+Shift+I` / `Ctrl+Shift+I`) admite ajustes en
+caliente en `[ide]` y `[ide.lsp]`:
+
+- `word_wrap`: activa el ajuste de línea suave por defecto (`Alt+Z` lo alterna
+  en vivo).
+- `format_on_save`: ejecuta el formateador del lenguaje antes de guardar
+  (`Shift+Alt+F` formatea manualmente con `rustfmt`, `prettier`, `ruff`/`black`,
+  `gofmt`, `clang-format`, `shfmt`, `taplo`, `zig fmt` o JSON integrado).
+- `follow_agent`: abre automáticamente los archivos que edita el agente activo.
+- `auto_reload_clean` / `watch_files`: vigila el workspace y los archivos
+  abiertos en segundo plano; recarga búferes limpios sin perder posición y
+  muestra un banner de conflicto (**Reload** / **Keep Mine**) si hay cambios sin
+  guardar.
+- `restore_session`: guarda y restaura pestañas abiertas, posición de cursor,
+  vista dividida, modos de previsualización y anchos de panel en
+  `ide-session.json`.
+- `tab_width`: ancho visual de tabulación cuando no hay `.editorconfig`.
+- `[ide.formatters.<lenguaje>]`: lista de comando y argumentos para sobreescribir
+  el formateador por lenguaje.
+- `[ide.lsp] enabled = true`: activa el cliente LSP stdio integrado (diagnósticos
+  en línea, definición, referencias, hover, autocompletado, renombrado y outline)
+  detectando servidores instalados en `PATH`, con overrides opcionales en
+  `[ide.lsp.servers.<lenguaje>]`.
 
 ## Perfiles de shell
 
